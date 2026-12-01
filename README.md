@@ -6,6 +6,7 @@ This repo holds the harness, task lists, prompts and analysis for the scattering
 - **[`featurebench/RUN_NEW_PROMPT.md`](featurebench/RUN_NEW_PROMPT.md)** is a step-by-step guide to rerunning the 21 FeatureBench tasks with a different prompt (`PROMPT_ARM=<name>`): dataset, images, preflight, prompt audit, run, outputs.
 - **[`ISOLATION.md`](ISOLATION.md)** explains every isolation mechanism: network allowlist, disabled web tools and MCP, empty HOME, credentials, hidden tests, blind feedback. It also covers what was *not* disabled (account skills, SWE-Pro git identity), with per-run checks.
 - **[`analysis/STATISTICS.md`](analysis/STATISTICS.md)** documents the statistics: variables, every test, the corrections, the decisions and caveats, and the results at 82 runs.
+- **[`analysis/xbench/README.md`](analysis/xbench/README.md)** is the replication guide for the later cross-benchmark study (132 runs: these 82 plus 50 DeepSWE runs in `deepswe/`). It covers the four research questions, every script and output, the rebuild order, what is withheld and why, the corrections log and the 2026-12-01 clean-up.
 
 The question: when the agent's diff is spread across more files and packages, does the agent explore more and cost more?
 
@@ -21,6 +22,9 @@ The question: when the agent's diff is spread across more files and packages, do
 | `featurebench/ran21.tsv` | the 21 runs |
 | `swebench-pro/runs/`, `featurebench/runs/` | full output of the 82 runs: transcripts, per-round snapshots and diffs, acceptance logs, `manifest.json`, `metrics.json`. The account email and organization id are replaced with `<redacted-email>` / `<redacted-org>`. Regression `results.tsv` files over 20 MB (3 pandas runs) are left out |
 | `analysis/` | the full analysis pipeline, its CSVs, the statistics check (`verify/`) and the results page (`page/index.html`) |
+| `analysis/xbench/` | the cross-benchmark analysis (FeatureBench, SWE-bench Pro, DeepSWE; 132 runs): scripts, outputs and page datasets. See its `README.md` |
+| `deepswe/` | the DeepSWE harness, task lists and 50 runs (`README.md`, `PILOT_REPORT.md`, `FULL_REPORT.md`) |
+| `tools/scope-retry/` | the scope-retry Claude Code plugin (experimental) |
 
 **Not included on purpose:**
 - Hidden tests (`verifier/`, `test.patch`), gold patches and mask patches. `make_task.py` rebuilds them from the public datasets on your machine. Keep them out of anything the agent can see.

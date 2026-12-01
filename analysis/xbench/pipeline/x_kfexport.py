@@ -1,0 +1,15 @@
+import pandas as pd
+from pathlib import Path
+A = Path.home() / 'features/xb_analysis'; O = Path('$SCRATCH/page_data')
+P = pd.read_csv(A / 'perfile_featurebench.csv')
+P.insert(0, 'file_id', [f'f{i:03d}' for i in range(len(P))])
+P['hop_bin'] = pd.cut(P.import_hops.fillna(7), [-0.5, 1.5, 2.5, 6.5, 7.5], labels=['1 hop', '2 hops', '3-6 hops', 'not connected']).astype(str)
+P[['file_id', 'task', 'file', 'status', 'missed', 'lines', 'role', 'same_dir', 'import_hops', 'hop_bin', 'cochange_seed', 'concept_link', 'fan_in', 'fan_out']].to_csv(O / 'perfile.csv', index=False)
+T = pd.read_csv(A / 'perfile_featurebench_tests.csv'); T.insert(0, 'test_id', [f'p{i:02d}' for i in range(len(T))]); T.round(4).to_csv(O / 'perfiletests.csv', index=False)
+M = pd.read_csv(A / 'modularity_featurebench_tests.csv'); M = M[M.kind.isin(['raw', 'loc'])].copy(); M.insert(0, 'test_id', [f'm{i:03d}' for i in range(len(M))]); M.round(4).to_csv(O / 'modtests.csv', index=False)
+Z = pd.read_csv(A / 'parnas_tests.csv'); Z['benchmark'] = Z.bench.map({'featurebench': 'FeatureBench', 'swebench_pro': 'SWE-bench Pro', 'deepswe': 'DeepSWE'})
+Z.insert(0, 'test_id', [f'h{i:02d}' for i in range(len(Z))]); Z.round(4).to_csv(O / 'parnas.csv', index=False)
+print(P.groupby('hop_bin').missed.agg(['mean', 'count']).round(3).to_string()); print(T[['test_id', 'feature', 'OR', 'p', 'q']].to_string())
+print(Z[(Z.y.isin(['files changed', 'directories changed', 'files read r0', 'late discoveries']))][['test_id', 'benchmark', 'y', 'med_hidden', 'med_leaky', 'r', 'p', 'q']].round(3).to_string())
+print(M[(M.kind == 'loc') & (M.p < .05)][['test_id', 'x', 'y', 'rho', 'p', 'q']].round(3).to_string())
+for f in ('perfile.csv', 'perfiletests.csv', 'modtests.csv', 'parnas.csv'): print(f, (O / f).stat().st_size)
