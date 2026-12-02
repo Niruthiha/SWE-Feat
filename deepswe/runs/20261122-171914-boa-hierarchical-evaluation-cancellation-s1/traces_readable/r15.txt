@@ -1,0 +1,213 @@
+ASSISTANT: Re-auditing what this branch holds onto, I found a memory leak I introduced.
+
+`Context::suspended_awaits` and `Context::evaluation_listeners` hold **strong** references in plain `Vec`s on the `Context`, outside the GC heap, so they act as GC roots. An `await` under a handle whose promise never settles (for example `await new Promise(() => {})`) would normally be garbage-collected once nothing can reach it. Instead, my tracking entry keeps the suspended async context alive for the whole life of the `Context`, and the periodic pruning only drops entries that were resumed. Code like that running repeatedly under handles in a long-lived `Context` grows without bound. The same applies to guarded module promises that never settle.
+
+The fix is to hold **weak** references. If the GC can prove nothing else reaches an entry, nothing can ever settle it, so there's nothing to cancel. Checking boa_gc's weak-reference API: 
+
+TOOL CALL [Bash]: {"command": "grep -rn \"pub struct WeakGc\\|pub fn new(value: &Gc\\|pub fn upgrade\\|impl.*WeakGc\" core/gc/src/pointers/weak.rs | head; grep -rn \"fn downgrade\\|WeakGc<VTableObject\\|pub struct WeakJsObject\\|fn upgrade\" core/engine/src/object/jsobject.rs | head; grep -n \"pub fn force_collect\\|pub fn force_collect\" core/gc/src/lib.rs"} 
+
+TOOL RESULT: core/gc/src/pointers/weak.rs:10:pub struct WeakGc<T: Trace + ?Sized + 'static> {
+core/gc/src/pointers/weak.rs:14:impl<T: Trace + ?Sized> WeakGc<T> {
+core/gc/src/pointers/weak.rs:18:    pub fn new(value: &Gc<T>) -> Self {
+core/gc/src/pointers/weak.rs:28:    pub fn upgrade(&self) -> Option<Gc<T>> {
+core/gc/src/pointers/weak.rs:45:impl<T: Trace> Clone for WeakGc<T> {
+core/gc/src/pointers/weak.rs:53:impl<T: Trace> From<Ephemeron<T, ()>> for WeakGc<T> {
+core/gc/src/pointers/weak.rs:59:impl<T: Trace> PartialEq for WeakGc<T> {
+core/gc/src/pointers/weak.rs:68:impl<T: Trace> Eq for WeakGc<T> {}
+core/gc/src/pointers/weak.rs:70:impl<T: Trace> Hash for WeakGc<T> {
+534:pub fn force_collect() { 
+
+TOOL CALL [Bash]: {"command": "grep -rn \"WeakGc<\" core/engine/src --include=*.rs | grep -v \"^core/engine/src/tests\" | head -8; grep -n \"pub(crate) fn inner\\|pub fn from_inner\\|pub(crate) const fn from_inner\\|pub(crate) fn from_inner\\|inner: Gc<\" core/engine/src/object/jsobject.rs | head"} 
+
+TOOL RESULT: core/engine/src/builtins/weak/weak_ref.rs:114:            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+core/engine/src/object/shape/shared_shape/mod.rs:479:    inner: WeakGc<Inner>,
+core/engine/src/object/datatypes.rs:206:impl<T: Trace + ?Sized> JsData for WeakGc<T> {}
+core/engine/src/object/shape/shared_shape/forward_transition.rs:13:    map: FxHashMap<T, WeakGc<SharedShapeInner>>,
+core/engine/src/object/shape/shared_shape/forward_transition.rs:81:    pub(super) fn get_property(&self, key: &TransitionKey) -> Option<WeakGc<SharedShapeInner>> {
+core/engine/src/object/shape/shared_shape/forward_transition.rs:88:    pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<WeakGc<SharedShapeInner>> {
+core/engine/src/object/shape/unique_shape.rs:246:    inner: WeakGc<Inner>,
+63:    inner: Gc<VTableObject<T>>,
+1041:    pub(crate) fn inner(&self) -> &Gc<VTableObject<T>> {
+1159:    fn from(inner: Gc<VTableObject<T>>) -> Self { 
+
+TOOL CALL [Bash]: {"command": "sed -n 100,125p core/engine/src/builtins/weak/weak_ref.rs; grep -n \"WeakGc::new(\" core/engine/src/builtins/weak/weak_ref.rs; grep -n \"type ErasedVTableObject\\|pub(crate) type ErasedVTableObject\" -r core/engine/src/object | head -2"} 
+
+TOOL RESULT: impl WeakRef {
+    /// Method [`WeakRef.prototype.deref ( )`][spec].
+    ///
+    /// If the referenced object hasn't been collected, this method promotes a `WeakRef` into a
+    /// proper [`JsObject`], or returns `undefined` otherwise.
+    ///
+    /// [spec]: https://tc39.es/ecma262/#sec-weak-ref.prototype.deref
+    pub(crate) fn deref(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        // 1. Let weakRef be the this value.
+        // 2. Perform ? RequireInternalSlot(weakRef, [[WeakRefTarget]]).
+        let object = this.as_object();
+        let weak_ref = object
+            .as_ref()
+            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+            .ok_or_else(|| {
+                JsNativeError::typ().with_message(
+                    "WeakRef.prototype.deref: expected `this` to be a `WeakRef` object",
+                )
+            })?;
+
+        // 3. Return WeakRefDeref(weakRef).
+
+        // `WeakRefDeref`
+        // https://tc39.es/ecma262/multipage/managing-memory.html#sec-weakrefderef
+        // 1. Let target be weakRef.[[WeakRefTarget]].
+90:            WeakGc::new(target.inner()),
+core/engine/src/object/jsobject.rs:48:pub(crate) type ErasedVTableObject = VTableObject<ErasedObjectData>; 
+
+TOOL CALL [Bash]: {"command": "grep -n \"struct SuspendedAwait\" -B1 -A30 core/engine/src/context/evaluation.rs | head -45; grep -n \"pub(crate) struct CancellationListener\" -A6 core/engine/src/context/evaluation.rs"} 
+
+TOOL RESULT: 281-/// An async context suspended on an `await` while running under an evaluation handle.
+282:pub(crate) struct SuspendedAwait {
+283-    handle: EvaluationHandle,
+284-    captures: Gc<Cell<Option<GeneratorContext>>>,
+285-    resume: JsObject,
+286-}
+287-
+288-impl std::fmt::Debug for SuspendedAwait {
+289-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+290-        f.debug_struct("SuspendedAwait")
+291-            .field("handle", &self.handle)
+292-            .finish_non_exhaustive()
+293-    }
+294-}
+295-
+296-impl SuspendedAwait {
+297-    /// Returns `true` if the async context hasn't been resumed yet.
+298-    fn is_suspended(&self) -> bool {
+299-        let generator = self.captures.take();
+300-        let suspended = generator.is_some();
+301-        self.captures.set(generator);
+302-        suspended
+303-    }
+304-}
+305-
+306-/// A promise that must be rejected when its associated handle gets cancelled.
+307-#[derive(Debug)]
+308-pub(crate) struct CancellationListener {
+309-    handle: EvaluationHandle,
+310-    promise: JsPromise,
+311-    functions: ResolvingFunctions,
+312-}
+308:pub(crate) struct CancellationListener {
+309-    handle: EvaluationHandle,
+310-    promise: JsPromise,
+311-    functions: ResolvingFunctions,
+312-}
+313-
+314-impl Context { 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/context/evaluation.rs'\ns=open(p).read()\ndef rep(a,b):\n    global s\n    assert s.count(a)==1, a[:70]; s=s.replace(a,b)\nrep('''/// An async context suspended on an `await` while running under an evaluation handle.\npub(crate) struct SuspendedAwait {\n    handle: EvaluationHandle,\n    captures: Gc<Cell<Option<GeneratorContext>>>,\n    resume: JsObject,\n}''','''/// An async context suspended on an `await` while running under an evaluation handle.\n///\n/// The async context is only weakly referenced: if it gets garbage collected (e.g. it awaited\n/// a promise that can never settle), nothing could ever resume it, so it doesn't need to be\n/// settled on cancellation either.\npub(crate) struct SuspendedAwait {\n    handle: EvaluationHandle,\n    captures: WeakGc<Cell<Option<GeneratorContext>>>,\n    resume: WeakGc<ErasedVTableObject>,\n}''')\nrep('''impl SuspendedAwait {\n    /// Returns `true` if the async context hasn't been resumed yet.\n    fn is_suspended(&self) -> bool {\n        let generator = self.captures.take();\n        let suspended = generator.is_some();\n        self.captures.set(generator);\n        suspended\n    }\n}''','''impl SuspendedAwait {\n    /// Returns `true` if the async context is still alive and hasn't been resumed yet.\n    fn is_suspended(&self) -> bool {\n        let Some(captures) = self.captures.upgrade() else {\n            return false;\n        };\n        let generator = captures.take();\n        let suspended = generator.is_some();\n        captures.set(generator);\n        suspended\n    }\n}''')\nrep('''/// A promise that must be rejected when its associated handle gets cancelled.\n#[derive(Debug)]\npub(crate) struct CancellationListener {\n    handle: EvaluationHandle,\n    promise: JsPromise,\n    functions: ResolvingFunctions,\n}''','''/// A promise that must be rejected when its associated handle gets cancelled.\n///\n/// The promise is only weakly referenced: it is kept alive by the reactions of the promise it\n/// follows for as long as that one can settle, and nobody can observe it once collected.\npub(crate) struct CancellationListener {\n    handle: EvaluationHandle,\n    promise: WeakGc<ErasedVTableObject>,\n    reject: WeakGc<ErasedVTableObject>,\n}\n\nimpl std::fmt::Debug for CancellationListener {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n        f.debug_struct(\"CancellationListener\")\n            .field(\"handle\", &self.handle)\n            .finish_non_exhaustive()\n    }\n}\n\nimpl CancellationListener {\n    /// Gets the promise and its reject function, if the promise is alive and still pending.\n    fn pending(&self) -> Option<(JsPromise, JsObject)> {\n        let promise = JsPromise::from_object(JsObject::from(self.promise.upgrade()?)).ok()?;\n        if !matches!(promise.state(), PromiseState::Pending) {\n            return None;\n        }\n        Some((promise, JsObject::from(self.reject.upgrade()?... [3974 more chars] 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "grep -n \"track_suspended_await\" -B4 -A3 core/engine/src/vm/opcode/await/mod.rs; grep -n \"let r#gen = GeneratorContext::from_current\" -A3 core/engine/src/vm/opcode/await/mod.rs"} 
+
+TOOL RESULT: 146-        // If the async context is suspended under an evaluation handle, remember it, so that it
+147-        // can be resumed (and immediately stopped) if the handle gets cancelled while the
+148-        // awaited promise can no longer settle (e.g. it depends on skipped jobs).
+149-        if let Some(handle) = context.evaluation.clone() {
+150:            context.track_suspended_await(&handle, captures, on_rejected.clone().into());
+151-        }
+152-
+153-        // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+52:        let r#gen = GeneratorContext::from_current(context, None);
+53-
+54-        let captures = Gc::new(Cell::new(Some(r#gen)));
+55- 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/vm/opcode/await/mod.rs'\ns=open(p).read()\ndef rep(a,b):\n    global s\n    assert s.count(a)==1, a[:70]; s=s.replace(a,b)\nrep('''        let r#gen = GeneratorContext::from_current(context, None);\n\n        let captures = Gc::new(Cell::new(Some(r#gen)));\n''','''        let r#gen = GeneratorContext::from_current(context, None);\n\n        // What must be settled if the evaluation running this async context gets cancelled\n        // while it's suspended: the async generator, or the promise of the async body.\n        let cancellation_target = if context.evaluation.is_some() {\n            match r#gen.async_generator_object() {\n                Ok(Some(generator)) => Some(generator),\n                Ok(None) => return_value.as_object(),\n                Err(err) => return context.handle_error(err),\n            }\n        } else {\n            None\n        };\n\n        let captures = Gc::new(Cell::new(Some(r#gen)));\n''')\nrep('''        // If the async context is suspended under an evaluation handle, remember it, so that it\n        // can be resumed (and immediately stopped) if the handle gets cancelled while the\n        // awaited promise can no longer settle (e.g. it depends on skipped jobs).\n        if let Some(handle) = context.evaluation.clone() {\n            context.track_suspended_await(&handle, captures, on_rejected.clone().into());\n        }\n''','''        // If the async context is suspended under an evaluation handle, remember it, so that it\n        // can be settled with the cancellation reason if the handle gets cancelled while the\n        // awaited promise can no longer settle (e.g. it depends on skipped jobs).\n        if let Some(handle) = context.evaluation.clone()\n            && let Some(target) = cancellation_target\n        {\n            context.track_suspended_await(&handle, &captures, &target);\n        }\n''')\nopen(p,'w').write(s)\n\np='core/engine/src/context/evaluation.rs'\ns=open(p).read()\nstart=s.index('/// An async context suspended on an `await` while running under an evaluation handle.')\nend=s.index('/// A promise that must be rejected when its associated handle gets cancelled.')\ns=s[:start]+'''/// An async context suspended on an `await` while running under an evaluation handle.\n///\n/// Everything is weakly referenced, so tracking an async context never keeps it alive:\n/// - `captures` holds the suspended async context, which is discarded on cancellation so that it\n///   can never be resumed.\n/// - `target` is what must be settled with the cancellation reason: the promise of the async\n///   function (or module), or the async generator. It is alive as long as someone can observe\n///   it, even if the async context itself was collected because nothing can resume it.\npub(crate) struct SuspendedAwait {\n    handle: EvaluationHandle,\n    captures: WeakGc<Cell<Option<GeneratorContext>>>,\n    target: WeakGc<ErasedVTableObject>,\n}\n\nimpl std::f... [5970 more chars] 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "cat >> core/engine/src/tests/evaluation.rs <<'E'\n\n#[test]\nfn tracking_suspended_awaits_does_not_leak() {\n    let ctx = &mut Context::default();\n    let h = ctx.new_evaluation_handle();\n    // These async functions can never resume, and nothing references them or their promises.\n    for _ in 0..200 {\n        ctx.eval_with_evaluation(\n            Source::from_bytes(\"(async () => { await new Promise(() => {}); })(); undefined\"),\n            &h,\n        )\n        .unwrap();\n    }\n    boa_gc::force_collect();\n    ctx.run_jobs().unwrap();\n    assert!(ctx.suspended_awaits.is_empty());\n}\n\n#[test]\nfn collected_async_body_still_settles_on_cancellation() {\n    let ctx = &mut Context::default();\n    let h = ctx.new_evaluation_handle();\n    ctx.eval_with_evaluation(\n        Source::from_bytes(\n            \"globalThis.out = [];\n             globalThis.p = (async () => { await new Promise(() => {}); out.push('BAD'); })();\",\n        ),\n        &h,\n    )\n    .unwrap();\n    ctx.eval(Source::from_bytes(\"p.catch(e => out.push('caught ' + e))\"))\n        .unwrap();\n    // Nothing can resume the async body anymore, so it can be collected...\n    boa_gc::force_collect();\n    // ... but its promise is still observable, so it must still be settled.\n    h.cancel_with_reason(js_string!(\"R\"));\n    ctx.run_jobs().unwrap();\n    assert_eq!(out(ctx), \"caught R\");\n    check_clean(ctx);\n}\nE\ncargo fmt -p boa_engine; mkdir -p /tmp/evaltest/tests /tmp/evaltest/src && cd /tmp/evaltest && printf '[package]\\nname = \"evaltest\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n\\n[dependencies]\\nboa_engine = { path = \"/app/core/engine\" }\\n\\n[workspace]\\n' > Cargo.toml && echo > src/lib.rs && cp /app/Cargo.lock . && python3 - <<'E'\ns=open('/app/core/engine/src/tests/evaluation.rs').read()\ns=s.replace('use crate::{','use boa_engine::{',1).replace('crate::job::NativeAsyncJob','boa_engine::job::NativeAsyncJob').replace('boa_gc::force_collect','boa_engine::gc::force_collect')\n# drop field-inspecting asserts not accessible externally\ns=s.replace('    assert!(ctx.suspended_awaits.len() < 64 * 2);\\n','').replace('    assert!(ctx.suspended_awaits.is_empty());\\n','')\nopen('/tmp/evaltest/tests/evaluation.rs','w').write(s)\nE\ntimeout 600 env CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"^error|FAILED|panicked at|left:|right:|test result: .*passed\" -A2 | cut -c1-220 | sed -n 1,12p", "timeout": 700000} 
+
+TOOL RESULT: error[E0432]: unresolved import `cow_utils`
+ --> tests/evaluation.rs:6:5
+  |
+--
+error[E0599]: no method named `cow_replace` found for reference `&'static str` in the current scope
+    --> tests/evaluation.rs:1497:47
+     |
+--
+error: could not compile `evaltest` (test "evaluation") due to 2 previous errors
+Shell cwd was reset to /app 
+
+ASSISTANT: My scratch crate needs the `cow-utils` dependency now that the test uses `cow_replace`. Adding it, since it's already in the local cache: 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/evaltest && sed -i 's|^boa_engine = .*|&\\ncow-utils = \"0.1\"|' Cargo.toml && timeout 600 env CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"^error|FAILED|panicked at|left:|right:|test result: .*passed\" -A2 | cut -c1-220 | sed -n 1,12p", "timeout": 700000} 
+
+TOOL RESULT: test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evaluation.rs (/app/target/debug/deps/evaluation-d72ecfb475eff557)
+--
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+   Doc-tests evaltest
+--
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Shell cwd was reset to /app 
+
+ASSISTANT: All 44 pass externally. The no-leak test inspects an internal field, so it only runs inside the crate. Running the full harness, which includes it: 
+
+TOOL CALL [Bash]: {"command": "cargo clippy --offline -p boa_engine 2>&1 | grep -E \"^(warning|error)\" -A6 | head; cargo fmt --all -- --check | head -3; WT=$(git stash create) && /tmp/run_suite.sh \"$WT\" /tmp/suite_wt >/dev/null && cd /tmp/suite_wt && { CARGO_TARGET_DIR=/tmp/suite_target_wt timeout 1500 cargo test --offline -p boa_engine --lib 2>&1 | grep -E \"^test result|FAILED$|panicked\" | sort; CARGO_TARGET_DIR=/tmp/suite_target_wt timeout 1500 cargo test --offline -p boa_engine --test '*' 2>&1 | grep -E \"^test result|FAILED$\" | sort | uniq -c; CARGO_TARGET_DIR=/tmp/suite_target_wt timeout 1500 cargo test --offline -p boa_engine --doc 2>&1 | grep -E \"^test result|FAILED$\"; CARGO_TARGET_DIR=/tmp/suite_target_wt cargo clippy --offline -p boa_engine --tests 2>&1 | grep -E \"^(warning|error)\" -A3 | grep -v \"indoc\\|serde_json.rs:210\\|generated 1 warning\\|^ *|$\\|^--\"; }", "timeout": 4800000} 
+
+TOOL RESULT: test result: FAILED. 1064 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test value::tests::display_object ... FAILED
+test value::tests::display_object_indent ... FAILED
+thread 'value::tests::display_object' (103808) panicked at core/engine/src/value/tests.rs:406:5:
+thread 'value::tests::display_object_indent' (103809) panicked at core/engine/src/value/tests.rs:421:5:
+      3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 184 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.09s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.82s
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "/tmp/run_suite.sh HEAD /tmp/suite_head >/dev/null && cp core/engine/src/tests/evaluation.rs /tmp/suite_head/core/engine/src/tests/evaluation.rs && cd /tmp/suite_head && CARGO_TARGET_DIR=/tmp/suite_target_wt timeout 1500 cargo test --offline -p boa_engine --lib tests::evaluation 2>&1 | grep -E \"^test .*FAILED|^test result|panicked at\" | head -6; rm -rf /tmp/suite_head", "timeout": 1600000} 
+
+TOOL RESULT: Exit code 1
+test tests::evaluation::tracking_suspended_awaits_does_not_leak ... FAILED
+thread 'tests::evaluation::tracking_suspended_awaits_does_not_leak' (106178) panicked at core/engine/src/tests/evaluation.rs:1540:5:
+test result: FAILED. 43 passed; 1 failed; 0 ignored; 0 measured; 1022 filtered out; finished in 0.14s
+pwd: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory 
+
+ASSISTANT: Confirmed: the previous code fails the no-leak test, and the new code passes it. The exit code 1 above only comes from deleting the shell's working directory at the end. Committing: 
+
+TOOL CALL [Bash]: {"command": "git add -A && git commit -q -m \"Don't keep cancellation bookkeeping alive through strong references\n\nThe suspended awaits and guarded promises tracked by the context were\nheld strongly from plain vectors, so an async body awaiting a promise\nthat can never settle (or a guarded promise that never settles) stayed\nalive for the lifetime of the context instead of being collected.\n\nTrack them weakly. For suspended awaits, track what must be settled on\ncancellation (the promise of the async function or module, or the async\ngenerator) instead of resuming the async context: it stays alive as long\nas it is observable, even when the async context itself was collected\nbecause nothing can resume it, so it is still settled with the\ncancellation reason. The async context is discarded so that it is never\nresumed after a cancellation.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline -2 && git status --short; rm -rf /tmp/evaltest"} 
+
+TOOL RESULT: 570bc0dc Don't keep cancellation bookkeeping alive through strong references
+bb1eb116 Make the VM cancellation checkpoint cheap 
+
+ASSISTANT: I found and fixed a memory leak I had introduced. It's commit `570bc0dc` on `evaluation-cancellation`.
+
+**The leak:** to settle stuck async code after a cancellation, the `Context` keeps two lists: suspended `await`s, and guarded module promises. Both held normal (strong) references, which stop the garbage collector from freeing anything they point to. Consider an async function under a handle that awaits a promise that can never settle, like `await new Promise(() => {})`. Nothing else references it, so it would normally be freed, but my list kept it alive for as long as the `Context` lived. A long-running host would keep growing.
+
+**The fix:** both lists now use weak references, so they never keep anything alive by themselves. My first attempt at this broke the earlier fix: if the GC freed a suspended async function before the engine got to it, the function's promise could stay pending forever. So the design changed:
+- Each suspended `await` now records what must be settled on cancellation: the async function's or module's promise, or the async generator.
+- That object stays alive as long as anything can still observe it, even after the GC has freed the suspended function body.
+- On cancellation, the engine rejects that promise (or aborts the generator) directly with the reason, and discards the suspended body so it can never resume.
+
+**New tests:**
+- **No leak:** 200 async functions under a handle each await a promise that can never settle. After a GC run the tracking list is empty. I checked that this test fails on the previous code and passes now.
+- **Freed body is still settled:** the host holds an async function's promise, and the GC frees the function's body. Cancelling the handle afterwards must still reject that promise with the reason. It does.
+
+**Testing:** I reran the engine's existing test suite, using local stand-ins for its test-only dependencies, which can't be downloaded here. The stand-ins themselves break the same two tests (`display_object`, `display_object_indent`) on `main` too.
+- **Unit tests:** 1064 pass (`main`'s 1020 plus my 44), including the test that cancels at all 50 points of a large program.
+- **Integration tests:** 9 pass.
+- **Doc tests:** 184 pass.
+- Clippy, including on the test code inside the crate, and `cargo fmt --check` are clean.
+
+**Still open:**
+- **New error variant:** `Cancelled` is a new variant on the public `EngineError` and `ErasedEngineError` enums. Outside code that matches them exhaustively will need a new arm.
+- **Unrequested public additions:** `Context::current_evaluation_handle`, `EvaluationHandle::ptr_eq`, and `evaluation()` getters on `NativeJob`/`NativeAsyncJob`. I can remove them.
+- **Commit history:** the branch has 19 commits, including one change I later reverted. I can squash it into a few clean commits, which rewrites the branch history.
+
+Tell me if you want either of those last two. If something else is still wrong, the failing test name or output would let me fix it directly. 
+
+== RESULT: cost_usd=27.11166099999998 turns=13 subtype=success
+

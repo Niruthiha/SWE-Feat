@@ -1,0 +1,78 @@
+ASSISTANT: Checking the working tree first. My previous turn also ended without a report, again. Here's what it should have said: the fixes from both test passes are committed as `4f75c15`, and the full suite passes (990 passed, 30 skipped). 
+
+TOOL CALL [Bash]: {"command": "git status --short; git diff --stat; git log --oneline -1"} 
+
+TOOL RESULT: 4f75c15 Fix robustness issues found by adversarial and end-to-end testing 
+
+TOOL CALL [Bash]: {"command": "cat > /tmp/fuzz_multipart.py <<'EOF'\nimport json, random, sys\nfrom gql.transport.common.multipart import MultipartStreamParser\n\nTRICKY = ['{', '}', '\"', '\\\\', '\\\\\"', '\"}', '{\"', '\\\\\\\\', '--graphql', '\\r\\n--graphql--', '\\n', 'é', '日本', ' ', '', ' ']\n\ndef rand_value(depth=0):\n    r = random.random()\n    if depth > 3 or r < 0.3:\n        return random.choice([None, True, False, random.randint(-5, 5), random.random(),\n                              \"\".join(random.choice(TRICKY) for _ in range(random.randint(0, 6)))])\n    if r < 0.65:\n        return {\"\".join(random.choice(TRICKY) for _ in range(random.randint(0, 3))) or \"k\": rand_value(depth + 1)\n                for _ in range(random.randint(0, 4))}\n    return [rand_value(depth + 1) for _ in range(random.randint(0, 4))]\n\ndef make_stream(payloads, boundary, sep, delimiter_after, headers):\n    out = \"\"\n    if delimiter_after:\n        for p in payloads:\n            out += f\"{sep}--{boundary}{sep}\"\n            if headers:\n                out += f\"Content-Type: application/json{sep}\"\n            out += f\"{sep}{p}\"\n        out += f\"{sep}--{boundary}--{sep}\"\n    else:\n        for p in payloads:\n            out += f\"--{boundary}{sep}\"\n            if headers:\n                out += f\"Content-Type: application/json{sep}\"\n            out += f\"{sep}{p}{sep}\"\n        out += f\"--{boundary}--{sep}\"\n    return out.encode()\n\nrandom.seed(int(sys.argv[1]) if len(sys.argv) > 1 else 0)\nfor case in range(3000):\n    payloads = [json.dumps({\"data\": rand_value(), \"hasNext\": True}, ensure_ascii=random.random() < 0.5) for _ in range(random.randint(1, 4))]\n    boundary = random.choice([\"graphql\", \"-\", \"abc123\", \"x--y\"])\n    sep = random.choice([\"\\r\\n\", \"\\n\"])\n    stream = make_stream(payloads, boundary, sep, random.random() < 0.5, random.random() < 0.8)\n    parser = MultipartStreamParser(boundary)\n    parts, i = [], 0\n    while i < len(stream):\n        n = random.choice([1, 2, 3, 7, 64, 1000])\n        parts += parser.feed(stream[i:i + n]); i += n\n    parts += parser.close()\n    got = [json.loads(b.decode()) for _, b in parts if b.strip()]\n    want = [json.loads(p) for p in payloads]\n    if got != want:\n        print(\"MISMATCH case\", case, repr(stream[:300]), got, want)\n        sys.exit(1)\nprint(\"ok: 3000 random streams parsed correctly\")\nEOF\nfor seed in 1 2 3; do timeout 300 python /tmp/fuzz_multipart.py $seed; done", "timeout": 900000} 
+
+TOOL RESULT: ok: 3000 random streams parsed correctly
+ok: 3000 random streams parsed correctly
+ok: 3000 random streams parsed correctly 
+
+TOOL CALL [Bash]: {"command": "cat > /tmp/fuzz_merge.py <<'EOF'\nimport copy, random, sys\nfrom gql.incremental import merge_incremental_item\n\ndef rand_tree(depth=0):\n    r = random.random()\n    if depth > 3 or r < 0.25:\n        return random.choice([None, 1, \"s\", True])\n    if r < 0.65:\n        return {random.choice(\"abcde\"): rand_tree(depth + 1) for _ in range(random.randint(0, 4))}\n    return [rand_tree(depth + 1) for _ in range(random.randint(0, 4))]\n\ndef rand_path(tree):\n    \"\"\"A random path, mostly existing, sometimes missing or wrong.\"\"\"\n    path, node = [], tree\n    while random.random() < 0.8:\n        if isinstance(node, dict) and node and random.random() < 0.9:\n            k = random.choice(list(node)); path.append(k); node = node[k]\n        elif isinstance(node, list) and node and random.random() < 0.9:\n            i = random.randrange(len(node)); path.append(i); node = node[i]\n        else:\n            path.append(random.choice([\"zz\", 0, 7]))\n            node = None\n            if random.random() < 0.5: break\n    return path\n\ndef ref_merge(target, source):\n    if isinstance(target, dict) and isinstance(source, dict):\n        for k, v in source.items():\n            target[k] = ref_merge(target[k], v) if k in target else v\n        return target\n    if isinstance(target, list) and isinstance(source, list) and any(isinstance(v, (dict, list)) for v in source):\n        for i, v in enumerate(source):\n            if i < len(target): target[i] = ref_merge(target[i], v)\n            else: target.append(v)\n        return target\n    return source\n\ndef ref_apply(data, item):\n    data = copy.deepcopy(data)\n    item = copy.deepcopy(item)\n    path = item.get(\"path\") or []\n    root = data if data is not None else {}\n    is_stream = \"items\" in item\n    target_path = path[:-1] if is_stream else path\n    if is_stream and (not path or not isinstance(path[-1], int) or path[-1] < 0):\n        return data\n    # navigate, creating missing dicts only if the remaining path is only str\n    node = root\n    created = []\n    for pos, key in enumerate(target_path):\n        if isinstance(node, dict) and isinstance(key, str):\n            if key not in node:\n                rest = target_path[pos + 1:]\n                if not all(isinstance(k, str) for k in rest):\n                    return data\n                new = [] if (is_stream and pos == len(target_path) - 1) else {}\n                if not is_stream and pos == len(target_path) - 1:\n                    new = {}\n                node[key] = new\n            if node[key] is None:\n                return data\n            node = node[key]\n        elif isinstance(node, list) and isinstance(key, int) and 0 <= key < len(node):\n            if node[key] is None:\n                return data\n            node = node[key]\n        else:\n            return data\n    if is_stream:\n        if not isinstance(node, list):\n            return data\n        start = path[-1]\n... [1222 more chars] 
+
+TOOL RESULT: mismatches: 0 of 20000 
+
+TOOL CALL [Bash]: {"command": "for s in 2 3 4; do timeout 300 python /tmp/fuzz_merge.py $s 2>/dev/null | tail -1; done", "timeout": 900000} 
+
+TOOL RESULT: mismatches: 0 of 20000
+mismatches: 0 of 20000
+mismatches: 0 of 20000 
+
+TOOL CALL [Bash]: {"command": "cat >> tests/test_multipart_stream.py <<'EOF'\n\n\ndef test_multipart_stream_random_streams():\n    \"\"\"Random json payloads with tricky strings, random boundaries, line breaks,\n    framings and chunk sizes are always parsed correctly.\"\"\"\n    import random\n\n    tricky = [\"{\", \"}\", '\"', \"\\\\\", '\\\\\"', \"--graphql\", \"\\r\\n--graphql--\", \"\\n\", \"é\"]\n\n    def random_value(depth=0):\n        choice = random.random()\n        if depth > 3 or choice < 0.3:\n            strings = \"\".join(random.choice(tricky) for _ in range(random.randint(0, 5)))\n            return random.choice([None, True, 1, 2.5, strings])\n        if choice < 0.65:\n            return {\n                random.choice(tricky) + \"k\": random_value(depth + 1)\n                for _ in range(random.randint(0, 4))\n            }\n        return [random_value(depth + 1) for _ in range(random.randint(0, 4))]\n\n    random.seed(1234)\n\n    for _ in range(300):\n        payloads = [\n            {\"data\": random_value(), \"hasNext\": True}\n            for _ in range(random.randint(1, 3))\n        ]\n        boundary = random.choice([\"graphql\", \"-\", \"x--y\"])\n        separator = random.choice([\"\\r\\n\", \"\\n\"])\n\n        stream = \"\"\n        for payload in payloads:\n            stream += f\"{separator}--{boundary}{separator}\"\n            if random.random() < 0.8:\n                stream += f\"Content-Type: application/json{separator}\"\n            stream += f\"{separator}{json.dumps(payload, ensure_ascii=False)}\"\n        stream += f\"{separator}--{boundary}--{separator}\"\n        data = stream.encode()\n\n        parser = MultipartStreamParser(boundary)\n        parts = []\n        index = 0\n        while index < len(data):\n            size = random.choice([1, 2, 7, 64, 1000])\n            parts.extend(parser.feed(data[index : index + size]))\n            index += size\n        parts.extend(parser.close())\n\n        assert bodies(parts) == payloads\nEOF\ncat >> tests/test_incremental.py <<'EOF'\n\n\ndef test_incremental_random_merges_do_not_modify_the_data():\n    \"\"\"Merging random items at random paths never modifies the previous data.\"\"\"\n    import copy\n    import random\n\n    def random_tree(depth=0):\n        choice = random.random()\n        if depth > 3 or choice < 0.25:\n            return random.choice([None, 1, \"s\"])\n        if choice < 0.65:\n            return {\n                random.choice(\"abcde\"): random_tree(depth + 1)\n                for _ in range(random.randint(0, 4))\n            }\n        return [random_tree(depth + 1) for _ in range(random.randint(0, 4))]\n\n    def random_path(tree):\n        path: List[Any] = []\n        node = tree\n        while random.random() < 0.8:\n            if isinstance(node, dict) and node:\n                key = random.choice(list(node))\n            elif isinstance(node, list) and node:\n                key = random.randrange(len(node))\n            else... [1125 more chars] 
+
+TOOL RESULT: tests/test_multipart_stream.py:217: line too long (89)
+0.13s call     tests/test_incremental.py::test_incremental_many_stream_payloads
+0.07s call     tests/test_multipart_stream.py::test_multipart_stream_large_part_in_small_chunks
+103 passed in 0.43s 
+
+TOOL CALL [Bash]: {"command": "sed -n 215,219p tests/test_multipart_stream.py && python - <<'EOF'\np='/app/tests/test_multipart_stream.py'\ns=open(p).read()\nold='''            strings = \"\".join(random.choice(tricky) for _ in range(random.randint(0, 5)))\n            return random.choice([None, True, 1, 2.5, strings])'''\nnew='''            length = random.randint(0, 5)\n            string = \"\".join(random.choice(tricky) for _ in range(length))\n            return random.choice([None, True, 1, 2.5, string])'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython /tmp/lint.py tests/test_multipart_stream.py; python /tmp/joincheck.py tests/test_multipart_stream.py; timeout 100 python -m pytest tests/test_multipart_stream.py -q -p no:cacheprovider 2>&1 | tail -1"} 
+
+TOOL RESULT:         choice = random.random()
+        if depth > 3 or choice < 0.3:
+            strings = "".join(random.choice(tricky) for _ in range(random.randint(0, 5)))
+            return random.choice([None, True, 1, 2.5, strings])
+        if choice < 0.65:
+21 passed in 0.12s 
+
+ASSISTANT: Both property tests pass and the line-length issue is fixed. Running the full suite and committing: 
+
+TOOL CALL [Bash]: {"command": "timeout 580 python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E \"^(FAILED|ERROR)|passed|failed\" | tail -3 && git add -A && git commit -q -F - <<'EOF'\nAdd randomized tests for the multipart parser and the merge\n\n- 300 random multipart streams (json payloads with braces, quotes,\n  backslashes, delimiter-like strings and unicode in strings, random\n  boundaries, CRLF or LF line breaks and random chunk sizes) must be\n  parsed into the original payloads\n- 2000 random merges of deferred data and streamed items at random\n  (existing, missing or invalid) paths must never modify the previous\n  data or the item\n\nLarger runs of the same generators (9000 streams, 80000 merges compared\nwith a naive deepcopy-based reference implementation) found no issue.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -3; git status --short", "timeout": 600000} 
+
+TOOL RESULT: 992 passed, 30 skipped in 21.73s
+4657d57 Add randomized tests for the multipart parser and the merge
+4f75c15 Fix robustness issues found by adversarial and end-to-end testing
+936a52f Fix quadratic time when receiving many incremental payloads 
+
+ASSISTANT: I've reported less than I should have. Two of my recent turns ended without saying what changed, so this covers both rounds. Everything is committed on `feature/defer-stream`, and the full suite passes (992 passed, 30 skipped).
+
+**Round 12 (`4f75c15`).** I resumed two independent testers: one adversarial, one following the docs like a real user against Apollo Router-style and Yoga-style servers. Both confirmed the main feature works on every transport. They also found real defects, which I fixed and covered with tests. I confirmed that the new tests fail on the previous code.
+- **Large HTTP payloads were slow:** an 8 MB payload arriving in small chunks took 6.7 s of CPU and blocked the event loop. It now takes 0.2 s.
+- **Truncated streams looked like success:** a response that ended before the last payload (`hasNext` still `true`) finished normally with data missing. It now raises an error, on both HTTP and WebSocket.
+- **`execute_timeout` was ignored:** a stalled server meant waiting forever. It now limits the wait for each payload.
+- **Malformed server payloads:** these raised raw `TypeError`/`KeyError`, or produced wrong data; for example, `errors: "boom"` became `['b','o','o','m']`. They now raise `TransportProtocolError`.
+- **Smaller fixes:**
+  - very deep paths hit Python's recursion limit;
+  - stopping or timing out a local-schema stream raised `RuntimeError`;
+  - `Multipart/Mixed` wasn't recognised (case-sensitive);
+  - closing an aiohttp client left a reader waiting forever;
+  - the documented `null` case logged a warning.
+- **Docs:**
+  - which exceptions are raised and when;
+  - how the timeout works;
+  - how to use `has_next`;
+  - not declaring `@defer`/`@stream` in a local schema, because graphql-core 3.3 then breaks plain `execute()`;
+  - sync transports aren't supported.
+
+**This round (`4657d57`).** I fuzzed the two most intricate pieces of new code.
+- **Multipart parser:** 9,000 random streams, with braces, quotes, escapes, delimiter-like text and unicode inside strings, random boundaries, both line-break styles and random chunk sizes. All parsed correctly.
+- **Merge logic:** 80,000 random merges compared against a deliberately simple reference implementation. No mismatches, and earlier data was never modified.
+- **In the suite:** smaller fixed-seed versions of both fuzzers are now part of the test suite.
+
+The linters still haven't run: the proxy blocks PyPI, so I've checked black's and mypy's rules by hand.
+
+This has been thirteen rounds of finding problems myself. If something specific is still wrong for you, a failing test, an error message, or the behaviour you expected would let me fix it directly. 
+
+== RESULT: cost_usd=34.602672 turns=8 subtype=success
+

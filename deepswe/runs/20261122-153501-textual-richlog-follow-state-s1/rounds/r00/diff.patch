@@ -1,0 +1,978 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f34ee2b40..03f39a6f5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
+ The format is based on [Keep a Changelog](http://keepachangelog.com/)
+ and this project adheres to [Semantic Versioning](http://semver.org/).
+ 
++## Unreleased
++
++### Added
++
++- Added `Log.is_following_end`, `Log.follow_end`, and `Log.FollowChanged`
++- Added `RichLog.is_following_end`, `RichLog.follow_end`, and `RichLog.FollowChanged`
++- Added `examples/rich_log_follow_state.py`
++
++### Fixed
++
++- Fixed `RichLog` scrolling back to the end on write after the user has scrolled up
++- `Log` and `RichLog` keep the viewport stable when not following the end and lines are added or pruned by `max_lines`
++- Fixed `RichLog.write(..., expand=True)` not expanding / justifying to the full width with current Rich
++- Expanded `RichLog` entries are re-rendered when the widget is resized or `min_width` changes
++
+ ## [8.1.1] - 2026-03-10
+ 
+ ### Fixed
+diff --git a/examples/rich_log_follow_state.py b/examples/rich_log_follow_state.py
+new file mode 100644
+index 000000000..bdc828445
+--- /dev/null
++++ b/examples/rich_log_follow_state.py
+@@ -0,0 +1,139 @@
++"""
++Demonstrates the "follow the end" behaviour of Log and RichLog.
++
++Scroll up in either log to stop following; new lines will then be appended
++without moving the viewport. Scroll back to the end (or press a "Follow"
++button) to resume following.
++
++Run with:
++
++    python rich_log_follow_state.py
++"""
++
++from __future__ import annotations
++
++from rich.text import Text
++
++from textual import on
++from textual.app import App, ComposeResult
++from textual.containers import Horizontal, Vertical
++from textual.widgets import Button, Footer, Log, RichLog
++
++
++class RichLogFollowStateApp(App[None]):
++    """Shows follow state changes for a Log and a RichLog."""
++
++    CSS = """
++    #logs {
++        height: 1fr;
++    }
++    #logs > Log, #logs > RichLog {
++        width: 1fr;
++        border: round $primary;
++    }
++    #buttons {
++        height: auto;
++    }
++    #buttons Button {
++        margin: 0 1;
++    }
++    #events {
++        height: 10;
++        border: round $secondary;
++    }
++    """
++
++    def __init__(self) -> None:
++        super().__init__()
++        self._log_count = 0
++        self._rich_count = 0
++
++    def compose(self) -> ComposeResult:
++        with Horizontal(id="logs"):
++            yield Log(id="log", max_lines=500)
++            yield RichLog(id="rich", max_lines=500, min_width=20)
++        with Horizontal(id="buttons"):
++            yield Button("Follow Log", id="follow-log")
++            yield Button("Follow RichLog", id="follow-rich")
++            yield Button("Write expanded", id="write-expanded")
++            yield Button("Append Log", id="append-log")
++            yield Button("Append RichLog", id="append-rich")
++            yield Button("Clear events", id="clear-events")
++        with Vertical():
++            yield RichLog(id="events")
++        yield Footer()
++
++    def on_mount(self) -> None:
++        self.query_one("#log", Log).border_title = "Log"
++        self.query_one("#rich", RichLog).border_title = "RichLog"
++        self.query_one("#events", RichLog).border_title = "Events"
++        for _ in range(50):
++            self._append_log()
++            self._append_rich()
++
++    def _append_log(self) -> None:
++        self._log_count += 1
++        self.query_one("#log", Log).write_line(f"Log line {self._log_count}")
++
++    def _append_rich(self) -> None:
++        self._rich_count += 1
++        self.query_one("#rich", RichLog).write(f"RichLog line {self._rich_count}")
++
++    def _record(
++        self, widget_id: str | None, following: bool, scroll_y: float, max_y: int
++    ) -> None:
++        self.query_one("#events", RichLog).write(
++            f"FollowChanged #{widget_id}: is_following_end={following} "
++            f"scroll_y={scroll_y:g} max_scroll_y={max_y}"
++        )
++
++    @on(Log.FollowChanged)
++    def log_follow_changed(self, event: Log.FollowChanged) -> None:
++        self._record(
++            event.widget.id,
++            event.is_following_end,
++            event.scroll_y,
++            event.max_scroll_y,
++        )
++
++    @on(RichLog.FollowChanged)
++    def rich_log_follow_changed(self, event: RichLog.FollowChanged) -> None:
++        if event.widget.id == "events":
++            return
++        self._record(
++            event.widget.id,
++            event.is_following_end,
++            event.scroll_y,
++            event.max_scroll_y,
++        )
++
++    @on(Button.Pressed, "#follow-log")
++    def follow_log(self) -> None:
++        self.query_one("#log", Log).follow_end()
++
++    @on(Button.Pressed, "#follow-rich")
++    def follow_rich(self) -> None:
++        self.query_one("#rich", RichLog).follow_end()
++
++    @on(Button.Pressed, "#write-expanded")
++    def write_expanded(self) -> None:
++        self.query_one("#rich", RichLog).write(
++            Text("Expanded entry", style="reverse", justify="center"), expand=True
++        )
++
++    @on(Button.Pressed, "#append-log")
++    def append_log(self) -> None:
++        self._append_log()
++
++    @on(Button.Pressed, "#append-rich")
++    def append_rich(self) -> None:
++        self._append_rich()
++
++    @on(Button.Pressed, "#clear-events")
++    def clear_events(self) -> None:
++        self.query_one("#events", RichLog).clear()
++
++
++if __name__ == "__main__":
++    app = RichLogFollowStateApp()
++    app.run()
+diff --git a/src/textual/_log_follow.py b/src/textual/_log_follow.py
+new file mode 100644
+index 000000000..80043e003
+--- /dev/null
++++ b/src/textual/_log_follow.py
+@@ -0,0 +1,162 @@
++"""Shared "follow the end" behaviour for the `Log` and `RichLog` widgets."""
++
++from __future__ import annotations
++
++from typing import TYPE_CHECKING
++
++from textual.message import Message
++
++if TYPE_CHECKING:
++    from textual.scroll_view import ScrollView
++
++
++class FollowChangedMessage(Message):
++    """Base class for messages posted when a log starts or stops following the end."""
++
++    def __init__(
++        self,
++        widget: ScrollView,
++        is_following_end: bool,
++        scroll_y: float,
++        max_scroll_y: int,
++    ) -> None:
++        """
++        Args:
++            widget: The log widget whose follow state changed.
++            is_following_end: `True` if the log is now following the end.
++            scroll_y: The vertical scroll offset at the time of the change.
++            max_scroll_y: The maximum vertical scroll offset at the time of the change.
++        """
++        self.widget = widget
++        """The log widget whose follow state changed."""
++        self.is_following_end = is_following_end
++        """`True` if the log is now following the end, otherwise `False`."""
++        self.scroll_y = scroll_y
++        """The vertical scroll offset at the time of the change."""
++        self.max_scroll_y = max_scroll_y
++        """The maximum vertical scroll offset at the time of the change."""
++        super().__init__()
++
++    @property
++    def control(self) -> ScrollView:
++        """An alias for [widget][textual._log_follow.FollowChangedMessage.widget]."""
++        return self.widget
++
++
++class FollowEndMixin:
++    """Mixin for scroll views which track whether they are "following" the end.
++
++    The view follows the end while the user is scrolled to the bottom. Scrolling
++    away from the end stops following; scrolling back to the end restores it.
++
++    Must be mixed in *before* `ScrollView`.
++    """
++
++    FollowChanged: type[FollowChangedMessage]
++
++    _following_end: bool = True
++    _follow_animation_target: int | None = None
++
++    @property
++    def is_following_end(self) -> bool:
++        """Is the widget currently following the end of its content?"""
++        return self._following_end
++
++    def _set_following_end(self, following: bool) -> None:
++        """Set the follow state, posting a `FollowChanged` message on change.
++
++        Args:
++            following: New follow state.
++        """
++        if following == self._following_end:
++            return
++        self._following_end = following
++        widget: ScrollView = self  # type: ignore[assignment]
++        widget.post_message(
++            self.FollowChanged(
++                widget, following, widget.scroll_y, widget.max_scroll_y
++            )
++        )
++
++    def _is_at_scroll_end(self) -> bool:
++        """Is the vertical scroll position at (or beyond) the end?"""
++        widget: ScrollView = self  # type: ignore[assignment]
++        return round(widget.scroll_y) >= widget.max_scroll_y
++
++    def _update_follow_from_scroll(self) -> None:
++        """Update the follow state from the current scroll position."""
++        widget: ScrollView = self  # type: ignore[assignment]
++        if self._is_at_scroll_end():
++            self._set_following_end(True)
++            return
++        target = self._follow_animation_target
++        if target is not None and widget.scroll_target_y == target:
++            # Intermediate frame of an animated scroll to the end.
++            return
++        self._follow_animation_target = None
++        self._set_following_end(False)
++
++    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
++        super().watch_scroll_y(old_value, new_value)  # type: ignore[misc]
++        self._update_follow_from_scroll()
++
++    def follow_end(self, animate: bool = False) -> None:
++        """Scroll to the end and resume following new content.
++
++        Args:
++            animate: Animate the scroll to the end.
++        """
++        widget: ScrollView = self  # type: ignore[assignment]
++        if animate and not self._is_at_scroll_end():
++            self._set_following_end(True)
++            self._follow_animation_target = widget.max_scroll_y
++            widget.scroll_end(
++                animate=True,
++                immediate=True,
++                x_axis=False,
++                on_complete=self._follow_animation_complete,
++            )
++        else:
++            self._follow_animation_target = None
++            widget.scroll_end(animate=False, immediate=True, x_axis=False)
++            self._set_following_end(True)
++
++    def _follow_animation_complete(self) -> None:
++        """Called when an animated `follow_end` completes."""
++        self._follow_animation_target = None
++        if self._following_end and not self._is_at_scroll_end():
++            # Content may have been added while animating.
++            widget: ScrollView = self  # type: ignore[assignment]
++            widget.scroll_end(animate=False, immediate=True, x_axis=False)
++
++    def _should_scroll_on_write(self, scroll_end: bool | None) -> bool:
++        """Should a write scroll to the end?
++
++        Args:
++            scroll_end: Explicit scroll request, or `None` to use auto scroll.
++        """
++        if scroll_end is not None:
++            return scroll_end
++        widget: ScrollView = self  # type: ignore[assignment]
++        return (
++            bool(getattr(widget, "auto_scroll", True))
++            and self._following_end
++            and not widget.is_vertical_scrollbar_grabbed
++        )
++
++    def _shift_scroll_y(self, delta: int) -> None:
++        """Shift the scroll position without animation (to keep the viewport stable).
++
++        Args:
++            delta: Lines to move the scroll position by.
++        """
++        if not delta:
++            return
++        widget: ScrollView = self  # type: ignore[assignment]
++        animator = widget.app.animator
++        if animator.is_being_animated(widget, "scroll_y"):
++            # Jump to the animation's destination, then shift from there.
++            animator.force_stop_animation(widget, "scroll_y")
++        new_y = max(0, round(widget.scroll_y) + delta)
++        widget.scroll_target_y = new_y
++        widget.scroll_y = new_y
+diff --git a/src/textual/widgets/_log.py b/src/textual/widgets/_log.py
+index bcf9c8713..e5efb05cb 100644
+--- a/src/textual/widgets/_log.py
++++ b/src/textual/widgets/_log.py
+@@ -10,6 +10,7 @@ from rich.text import Text
+ 
+ from textual import work
+ from textual._line_split import line_split
++from textual._log_follow import FollowChangedMessage, FollowEndMixin
+ from textual.cache import LRUCache
+ from textual.geometry import Size
+ from textual.reactive import var
+@@ -23,9 +24,16 @@ if TYPE_CHECKING:
+ _sub_escape = re.compile("[\u0000-\u0014]").sub
+ 
+ 
+-class Log(ScrollView, can_focus=True):
++class Log(FollowEndMixin, ScrollView, can_focus=True):
+     """A widget to log text."""
+ 
++    class FollowChanged(FollowChangedMessage):
++        """Posted when the log starts or stops following the end.
++
++        Can be handled using `on_log_follow_changed` in a subclass of
++        [`Log`][textual.widgets.Log] or in a parent widget in the DOM.
++        """
++
+     ALLOW_SELECT = True
+     DEFAULT_CSS = """
+     Log {
+@@ -140,10 +148,14 @@ class Log(ScrollView, can_focus=True):
+             max_length = max(cell_len(_process_line(line)) for line in lines)
+             self.app.call_from_thread(self._update_maximum_width, updates, max_length)
+ 
+-    def _prune_max_lines(self) -> None:
+-        """Prune lines if there are more than the maximum."""
++    def _prune_max_lines(self) -> int:
++        """Prune lines if there are more than the maximum.
++
++        Returns:
++            Number of lines removed.
++        """
+         if self.max_lines is None:
+-            return
++            return 0
+         remove_lines = len(self._lines) - self.max_lines
+         if remove_lines > 0:
+             _cache = self._render_line_cache
+@@ -158,6 +170,8 @@ class Log(ScrollView, can_focus=True):
+             for y, line in updated_cache.items():
+                 _cache[y] = line
+             del self._lines[:remove_lines]
++            return remove_lines
++        return 0
+ 
+     def write(
+         self,
+@@ -173,7 +187,6 @@ class Log(ScrollView, can_focus=True):
+         Returns:
+             The `Log` instance.
+         """
+-        is_vertical_scroll_end = self.is_vertical_scroll_end
+         if data:
+             if not self._lines:
+                 self._lines.append("")
+@@ -185,15 +198,28 @@ class Log(ScrollView, can_focus=True):
+                 self.refresh_lines(len(self._lines) - 1)
+                 if ending:
+                     self._lines.append("")
+-            self.virtual_size = Size(self._width, self.line_count)
+ 
++        removed_lines = 0
+         if self.max_lines is not None and len(self._lines) > self.max_lines:
+-            self._prune_max_lines()
++            removed_lines = self._prune_max_lines()
++        self.virtual_size = Size(self._width, self.line_count)
++        self._scroll_after_write(scroll_end, removed_lines)
++        return self
++
++    def _scroll_after_write(self, scroll_end: bool | None, removed_lines: int) -> None:
++        """Follow the end, or keep the viewport stable, after a write.
+ 
+-        auto_scroll = self.auto_scroll if scroll_end is None else scroll_end
+-        if auto_scroll:
++        Args:
++            scroll_end: Explicit scroll request, or `None` to use `auto_scroll`.
++            removed_lines: Number of lines pruned from the top of the log.
++        """
++        if self._should_scroll_on_write(scroll_end):
+             self.scroll_end(animate=False, immediate=True, x_axis=False)
+-        return self
++        else:
++            if removed_lines:
++                self._shift_scroll_y(-removed_lines)
++                self.refresh()
++            self._set_following_end(self._is_at_scroll_end())
+ 
+     def write_line(
+         self,
+@@ -226,26 +252,20 @@ class Log(ScrollView, can_focus=True):
+         Returns:
+             The `Log` instance.
+         """
+-        is_vertical_scroll_end = self.is_vertical_scroll_end
+-        auto_scroll = self.auto_scroll if scroll_end is None else scroll_end
+         new_lines = []
+         for line in lines:
+             new_lines.extend(line.splitlines())
+         start_line = len(self._lines)
+         self._lines.extend(new_lines)
++        removed_lines = 0
+         if self.max_lines is not None and len(self._lines) > self.max_lines:
+-            self._prune_max_lines()
++            removed_lines = self._prune_max_lines()
++            start_line -= removed_lines
+         self.virtual_size = Size(self._width, len(self._lines))
+         self._update_size(self._updates, new_lines)
+-        self.refresh_lines(start_line, len(new_lines))
+-        if (
+-            auto_scroll
+-            and not self.is_vertical_scrollbar_grabbed
+-            and is_vertical_scroll_end
+-        ):
+-            self.scroll_end(animate=False, immediate=True, x_axis=False)
+-        else:
+-            self.refresh()
++        self.refresh_lines(max(0, start_line), len(new_lines))
++        self._scroll_after_write(scroll_end, removed_lines)
++        self.refresh()
+         return self
+ 
+     def clear(self) -> Self:
+@@ -260,8 +280,15 @@ class Log(ScrollView, can_focus=True):
+         self._updates += 1
+         self.virtual_size = Size(0, 0)
+         self._clear_y = 0
++        self.scroll_to(0, 0, animate=False, immediate=True)
++        self._follow_animation_target = None
++        self._set_following_end(True)
+         return self
+ 
++    def on_resize(self) -> None:
++        if self._following_end and self.auto_scroll:
++            self.scroll_end(animate=False, immediate=True, x_axis=False)
++
+     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
+         """Get the text under the selection.
+ 
+diff --git a/src/textual/widgets/_rich_log.py b/src/textual/widgets/_rich_log.py
+index c2d8c7fac..e0847250a 100644
+--- a/src/textual/widgets/_rich_log.py
++++ b/src/textual/widgets/_rich_log.py
+@@ -13,6 +13,7 @@ from rich.protocol import is_renderable
+ from rich.segment import Segment
+ from rich.text import Text
+ 
++from textual._log_follow import FollowChangedMessage, FollowEndMixin
+ from textual.cache import LRUCache
+ from textual.events import Resize
+ from textual.geometry import Size
+@@ -44,9 +45,34 @@ class DeferredRender(NamedTuple):
+     """Enable automatic scroll to end, or `None` to use `self.auto_scroll`."""
+ 
+ 
+-class RichLog(ScrollView, can_focus=True):
++class _LogEntry:
++    """Book-keeping for a single write to a `RichLog`."""
++
++    __slots__ = ["renderable", "shrink", "line_count", "pruned"]
++
++    def __init__(
++        self, renderable: RenderableType | None, shrink: bool, line_count: int
++    ) -> None:
++        self.renderable = renderable
++        """The renderable, if the entry should be re-rendered when the width changes."""
++        self.shrink = shrink
++        """The `shrink` argument used when writing."""
++        self.line_count = line_count
++        """Number of lines in `RichLog.lines` belonging to this entry."""
++        self.pruned = False
++        """Have lines been pruned from the top of this entry (due to `max_lines`)?"""
++
++
++class RichLog(FollowEndMixin, ScrollView, can_focus=True):
+     """A widget for logging Rich renderables and text."""
+ 
++    class FollowChanged(FollowChangedMessage):
++        """Posted when the log starts or stops following the end.
++
++        Can be handled using `on_rich_log_follow_changed` in a subclass of
++        [`RichLog`][textual.widgets.RichLog] or in a parent widget in the DOM.
++        """
++
+     DEFAULT_CSS = """
+     RichLog{
+         background: $surface;
+@@ -105,6 +131,10 @@ class RichLog(ScrollView, can_focus=True):
+         self._line_cache = LRUCache(1024)
+         self._deferred_renders: deque[DeferredRender] = deque()
+         """Queue of deferred renderables to be rendered."""
++        self._entries: deque[_LogEntry] = deque()
++        """One entry per write, in the same order as `lines`."""
++        self._expand_width: int | None = None
++        """The content width used to render expanded entries."""
+         self.min_width = min_width
+         """Minimum width of renderables."""
+         self.wrap = wrap
+@@ -133,10 +163,20 @@ class RichLog(ScrollView, can_focus=True):
+         if event.size.width and not self._size_known:
+             # This size is known for the first time.
+             self._size_known = True
++            self._expand_width = self.scrollable_content_region.width
+             deferred_renders = self._deferred_renders
+             while deferred_renders:
+                 deferred_render = deferred_renders.popleft()
+                 self.write(*deferred_render)
++        elif self._size_known:
++            if self.scrollable_content_region.width != self._expand_width:
++                self._rerender_expanded()
++            elif self._following_end and self.auto_scroll:
++                self.scroll_end(animate=False, immediate=True, x_axis=False)
++
++    def watch_min_width(self) -> None:
++        if getattr(self, "_size_known", False):
++            self._rerender_expanded()
+ 
+     def get_content_width(self, container: Size, viewport: Size) -> int:
+         if self._size_known:
+@@ -213,14 +253,60 @@ class RichLog(ScrollView, can_focus=True):
+             return self
+ 
+         renderable = self._make_renderable(content)
+-        auto_scroll = self.auto_scroll if scroll_end is None else scroll_end
++        strips = self._render_strips(renderable, width, expand, shrink)
++        self._widest_line_width = max(
++            self._widest_line_width, *(strip.cell_length for strip in strips)
++        )
++        self.lines.extend(strips)
++        rerenderable: RenderableType | None = None
++        if expand and width is None:
++            # Keep the renderable, so it may be expanded again if the width changes.
++            rerenderable = (
++                renderable.copy() if isinstance(renderable, Text) else renderable
++            )
++        self._entries.append(_LogEntry(rerenderable, shrink, len(strips)))
++        removed_lines = self._prune_max_lines()
++
++        # Update the virtual size - the width may have changed after adding
++        # the new line(s), and the height will definitely have changed.
++        self.virtual_size = Size(self._widest_line_width, len(self.lines))
+ 
++        if self._should_scroll_on_write(scroll_end):
++            if animate:
++                self.follow_end(animate=True)
++            else:
++                self.scroll_end(animate=False, immediate=True, x_axis=False)
++        else:
++            self._shift_scroll_y(-removed_lines)
++            self._set_following_end(self._is_at_scroll_end())
++
++        return self
++
++    def _render_strips(
++        self,
++        renderable: RenderableType,
++        width: int | None,
++        expand: bool,
++        shrink: bool,
++    ) -> list[Strip]:
++        """Render a renderable into strips.
++
++        Args:
++            renderable: A Rich renderable.
++            width: Width to render, or `None` to calculate from the other arguments.
++            expand: Permit expanding of content to the width of the content region.
++            shrink: Permit shrinking of content to fit within the content region.
++
++        Returns:
++            A list of strips.
++        """
+         console = self.app.console
+         render_options = console.options
+ 
+         if isinstance(renderable, Text) and not self.wrap:
+             render_options = render_options.update(overflow="ignore", no_wrap=True)
+ 
++        expanded = False
+         if width is not None:
+             # Use the width specified by the caller.
+             # We ignore `expand` and `shrink` when a width is specified.
+@@ -237,7 +323,8 @@ class RichLog(ScrollView, can_focus=True):
+ 
+             if expand and renderable_width < scrollable_content_width:
+                 # Expand the renderable to the width of the scrollable content region.
+-                render_width = max(renderable_width, scrollable_content_width)
++                render_width = scrollable_content_width
++                expanded = True
+ 
+             if shrink and renderable_width > scrollable_content_width:
+                 # Shrink the renderable down to fit within the scrollable content region.
+@@ -249,39 +336,87 @@ class RichLog(ScrollView, can_focus=True):
+         render_options = render_options.update_width(render_width)
+ 
+         # Render into (possibly) wrapped lines.
+-        segments = self.app.console.render(renderable, render_options)
++        segments = console.render(renderable, render_options)
+         lines = list(Segment.split_lines(segments))
+ 
+         if not lines:
+-            self._widest_line_width = max(render_width, self._widest_line_width)
+-            self.lines.append(Strip.blank(render_width))
+-        else:
+-            strips = Strip.from_lines(lines)
+-            for strip in strips:
+-                strip.adjust_cell_length(render_width)
+-            self.lines.extend(strips)
+-
+-            if self.max_lines is not None and len(self.lines) > self.max_lines:
+-                self._start_line += len(self.lines) - self.max_lines
+-                self.refresh()
+-                self.lines = self.lines[-self.max_lines :]
+-
+-            # Compute the width after wrapping and trimming
+-            # TODO - this is wrong because if we trim a long line, the max width
+-            #  could decrease, but we don't look at which lines were trimmed here.
+-            self._widest_line_width = max(
+-                self._widest_line_width,
+-                max(sum([segment.cell_length for segment in _line]) for _line in lines),
+-            )
++            return [Strip.blank(render_width)]
+ 
+-        # Update the virtual size - the width may have changed after adding
+-        # the new line(s), and the height will definitely have changed.
+-        self.virtual_size = Size(self._widest_line_width, len(self.lines))
++        strips = Strip.from_lines(lines)
++        if expanded:
++            # Pad to the full width, so that the background (and any justification)
++            # covers the full width of the log.
++            strips = [strip.adjust_cell_length(render_width) for strip in strips]
++        return strips
+ 
+-        if auto_scroll:
+-            self.scroll_end(animate=animate, immediate=False, x_axis=False)
++    def _prune_max_lines(self) -> int:
++        """Remove lines from the top of the log if there are more than `max_lines`.
+ 
+-        return self
++        Returns:
++            Number of lines removed.
++        """
++        if self.max_lines is None:
++            return 0
++        remove_lines = len(self.lines) - self.max_lines
++        if remove_lines <= 0:
++            return 0
++        self._start_line += remove_lines
++        del self.lines[:remove_lines]
++        entries = self._entries
++        remaining = remove_lines
++        while remaining and entries:
++            entry = entries[0]
++            if entry.line_count <= remaining:
++                remaining -= entry.line_count
++                entries.popleft()
++            else:
++                entry.line_count -= remaining
++                entry.pruned = True
++                remaining = 0
++        self.refresh()
++        return remove_lines
++
++    def _rerender_expanded(self) -> None:
++        """Re-render expanded entries, as the available width has changed."""
++        self._expand_width = self.scrollable_content_region.width
++        if not any(entry.renderable is not None for entry in self._entries):
++            return
++
++        old_scroll_y = round(self.scroll_y)
++        new_scroll_y: int | None = None
++        new_lines: list[Strip] = []
++        y = 0
++        for entry in self._entries:
++            start = y
++            y += entry.line_count
++            if entry.renderable is not None:
++                strips = self._render_strips(
++                    entry.renderable, None, True, entry.shrink
++                )
++                if entry.pruned:
++                    strips = strips[-entry.line_count :]
++            else:
++                strips = self.lines[start:y]
++            if new_scroll_y is None and old_scroll_y < y:
++                # Keep the line at the top of the viewport stable.
++                offset = min(old_scroll_y - start, len(strips) - 1)
++                new_scroll_y = len(new_lines) + offset
++            entry.line_count = len(strips)
++            new_lines.extend(strips)
++
++        self.lines = new_lines
++        self._widest_line_width = max(
++            (strip.cell_length for strip in new_lines), default=0
++        )
++        self._line_cache.clear()
++        removed_lines = self._prune_max_lines()
++        self.virtual_size = Size(self._widest_line_width, len(self.lines))
++        self.refresh()
++
++        if self._following_end:
++            self.scroll_end(animate=False, immediate=True, x_axis=False)
++        elif new_scroll_y is not None:
++            self._shift_scroll_y(new_scroll_y - removed_lines - old_scroll_y)
+ 
+     def clear(self) -> Self:
+         """Clear the text log.
+@@ -290,11 +425,15 @@ class RichLog(ScrollView, can_focus=True):
+             The `RichLog` instance.
+         """
+         self.lines.clear()
++        self._entries.clear()
+         self._line_cache.clear()
+         self._start_line = 0
+         self._widest_line_width = 0
+         self._deferred_renders.clear()
+         self.virtual_size = Size(0, len(self.lines))
++        self.scroll_to(0, 0, animate=False, immediate=True)
++        self._follow_animation_target = None
++        self._set_following_end(True)
+         self.refresh()
+         return self
+ 
+diff --git a/tests/test_log_follow.py b/tests/test_log_follow.py
+new file mode 100644
+index 000000000..871b9c6b5
+--- /dev/null
++++ b/tests/test_log_follow.py
+@@ -0,0 +1,202 @@
++from __future__ import annotations
++
++import pytest
++from rich.text import Text
++
++from textual.app import App, ComposeResult
++from textual.widgets import Log, RichLog
++
++
++class FollowApp(App[None]):
++    CSS = "Log, RichLog { height: 10; }"
++
++    def __init__(self, widget: Log | RichLog) -> None:
++        super().__init__()
++        self.widget = widget
++        self.events: list[tuple[bool, float, int]] = []
++
++    def compose(self) -> ComposeResult:
++        yield self.widget
++
++    def on_log_follow_changed(self, event: Log.FollowChanged) -> None:
++        assert event.widget is self.widget
++        self.events.append((event.is_following_end, event.scroll_y, event.max_scroll_y))
++
++    def on_rich_log_follow_changed(self, event: RichLog.FollowChanged) -> None:
++        assert event.widget is self.widget
++        self.events.append((event.is_following_end, event.scroll_y, event.max_scroll_y))
++
++
++def write_lines(widget: Log | RichLog, start: int, count: int) -> None:
++    for n in range(start, start + count):
++        if isinstance(widget, Log):
++            widget.write_line(f"line {n}")
++        else:
++            widget.write(f"line {n}")
++
++
++def first_visible(widget: Log | RichLog) -> str:
++    y = round(widget.scroll_y)
++    if isinstance(widget, Log):
++        return widget.lines[y]
++    return widget.lines[y].text.rstrip()
++
++
++@pytest.mark.parametrize("widget_type", [Log, RichLog])
++async def test_scroll_up_stops_following(widget_type) -> None:
++    widget = widget_type()
++    app = FollowApp(widget)
++    async with app.run_test(size=(40, 20)) as pilot:
++        await pilot.pause()
++        assert widget.is_following_end
++        write_lines(widget, 0, 30)
++        await pilot.pause()
++        assert widget.scroll_y == widget.max_scroll_y
++        assert widget.is_following_end
++        assert app.events == []
++
++        widget.scroll_to(y=5, animate=False, immediate=True)
++        assert widget.vertical_scrollbar.position == 5
++        await pilot.pause()
++        assert not widget.is_following_end
++        assert app.events == [(False, 5, widget.max_scroll_y)]
++
++        write_lines(widget, 30, 10)
++        await pilot.pause()
++        assert widget.scroll_y == 5
++        assert not widget.is_following_end
++        assert first_visible(widget) == "line 5"
++
++        # More scrolling while not following posts nothing.
++        widget.scroll_to(y=7, animate=False, immediate=True)
++        await pilot.pause()
++        assert len(app.events) == 1
++
++        # Scrolling back to the end restores follow.
++        widget.scroll_end(animate=False, immediate=True)
++        await pilot.pause()
++        assert widget.is_following_end
++        assert app.events[-1][0] is True
++        assert len(app.events) == 2
++
++        write_lines(widget, 40, 5)
++        await pilot.pause()
++        assert widget.scroll_y == widget.max_scroll_y
++        assert len(app.events) == 2
++
++
++@pytest.mark.parametrize("widget_type", [Log, RichLog])
++async def test_follow_end(widget_type) -> None:
++    widget = widget_type()
++    app = FollowApp(widget)
++    async with app.run_test(size=(40, 20)) as pilot:
++        write_lines(widget, 0, 30)
++        await pilot.pause()
++        widget.scroll_home(animate=False, immediate=True)
++        await pilot.pause()
++        assert not widget.is_following_end
++        widget.follow_end()
++        await pilot.pause()
++        assert widget.is_following_end
++        assert widget.scroll_y == widget.max_scroll_y
++        assert [event[0] for event in app.events] == [False, True]
++
++        widget.scroll_home(animate=False, immediate=True)
++        widget.follow_end(animate=True)
++        assert widget.is_following_end
++        await pilot.wait_for_scheduled_animations()
++        await pilot.pause()
++        assert widget.scroll_y == widget.max_scroll_y
++        assert [event[0] for event in app.events] == [False, True, False, True]
++
++
++@pytest.mark.parametrize("widget_type", [Log, RichLog])
++async def test_max_lines_keeps_viewport_stable(widget_type) -> None:
++    widget = widget_type(max_lines=50)
++    app = FollowApp(widget)
++    async with app.run_test(size=(40, 20)) as pilot:
++        write_lines(widget, 0, 50)
++        await pilot.pause()
++        widget.scroll_to(y=20, animate=False, immediate=True)
++        await pilot.pause()
++        assert first_visible(widget) == "line 20"
++        write_lines(widget, 50, 5)
++        await pilot.pause()
++        assert first_visible(widget) == "line 20"
++        assert widget.scroll_y == 15
++        assert not widget.is_following_end
++
++
++@pytest.mark.parametrize("widget_type", [Log, RichLog])
++async def test_auto_scroll_disabled(widget_type) -> None:
++    widget = widget_type(auto_scroll=False)
++    app = FollowApp(widget)
++    async with app.run_test(size=(40, 20)) as pilot:
++        write_lines(widget, 0, 30)
++        await pilot.pause()
++        assert widget.scroll_y == 0
++        assert not widget.is_following_end
++
++
++async def test_rich_log_expand_justify() -> None:
++    widget = RichLog(min_width=10)
++    widget.write(Text("right", justify="right"), expand=True)
++    app = FollowApp(widget)
++    async with app.run_test(size=(22, 20)) as pilot:
++        await pilot.pause()
++        width = widget.scrollable_content_region.width
++        assert widget.lines[0].text == "right".rjust(width)
++        widget.write(Text("left"), expand=True)
++        widget.write(Text("a b", justify="center"), expand=True)
++        assert widget.lines[1].cell_length == width
++        assert widget.lines[2].text == "a b".center(width)
++
++        await pilot.resize_terminal(32, 20)
++        await pilot.pause()
++        new_width = widget.scrollable_content_region.width
++        assert new_width != width
++        assert widget.lines[0].text == "right".rjust(new_width)
++        assert widget.lines[2].text == "a b".center(new_width)
++
++        widget.min_width = 50
++        await pilot.pause()
++        assert widget.lines[0].text == "right".rjust(50)
++
++
++async def test_follow_state_example() -> None:
++    import importlib.util
++    from pathlib import Path
++
++    path = Path(__file__).parent.parent / "examples" / "rich_log_follow_state.py"
++    spec = importlib.util.spec_from_file_location("rich_log_follow_state", path)
++    assert spec is not None and spec.loader is not None
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++
++    app = module.RichLogFollowStateApp()
++    async with app.run_test(size=(120, 40)) as pilot:
++        await pilot.pause()
++        rich_log = app.query_one("#rich", RichLog)
++        log = app.query_one("#log", Log)
++        events = app.query_one("#events", RichLog)
++        rich_log.scroll_home(animate=False, immediate=True)
++        log.scroll_home(animate=False, immediate=True)
++        await pilot.pause()
++        line_count = len(rich_log.lines)
++        await pilot.click("#append-rich")
++        await pilot.click("#append-log")
++        await pilot.click("#write-expanded")
++        await pilot.pause()
++        assert rich_log.scroll_y == 0 and log.scroll_y == 0
++        assert len(rich_log.lines) == line_count + 2
++        assert rich_log.lines[-1].cell_length == rich_log.scrollable_content_region.width
++        await pilot.click("#follow-rich")
++        await pilot.click("#follow-log")
++        await pilot.pause()
++        assert rich_log.is_following_end and log.is_following_end
++        texts = [line.text for line in events.lines]
++        assert len(texts) == 4
++        assert all("FollowChanged" in text for text in texts)
++        await pilot.click("#clear-events")
++        await pilot.pause()
++        assert not events.lines

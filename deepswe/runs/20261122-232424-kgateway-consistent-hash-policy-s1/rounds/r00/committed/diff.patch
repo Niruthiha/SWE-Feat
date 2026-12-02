@@ -1,0 +1,2031 @@
+diff --git a/api/v1alpha1/kgateway/traffic_policy_types.go b/api/v1alpha1/kgateway/traffic_policy_types.go
+index 169b95966..3b3bbe0f1 100644
+--- a/api/v1alpha1/kgateway/traffic_policy_types.go
++++ b/api/v1alpha1/kgateway/traffic_policy_types.go
+@@ -150,6 +150,177 @@ type TrafficPolicySpec struct {
+ 	// malicious social engineering.
+ 	// +optional
+ 	OAuth2 *OAuth2Policy `json:"oauth2,omitempty"`
++
++	// ConsistentHash configures the hash policies used by consistent hashing load balancers
++	// (RingHash, Maglev) to compute the hash key for requests on the route.
++	// Setting this field to an empty object (`{}`) defaults to hashing on the client's source IP.
++	// When multiple policies apply to the same route, the list fields are unioned, with entries
++	// from the higher-priority policy taking precedence.
++	// It is applicable to HTTPRoutes and GRPCRoutes, and ignored for other targeted kinds.
++	// NOTE: This field only takes effect when the backend uses a consistent hashing load balancer,
++	// e.g., configured via a BackendConfigPolicy.
++	// +optional
++	ConsistentHash *ConsistentHash `json:"consistentHash,omitempty"`
++}
++
++// ConsistentHash specifies the hash policies used to compute the hash key for consistent hashing
++// load balancers. Hash policies are evaluated in the following order: headers, cookies,
++// queryParameters, filterState, sourceIp.
++// If no field is set, the client's source IP is used as the hash key.
++// +kubebuilder:validation:XValidation:rule="!has(self.disable) || !self.disable || (!has(self.headers) && !has(self.cookies) && !has(self.queryParameters) && !has(self.filterState) && !has(self.sourceIp))",message="no other fields may be set when disable is true"
++type ConsistentHash struct {
++	// Disable disables consistent hashing on the route, suppressing any hash policies
++	// inherited from policies attached at a broader scope.
++	// When true, no other fields may be set.
++	// +optional
++	Disable *bool `json:"disable,omitempty"`
++
++	// Headers specifies request headers whose values are used as components of the hash key.
++	// Entries are deduplicated by headerName (case-insensitively); only the first occurrence is used.
++	// +optional
++	// +kubebuilder:validation:MinItems=1
++	// +kubebuilder:validation:MaxItems=16
++	Headers []ConsistentHashHeader `json:"headers,omitempty"`
++
++	// Cookies specifies cookies whose values are used as components of the hash key.
++	// Entries are deduplicated by name; only the first occurrence is used.
++	// +optional
++	// +kubebuilder:validation:MinItems=1
++	// +kubebuilder:validation:MaxItems=16
++	Cookies []ConsistentHashCookie `json:"cookies,omitempty"`
++
++	// QueryParameters specifies URL query parameters whose values are used as components of the hash key.
++	// Entries are deduplicated by name; only the first occurrence is used.
++	// +optional
++	// +kubebuilder:validation:MinItems=1
++	// +kubebuilder:validation:MaxItems=16
++	QueryParameters []ConsistentHashQueryParameter `json:"queryParameters,omitempty"`
++
++	// FilterState specifies filter state objects whose values are used as components of the hash key.
++	// Entries are deduplicated by key; only the first occurrence is used.
++	// +optional
++	// +kubebuilder:validation:MinItems=1
++	// +kubebuilder:validation:MaxItems=16
++	FilterState []ConsistentHashFilterState `json:"filterState,omitempty"`
++
++	// SourceIP specifies that the client's source IP address is used as a component of the hash key.
++	// +optional
++	SourceIP *ConsistentHashSourceIP `json:"sourceIp,omitempty"`
++}
++
++// ConsistentHashHeader uses a request header's value as a component of the hash key.
++type ConsistentHashHeader struct {
++	// HeaderName is the name of the request header to use.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=256
++	HeaderName string `json:"headerName"`
++
++	// RegexRewrite rewrites the header value using a regular expression before it is hashed.
++	// +optional
++	RegexRewrite *ConsistentHashRegexRewrite `json:"regexRewrite,omitempty"`
++
++	// Terminal, if true and a hash key is available after evaluating this hash policy,
++	// causes the remaining hash policies to be skipped.
++	// +optional
++	Terminal *bool `json:"terminal,omitempty"`
++}
++
++// ConsistentHashRegexRewrite specifies a regex match and substitution.
++type ConsistentHashRegexRewrite struct {
++	// Pattern is the regex pattern to match. It must be a valid RE2 regular expression.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=1024
++	Pattern string `json:"pattern"`
++
++	// Substitution is the replacement string for the matched pattern.
++	// It can include backreferences to captured groups from the pattern (e.g., \1, \2).
++	// +required
++	// +kubebuilder:validation:MaxLength=1024
++	Substitution string `json:"substitution"`
++}
++
++// ConsistentHashCookie uses a cookie's value as a component of the hash key.
++type ConsistentHashCookie struct {
++	// Name is the name of the cookie.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=256
++	Name string `json:"name"`
++
++	// TTL specifies the time to live of the cookie. If set, a cookie with this TTL is
++	// generated when the cookie is not present in the request. A TTL of zero generates
++	// a session cookie.
++	// Accepts a duration string (e.g., "1h30m") or an integer number of seconds (e.g., "3600").
++	// +optional
++	// +kubebuilder:validation:Pattern=`^([0-9]+|([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+)$`
++	TTL *string `json:"ttl,omitempty"`
++
++	// Path is the path for the generated cookie.
++	// +optional
++	// +kubebuilder:validation:MaxLength=1024
++	Path *string `json:"path,omitempty"`
++
++	// Attributes are additional attributes for the generated cookie, e.g., SameSite or Secure.
++	// +optional
++	// +kubebuilder:validation:MaxItems=16
++	Attributes []ConsistentHashCookieAttribute `json:"attributes,omitempty"`
++
++	// Terminal, if true and a hash key is available after evaluating this hash policy,
++	// causes the remaining hash policies to be skipped.
++	// +optional
++	Terminal *bool `json:"terminal,omitempty"`
++}
++
++// ConsistentHashCookieAttribute is an attribute of a generated cookie.
++type ConsistentHashCookieAttribute struct {
++	// Name is the name of the attribute, e.g., SameSite or Secure.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=256
++	Name string `json:"name"`
++
++	// Value is the value of the attribute.
++	// +optional
++	// +kubebuilder:validation:MaxLength=1024
++	Value *string `json:"value,omitempty"`
++}
++
++// ConsistentHashQueryParameter uses a URL query parameter's value as a component of the hash key.
++type ConsistentHashQueryParameter struct {
++	// Name is the name of the query parameter.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=256
++	Name string `json:"name"`
++
++	// Terminal, if true and a hash key is available after evaluating this hash policy,
++	// causes the remaining hash policies to be skipped.
++	// +optional
++	Terminal *bool `json:"terminal,omitempty"`
++}
++
++// ConsistentHashFilterState uses a filter state object's value as a component of the hash key.
++type ConsistentHashFilterState struct {
++	// Key is the name of the filter state object. The object must implement hashing.
++	// +required
++	// +kubebuilder:validation:MinLength=1
++	// +kubebuilder:validation:MaxLength=256
++	Key string `json:"key"`
++
++	// Terminal, if true and a hash key is available after evaluating this hash policy,
++	// causes the remaining hash policies to be skipped.
++	// +optional
++	Terminal *bool `json:"terminal,omitempty"`
++}
++
++// ConsistentHashSourceIP uses the client's source IP address as a component of the hash key.
++type ConsistentHashSourceIP struct {
++	// Terminal, if true and a hash key is available after evaluating this hash policy,
++	// causes the remaining hash policies to be skipped.
++	// +optional
++	Terminal *bool `json:"terminal,omitempty"`
+ }
+ 
+ // URLRewrite specifies URL rewrite rules using regular expressions.
+diff --git a/api/v1alpha1/kgateway/zz_generated.deepcopy.go b/api/v1alpha1/kgateway/zz_generated.deepcopy.go
+index e7f6982c3..e77aad3b5 100644
+--- a/api/v1alpha1/kgateway/zz_generated.deepcopy.go
++++ b/api/v1alpha1/kgateway/zz_generated.deepcopy.go
+@@ -941,6 +941,216 @@ func (in *Compression) DeepCopy() *Compression {
+ 	return out
+ }
+ 
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHash) DeepCopyInto(out *ConsistentHash) {
++	*out = *in
++	if in.Disable != nil {
++		in, out := &in.Disable, &out.Disable
++		*out = new(bool)
++		**out = **in
++	}
++	if in.Headers != nil {
++		in, out := &in.Headers, &out.Headers
++		*out = make([]ConsistentHashHeader, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++	if in.Cookies != nil {
++		in, out := &in.Cookies, &out.Cookies
++		*out = make([]ConsistentHashCookie, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++	if in.QueryParameters != nil {
++		in, out := &in.QueryParameters, &out.QueryParameters
++		*out = make([]ConsistentHashQueryParameter, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++	if in.FilterState != nil {
++		in, out := &in.FilterState, &out.FilterState
++		*out = make([]ConsistentHashFilterState, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++	if in.SourceIP != nil {
++		in, out := &in.SourceIP, &out.SourceIP
++		*out = new(ConsistentHashSourceIP)
++		(*in).DeepCopyInto(*out)
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHash.
++func (in *ConsistentHash) DeepCopy() *ConsistentHash {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHash)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashCookie) DeepCopyInto(out *ConsistentHashCookie) {
++	*out = *in
++	if in.TTL != nil {
++		in, out := &in.TTL, &out.TTL
++		*out = new(string)
++		**out = **in
++	}
++	if in.Path != nil {
++		in, out := &in.Path, &out.Path
++		*out = new(string)
++		**out = **in
++	}
++	if in.Attributes != nil {
++		in, out := &in.Attributes, &out.Attributes
++		*out = make([]ConsistentHashCookieAttribute, len(*in))
++		for i := range *in {
++			(*in)[i].DeepCopyInto(&(*out)[i])
++		}
++	}
++	if in.Terminal != nil {
++		in, out := &in.Terminal, &out.Terminal
++		*out = new(bool)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashCookie.
++func (in *ConsistentHashCookie) DeepCopy() *ConsistentHashCookie {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashCookie)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashCookieAttribute) DeepCopyInto(out *ConsistentHashCookieAttribute) {
++	*out = *in
++	if in.Value != nil {
++		in, out := &in.Value, &out.Value
++		*out = new(string)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashCookieAttribute.
++func (in *ConsistentHashCookieAttribute) DeepCopy() *ConsistentHashCookieAttribute {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashCookieAttribute)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashFilterState) DeepCopyInto(out *ConsistentHashFilterState) {
++	*out = *in
++	if in.Terminal != nil {
++		in, out := &in.Terminal, &out.Terminal
++		*out = new(bool)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashFilterState.
++func (in *ConsistentHashFilterState) DeepCopy() *ConsistentHashFilterState {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashFilterState)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashHeader) DeepCopyInto(out *ConsistentHashHeader) {
++	*out = *in
++	if in.RegexRewrite != nil {
++		in, out := &in.RegexRewrite, &out.RegexRewrite
++		*out = new(ConsistentHashRegexRewrite)
++		**out = **in
++	}
++	if in.Terminal != nil {
++		in, out := &in.Terminal, &out.Terminal
++		*out = new(bool)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashHeader.
++func (in *ConsistentHashHeader) DeepCopy() *ConsistentHashHeader {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashHeader)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashQueryParameter) DeepCopyInto(out *ConsistentHashQueryParameter) {
++	*out = *in
++	if in.Terminal != nil {
++		in, out := &in.Terminal, &out.Terminal
++		*out = new(bool)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashQueryParameter.
++func (in *ConsistentHashQueryParameter) DeepCopy() *ConsistentHashQueryParameter {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashQueryParameter)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashRegexRewrite) DeepCopyInto(out *ConsistentHashRegexRewrite) {
++	*out = *in
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashRegexRewrite.
++func (in *ConsistentHashRegexRewrite) DeepCopy() *ConsistentHashRegexRewrite {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashRegexRewrite)
++	in.DeepCopyInto(out)
++	return out
++}
++
++// DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
++func (in *ConsistentHashSourceIP) DeepCopyInto(out *ConsistentHashSourceIP) {
++	*out = *in
++	if in.Terminal != nil {
++		in, out := &in.Terminal, &out.Terminal
++		*out = new(bool)
++		**out = **in
++	}
++}
++
++// DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new ConsistentHashSourceIP.
++func (in *ConsistentHashSourceIP) DeepCopy() *ConsistentHashSourceIP {
++	if in == nil {
++		return nil
++	}
++	out := new(ConsistentHashSourceIP)
++	in.DeepCopyInto(out)
++	return out
++}
++
+ // DeepCopyInto is an autogenerated deepcopy function, copying the receiver, writing into out. in must be non-nil.
+ func (in *Cookie) DeepCopyInto(out *Cookie) {
+ 	*out = *in
+@@ -5015,6 +5225,11 @@ func (in *TrafficPolicySpec) DeepCopyInto(out *TrafficPolicySpec) {
+ 		*out = new(OAuth2Policy)
+ 		(*in).DeepCopyInto(*out)
+ 	}
++	if in.ConsistentHash != nil {
++		in, out := &in.ConsistentHash, &out.ConsistentHash
++		*out = new(ConsistentHash)
++		(*in).DeepCopyInto(*out)
++	}
+ }
+ 
+ // DeepCopy is an autogenerated deepcopy function, copying the receiver, creating a new TrafficPolicySpec.
+diff --git a/install/helm/kgateway-crds/templates/gateway.kgateway.dev_trafficpolicies.yaml b/install/helm/kgateway-crds/templates/gateway.kgateway.dev_trafficpolicies.yaml
+index b98e3990b..40ba6fb01 100644
+--- a/install/helm/kgateway-crds/templates/gateway.kgateway.dev_trafficpolicies.yaml
++++ b/install/helm/kgateway-crds/templates/gateway.kgateway.dev_trafficpolicies.yaml
+@@ -355,6 +355,191 @@ spec:
+                     must be set
+                   rule: '[has(self.responseCompression),has(self.requestDecompression)].filter(x,x==true).size()
+                     >= 1'
++              consistentHash:
++                description: |-
++                  ConsistentHash configures the hash policies used by consistent hashing load balancers
++                  (RingHash, Maglev) to compute the hash key for requests on the route.
++                  Setting this field to an empty object (`{}`) defaults to hashing on the client's source IP.
++                  When multiple policies apply to the same route, the list fields are unioned, with entries
++                  from the higher-priority policy taking precedence.
++                  It is applicable to HTTPRoutes and GRPCRoutes, and ignored for other targeted kinds.
++                  NOTE: This field only takes effect when the backend uses a consistent hashing load balancer,
++                  e.g., configured via a BackendConfigPolicy.
++                properties:
++                  cookies:
++                    description: |-
++                      Cookies specifies cookies whose values are used as components of the hash key.
++                      Entries are deduplicated by name; only the first occurrence is used.
++                    items:
++                      description: ConsistentHashCookie uses a cookie's value as a
++                        component of the hash key.
++                      properties:
++                        attributes:
++                          description: Attributes are additional attributes for the
++                            generated cookie, e.g., SameSite or Secure.
++                          items:
++                            description: ConsistentHashCookieAttribute is an attribute
++                              of a generated cookie.
++                            properties:
++                              name:
++                                description: Name is the name of the attribute, e.g.,
++                                  SameSite or Secure.
++                                maxLength: 256
++                                minLength: 1
++                                type: string
++                              value:
++                                description: Value is the value of the attribute.
++                                maxLength: 1024
++                                type: string
++                            required:
++                            - name
++                            type: object
++                          maxItems: 16
++                          type: array
++                        name:
++                          description: Name is the name of the cookie.
++                          maxLength: 256
++                          minLength: 1
++                          type: string
++                        path:
++                          description: Path is the path for the generated cookie.
++                          maxLength: 1024
++                          type: string
++                        terminal:
++                          description: |-
++                            Terminal, if true and a hash key is available after evaluating this hash policy,
++                            causes the remaining hash policies to be skipped.
++                          type: boolean
++                        ttl:
++                          description: |-
++                            TTL specifies the time to live of the cookie. If set, a cookie with this TTL is
++                            generated when the cookie is not present in the request. A TTL of zero generates
++                            a session cookie.
++                            Accepts a duration string (e.g., "1h30m") or an integer number of seconds (e.g., "3600").
++                          pattern: ^([0-9]+|([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+)$
++                          type: string
++                      required:
++                      - name
++                      type: object
++                    maxItems: 16
++                    minItems: 1
++                    type: array
++                  disable:
++                    description: |-
++                      Disable disables consistent hashing on the route, suppressing any hash policies
++                      inherited from policies attached at a broader scope.
++                      When true, no other fields may be set.
++                    type: boolean
++                  filterState:
++                    description: |-
++                      FilterState specifies filter state objects whose values are used as components of the hash key.
++                      Entries are deduplicated by key; only the first occurrence is used.
++                    items:
++                      description: ConsistentHashFilterState uses a filter state object's
++                        value as a component of the hash key.
++                      properties:
++                        key:
++                          description: Key is the name of the filter state object.
++                            The object must implement hashing.
++                          maxLength: 256
++                          minLength: 1
++                          type: string
++                        terminal:
++                          description: |-
++                            Terminal, if true and a hash key is available after evaluating this hash policy,
++                            causes the remaining hash policies to be skipped.
++                          type: boolean
++                      required:
++                      - key
++                      type: object
++                    maxItems: 16
++                    minItems: 1
++                    type: array
++                  headers:
++                    description: |-
++                      Headers specifies request headers whose values are used as components of the hash key.
++                      Entries are deduplicated by headerName (case-insensitively); only the first occurrence is used.
++                    items:
++                      description: ConsistentHashHeader uses a request header's value
++                        as a component of the hash key.
++                      properties:
++                        headerName:
++                          description: HeaderName is the name of the request header
++                            to use.
++                          maxLength: 256
++                          minLength: 1
++                          type: string
++                        regexRewrite:
++                          description: RegexRewrite rewrites the header value using
++                            a regular expression before it is hashed.
++                          properties:
++                            pattern:
++                              description: Pattern is the regex pattern to match.
++                                It must be a valid RE2 regular expression.
++                              maxLength: 1024
++                              minLength: 1
++                              type: string
++                            substitution:
++                              description: |-
++                                Substitution is the replacement string for the matched pattern.
++                                It can include backreferences to captured groups from the pattern (e.g., \1, \2).
++                              maxLength: 1024
++                              type: string
++                          required:
++                          - pattern
++                          - substitution
++                          type: object
++                        terminal:
++                          description: |-
++                            Terminal, if true and a hash key is available after evaluating this hash policy,
++                            causes the remaining hash policies to be skipped.
++                          type: boolean
++                      required:
++                      - headerName
++                      type: object
++                    maxItems: 16
++                    minItems: 1
++                    type: array
++                  queryParameters:
++                    description: |-
++                      QueryParameters specifies URL query parameters whose values are used as components of the hash key.
++                      Entries are deduplicated by name; only the first occurrence is used.
++                    items:
++                      description: ConsistentHashQueryParameter uses a URL query parameter's
++                        value as a component of the hash key.
++                      properties:
++                        name:
++                          description: Name is the name of the query parameter.
++                          maxLength: 256
++                          minLength: 1
++                          type: string
++                        terminal:
++                          description: |-
++                            Terminal, if true and a hash key is available after evaluating this hash policy,
++                            causes the remaining hash policies to be skipped.
++                          type: boolean
++                      required:
++                      - name
++                      type: object
++                    maxItems: 16
++                    minItems: 1
++                    type: array
++                  sourceIp:
++                    description: SourceIP specifies that the client's source IP address
++                      is used as a component of the hash key.
++                    properties:
++                      terminal:
++                        description: |-
++                          Terminal, if true and a hash key is available after evaluating this hash policy,
++                          causes the remaining hash policies to be skipped.
++                        type: boolean
++                    type: object
++                type: object
++                x-kubernetes-validations:
++                - message: no other fields may be set when disable is true
++                  rule: '!has(self.disable) || !self.disable || (!has(self.headers)
++                    && !has(self.cookies) && !has(self.queryParameters) && !has(self.filterState)
++                    && !has(self.sourceIp))'
+               cors:
+                 description: Cors specifies the CORS configuration for the policy.
+                 properties:
+diff --git a/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash.go b/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash.go
+new file mode 100644
+index 000000000..c2cf51e3f
+--- /dev/null
++++ b/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash.go
+@@ -0,0 +1,276 @@
++package trafficpolicy
++
++import (
++	"errors"
++	"fmt"
++	"slices"
++	"strconv"
++	"strings"
++	"time"
++
++	envoyroutev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
++	envoy_type_matcher_v3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"k8s.io/utils/ptr"
++
++	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
++	"github.com/kgateway-dev/kgateway/v2/pkg/utils/regexutils"
++)
++
++var _ PolicySubIR = &consistentHashIR{}
++
++// consistentHashIR holds the route hash policies grouped by type so that policies can be
++// merged per type and then emitted in canonical order: headers, cookies, queryParameters,
++// filterState, sourceIp.
++type consistentHashIR struct {
++	// disable suppresses all hash policies on the route
++	disable bool
++
++	headers         []*envoyroutev3.RouteAction_HashPolicy
++	cookies         []*envoyroutev3.RouteAction_HashPolicy
++	queryParameters []*envoyroutev3.RouteAction_HashPolicy
++	filterState     []*envoyroutev3.RouteAction_HashPolicy
++	sourceIP        *envoyroutev3.RouteAction_HashPolicy
++}
++
++func (c *consistentHashIR) Equals(other PolicySubIR) bool {
++	o, ok := other.(*consistentHashIR)
++	if !ok {
++		return false
++	}
++	if c == nil || o == nil {
++		return c == nil && o == nil
++	}
++	return c.disable == o.disable &&
++		hashPoliciesEqual(c.headers, o.headers) &&
++		hashPoliciesEqual(c.cookies, o.cookies) &&
++		hashPoliciesEqual(c.queryParameters, o.queryParameters) &&
++		hashPoliciesEqual(c.filterState, o.filterState) &&
++		proto.Equal(c.sourceIP, o.sourceIP)
++}
++
++func hashPoliciesEqual(a, b []*envoyroutev3.RouteAction_HashPolicy) bool {
++	return slices.EqualFunc(a, b, func(x, y *envoyroutev3.RouteAction_HashPolicy) bool {
++		return proto.Equal(x, y)
++	})
++}
++
++func (c *consistentHashIR) Validate() error {
++	if c == nil {
++		return nil
++	}
++	var errs []error
++	for _, hp := range c.hashPolicies() {
++		if err := hp.Validate(); err != nil {
++			errs = append(errs, err)
++		}
++		if rewrite := hp.GetHeader().GetRegexRewrite(); rewrite != nil {
++			if err := regexutils.CheckRegexString(rewrite.GetPattern().GetRegex()); err != nil {
++				errs = append(errs, fmt.Errorf("invalid consistentHash header regexRewrite pattern: %w", err))
++			}
++		}
++	}
++	return errors.Join(errs...)
++}
++
++// hashPolicies returns the hash policies to set on the RouteAction in canonical order.
++// If no hash policy is configured, it defaults to a non-terminal source IP hash policy.
++func (c *consistentHashIR) hashPolicies() []*envoyroutev3.RouteAction_HashPolicy {
++	if c == nil || c.disable {
++		return nil
++	}
++	out := slices.Concat(c.headers, c.cookies, c.queryParameters, c.filterState)
++	if c.sourceIP != nil {
++		out = append(out, c.sourceIP)
++	}
++	if len(out) == 0 {
++		out = append(out, sourceIPHashPolicy(false))
++	}
++	return out
++}
++
++// mergeConsistentHashIR unions the hash policies of the given IRs where high takes precedence
++// over low. The returned IR never shares slices with the inputs.
++func mergeConsistentHashIR(high, low *consistentHashIR) *consistentHashIR {
++	return &consistentHashIR{
++		headers:         dedupeHashPolicies(slices.Concat(high.headers, low.headers)),
++		cookies:         dedupeHashPolicies(slices.Concat(high.cookies, low.cookies)),
++		queryParameters: dedupeHashPolicies(slices.Concat(high.queryParameters, low.queryParameters)),
++		filterState:     dedupeHashPolicies(slices.Concat(high.filterState, low.filterState)),
++		// sourceIp is a scalar, so the higher priority value is retained even when unset
++		sourceIP: high.sourceIP,
++	}
++}
++
++// hashPolicyKey returns the key identifying the hash policy within its type
++func hashPolicyKey(hp *envoyroutev3.RouteAction_HashPolicy) string {
++	switch spec := hp.GetPolicySpecifier().(type) {
++	case *envoyroutev3.RouteAction_HashPolicy_Header_:
++		// HTTP header names are case-insensitive
++		return strings.ToLower(spec.Header.GetHeaderName())
++	case *envoyroutev3.RouteAction_HashPolicy_Cookie_:
++		return spec.Cookie.GetName()
++	case *envoyroutev3.RouteAction_HashPolicy_QueryParameter_:
++		return spec.QueryParameter.GetName()
++	case *envoyroutev3.RouteAction_HashPolicy_FilterState_:
++		return spec.FilterState.GetKey()
++	default:
++		return ""
++	}
++}
++
++// dedupeHashPolicies returns a new slice with only the first occurrence of each key retained
++func dedupeHashPolicies(in []*envoyroutev3.RouteAction_HashPolicy) []*envoyroutev3.RouteAction_HashPolicy {
++	if len(in) == 0 {
++		return nil
++	}
++	seen := make(map[string]struct{}, len(in))
++	out := make([]*envoyroutev3.RouteAction_HashPolicy, 0, len(in))
++	for _, hp := range in {
++		key := hashPolicyKey(hp)
++		if _, ok := seen[key]; ok {
++			continue
++		}
++		seen[key] = struct{}{}
++		out = append(out, hp)
++	}
++	return out
++}
++
++func sourceIPHashPolicy(terminal bool) *envoyroutev3.RouteAction_HashPolicy {
++	return &envoyroutev3.RouteAction_HashPolicy{
++		PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_ConnectionProperties_{
++			ConnectionProperties: &envoyroutev3.RouteAction_HashPolicy_ConnectionProperties{
++				SourceIp: true,
++			},
++		},
++		Terminal: terminal,
++	}
++}
++
++// parseCookieTTL parses a duration string (e.g. "1h30m") or an integer number of seconds (e.g. "3600")
++func parseCookieTTL(ttl string) (time.Duration, error) {
++	if secs, err := strconv.ParseInt(ttl, 10, 64); err == nil {
++		if secs < 0 {
++			return 0, fmt.Errorf("invalid cookie ttl %q: must not be negative", ttl)
++		}
++		return time.Duration(secs) * time.Second, nil
++	}
++	d, err := time.ParseDuration(ttl)
++	if err != nil {
++		return 0, fmt.Errorf("invalid cookie ttl %q: %w", ttl, err)
++	}
++	if d < 0 {
++		return 0, fmt.Errorf("invalid cookie ttl %q: must not be negative", ttl)
++	}
++	return d, nil
++}
++
++// constructConsistentHash constructs the consistent hash policy IR from the policy specification.
++func constructConsistentHash(spec kgateway.TrafficPolicySpec, out *trafficPolicySpecIr) error {
++	if spec.ConsistentHash == nil {
++		return nil
++	}
++	ch := spec.ConsistentHash
++	ir := &consistentHashIR{}
++
++	if ptr.Deref(ch.Disable, false) {
++		ir.disable = true
++		out.consistentHash = ir
++		return nil
++	}
++
++	var errs []error
++
++	headers := make([]*envoyroutev3.RouteAction_HashPolicy, 0, len(ch.Headers))
++	for _, h := range ch.Headers {
++		header := &envoyroutev3.RouteAction_HashPolicy_Header{
++			HeaderName: h.HeaderName,
++		}
++		if h.RegexRewrite != nil {
++			header.RegexRewrite = &envoy_type_matcher_v3.RegexMatchAndSubstitute{
++				Pattern: &envoy_type_matcher_v3.RegexMatcher{
++					Regex: h.RegexRewrite.Pattern,
++				},
++				Substitution: h.RegexRewrite.Substitution,
++			}
++		}
++		headers = append(headers, &envoyroutev3.RouteAction_HashPolicy{
++			PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Header_{Header: header},
++			Terminal:        ptr.Deref(h.Terminal, false),
++		})
++	}
++	ir.headers = dedupeHashPolicies(headers)
++
++	cookies := make([]*envoyroutev3.RouteAction_HashPolicy, 0, len(ch.Cookies))
++	for _, c := range ch.Cookies {
++		cookie := &envoyroutev3.RouteAction_HashPolicy_Cookie{
++			Name: c.Name,
++			Path: ptr.Deref(c.Path, ""),
++		}
++		if c.TTL != nil {
++			ttl, err := parseCookieTTL(*c.TTL)
++			if err != nil {
++				errs = append(errs, fmt.Errorf("consistentHash cookie %q: %w", c.Name, err))
++				continue
++			}
++			cookie.Ttl = durationpb.New(ttl)
++		}
++		for _, attr := range c.Attributes {
++			cookie.Attributes = append(cookie.Attributes, &envoyroutev3.RouteAction_HashPolicy_CookieAttribute{
++				Name:  attr.Name,
++				Value: ptr.Deref(attr.Value, ""),
++			})
++		}
++		cookies = append(cookies, &envoyroutev3.RouteAction_HashPolicy{
++			PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Cookie_{Cookie: cookie},
++			Terminal:        ptr.Deref(c.Terminal, false),
++		})
++	}
++	ir.cookies = dedupeHashPolicies(cookies)
++
++	queryParameters := make([]*envoyroutev3.RouteAction_HashPolicy, 0, len(ch.QueryParameters))
++	for _, q := range ch.QueryParameters {
++		queryParameters = append(queryParameters, &envoyroutev3.RouteAction_HashPolicy{
++			PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_QueryParameter_{
++				QueryParameter: &envoyroutev3.RouteAction_HashPolicy_QueryParameter{
++					Name: q.Name,
++				},
++			},
++			Terminal: ptr.Deref(q.Terminal, false),
++		})
++	}
++	ir.queryParameters = dedupeHashPolicies(queryParameters)
++
++	filterState := make([]*envoyroutev3.RouteAction_HashPolicy, 0, len(ch.FilterState))
++	for _, f := range ch.FilterState {
++		filterState = append(filterState, &envoyroutev3.RouteAction_HashPolicy{
++			PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_FilterState_{
++				FilterState: &envoyroutev3.RouteAction_HashPolicy_FilterState{
++					Key: f.Key,
++				},
++			},
++			Terminal: ptr.Deref(f.Terminal, false),
++		})
++	}
++	ir.filterState = dedupeHashPolicies(filterState)
++
++	if ch.SourceIP != nil {
++		ir.sourceIP = sourceIPHashPolicy(ptr.Deref(ch.SourceIP.Terminal, false))
++	}
++
++	if len(errs) > 0 {
++		return errors.Join(errs...)
++	}
++	out.consistentHash = ir
++	return nil
++}
++
++// applyConsistentHash sets the hash policies on the route action
++func applyConsistentHash(consistentHash *consistentHashIR, action *envoyroutev3.RouteAction) {
++	if consistentHash == nil || action == nil {
++		return
++	}
++	action.HashPolicy = consistentHash.hashPolicies()
++}
+diff --git a/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash_test.go b/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash_test.go
+new file mode 100644
+index 000000000..189a1e0ef
+--- /dev/null
++++ b/pkg/kgateway/extensions2/plugins/trafficpolicy/consistent_hash_test.go
+@@ -0,0 +1,332 @@
++package trafficpolicy
++
++import (
++	"testing"
++	"time"
++
++	envoyroutev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
++	envoy_type_matcher_v3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"google.golang.org/protobuf/types/known/durationpb"
++	"k8s.io/utils/ptr"
++
++	"github.com/kgateway-dev/kgateway/v2/api/v1alpha1/kgateway"
++	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/ir"
++	"github.com/kgateway-dev/kgateway/v2/pkg/pluginsdk/policy"
++)
++
++func headerHP(name string, terminal bool) *envoyroutev3.RouteAction_HashPolicy {
++	return &envoyroutev3.RouteAction_HashPolicy{
++		PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Header_{
++			Header: &envoyroutev3.RouteAction_HashPolicy_Header{HeaderName: name},
++		},
++		Terminal: terminal,
++	}
++}
++
++func cookieHP(name string) *envoyroutev3.RouteAction_HashPolicy {
++	return &envoyroutev3.RouteAction_HashPolicy{
++		PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Cookie_{
++			Cookie: &envoyroutev3.RouteAction_HashPolicy_Cookie{Name: name},
++		},
++	}
++}
++
++func queryHP(name string) *envoyroutev3.RouteAction_HashPolicy {
++	return &envoyroutev3.RouteAction_HashPolicy{
++		PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_QueryParameter_{
++			QueryParameter: &envoyroutev3.RouteAction_HashPolicy_QueryParameter{Name: name},
++		},
++	}
++}
++
++func filterStateHP(key string) *envoyroutev3.RouteAction_HashPolicy {
++	return &envoyroutev3.RouteAction_HashPolicy{
++		PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_FilterState_{
++			FilterState: &envoyroutev3.RouteAction_HashPolicy_FilterState{Key: key},
++		},
++	}
++}
++
++func assertHashPolicies(t *testing.T, expected, actual []*envoyroutev3.RouteAction_HashPolicy) {
++	t.Helper()
++	assert.True(t, hashPoliciesEqual(expected, actual), "expected %v, got %v", expected, actual)
++}
++
++func TestConstructConsistentHash(t *testing.T) {
++	tests := []struct {
++		name     string
++		spec     *kgateway.ConsistentHash
++		expected []*envoyroutev3.RouteAction_HashPolicy
++		wantErr  string
++	}{
++		{
++			name:     "empty defaults to source ip",
++			spec:     &kgateway.ConsistentHash{},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{sourceIPHashPolicy(false)},
++		},
++		{
++			name:     "disable produces no hash policies",
++			spec:     &kgateway.ConsistentHash{Disable: ptr.To(true)},
++			expected: nil,
++		},
++		{
++			name: "canonical order and dedupe",
++			spec: &kgateway.ConsistentHash{
++				SourceIP:        &kgateway.ConsistentHashSourceIP{Terminal: ptr.To(true)},
++				FilterState:     []kgateway.ConsistentHashFilterState{{Key: "fs"}, {Key: "fs", Terminal: ptr.To(true)}},
++				QueryParameters: []kgateway.ConsistentHashQueryParameter{{Name: "q"}, {Name: "q", Terminal: ptr.To(true)}},
++				Cookies:         []kgateway.ConsistentHashCookie{{Name: "c"}, {Name: "c", Terminal: ptr.To(true)}},
++				Headers: []kgateway.ConsistentHashHeader{
++					{HeaderName: "X-User", Terminal: ptr.To(true)},
++					{HeaderName: "x-user"},
++					{HeaderName: "x-other"},
++				},
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{
++				headerHP("X-User", true),
++				headerHP("x-other", false),
++				cookieHP("c"),
++				queryHP("q"),
++				filterStateHP("fs"),
++				sourceIPHashPolicy(true),
++			},
++		},
++		{
++			name: "header regex rewrite",
++			spec: &kgateway.ConsistentHash{
++				Headers: []kgateway.ConsistentHashHeader{{
++					HeaderName:   "x-user",
++					RegexRewrite: &kgateway.ConsistentHashRegexRewrite{Pattern: "^(.*)-.*$", Substitution: `\1`},
++				}},
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{{
++				PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Header_{
++					Header: &envoyroutev3.RouteAction_HashPolicy_Header{
++						HeaderName: "x-user",
++						RegexRewrite: &envoy_type_matcher_v3.RegexMatchAndSubstitute{
++							Pattern:      &envoy_type_matcher_v3.RegexMatcher{Regex: "^(.*)-.*$"},
++							Substitution: `\1`,
++						},
++					},
++				},
++			}},
++		},
++		{
++			name: "cookie with ttl in seconds, path and attributes",
++			spec: &kgateway.ConsistentHash{
++				Cookies: []kgateway.ConsistentHashCookie{{
++					Name: "session",
++					TTL:  ptr.To("3600"),
++					Path: ptr.To("/"),
++					Attributes: []kgateway.ConsistentHashCookieAttribute{
++						{Name: "SameSite", Value: ptr.To("Strict")},
++						{Name: "Secure"},
++					},
++				}},
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{{
++				PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Cookie_{
++					Cookie: &envoyroutev3.RouteAction_HashPolicy_Cookie{
++						Name: "session",
++						Ttl:  durationpb.New(time.Hour),
++						Path: "/",
++						Attributes: []*envoyroutev3.RouteAction_HashPolicy_CookieAttribute{
++							{Name: "SameSite", Value: "Strict"},
++							{Name: "Secure"},
++						},
++					},
++				},
++			}},
++		},
++		{
++			name: "cookie with go duration ttl",
++			spec: &kgateway.ConsistentHash{
++				Cookies: []kgateway.ConsistentHashCookie{{Name: "session", TTL: ptr.To("1h30m")}},
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{{
++				PolicySpecifier: &envoyroutev3.RouteAction_HashPolicy_Cookie_{
++					Cookie: &envoyroutev3.RouteAction_HashPolicy_Cookie{
++						Name: "session",
++						Ttl:  durationpb.New(90 * time.Minute),
++					},
++				},
++			}},
++		},
++		{
++			name: "invalid cookie ttl",
++			spec: &kgateway.ConsistentHash{
++				Cookies: []kgateway.ConsistentHashCookie{{Name: "session", TTL: ptr.To("bogus")}},
++			},
++			wantErr: `consistentHash cookie "session": invalid cookie ttl "bogus"`,
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			out := &trafficPolicySpecIr{}
++			err := constructConsistentHash(kgateway.TrafficPolicySpec{ConsistentHash: tt.spec}, out)
++			if tt.wantErr != "" {
++				require.ErrorContains(t, err, tt.wantErr)
++				assert.Nil(t, out.consistentHash, "IR should not be set on error")
++				return
++			}
++			require.NoError(t, err)
++			require.NotNil(t, out.consistentHash)
++			require.NoError(t, out.consistentHash.Validate())
++			assertHashPolicies(t, tt.expected, out.consistentHash.hashPolicies())
++
++			action := &envoyroutev3.RouteAction{}
++			applyConsistentHash(out.consistentHash, action)
++			assertHashPolicies(t, tt.expected, action.GetHashPolicy())
++		})
++	}
++}
++
++func TestConsistentHashIRValidateInvalidRegex(t *testing.T) {
++	out := &trafficPolicySpecIr{}
++	err := constructConsistentHash(kgateway.TrafficPolicySpec{ConsistentHash: &kgateway.ConsistentHash{
++		Headers: []kgateway.ConsistentHashHeader{{
++			HeaderName:   "x-user",
++			RegexRewrite: &kgateway.ConsistentHashRegexRewrite{Pattern: "(", Substitution: "x"},
++		}},
++	}}, out)
++	require.NoError(t, err)
++	assert.ErrorContains(t, out.consistentHash.Validate(), "invalid consistentHash header regexRewrite pattern")
++}
++
++func TestConsistentHashIREquals(t *testing.T) {
++	a := &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)}}
++	b := &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)}}
++	assert.True(t, a.Equals(b))
++	assert.True(t, (*consistentHashIR)(nil).Equals((*consistentHashIR)(nil)))
++	assert.False(t, a.Equals((*consistentHashIR)(nil)))
++	assert.False(t, a.Equals(&consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", true)}}))
++	assert.False(t, a.Equals(&consistentHashIR{disable: true}))
++	assert.False(t, a.Equals(&consistentHashIR{
++		headers:  []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)},
++		sourceIP: sourceIPHashPolicy(false),
++	}))
++}
++
++func TestMergeConsistentHash(t *testing.T) {
++	p1Ref := &ir.AttachedPolicyRef{Name: "p1"}
++	p2Ref := &ir.AttachedPolicyRef{Name: "p2"}
++
++	tests := []struct {
++		name            string
++		strategy        policy.MergeStrategy
++		p1, p2          *consistentHashIR
++		expected        []*envoyroutev3.RouteAction_HashPolicy
++		expectedNil     bool
++		expectedOrigins []string
++	}{
++		{
++			name:            "p1 unset takes p2",
++			strategy:        policy.AugmentedShallowMerge,
++			p2:              &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)}},
++			expected:        []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)},
++			expectedOrigins: []string{p2Ref.ID()},
++		},
++		{
++			name:            "p2 unset keeps p1",
++			strategy:        policy.AugmentedShallowMerge,
++			p1:              &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)}},
++			expected:        []*envoyroutev3.RouteAction_HashPolicy{headerHP("a", false)},
++			expectedOrigins: []string{p1Ref.ID()},
++		},
++		{
++			name:     "union with higher priority first, dedupe and canonical order",
++			strategy: policy.AugmentedShallowMerge,
++			p1: &consistentHashIR{
++				headers:  []*envoyroutev3.RouteAction_HashPolicy{headerHP("X-A", true)},
++				sourceIP: nil,
++				cookies:  []*envoyroutev3.RouteAction_HashPolicy{cookieHP("c")},
++			},
++			p2: &consistentHashIR{
++				filterState: []*envoyroutev3.RouteAction_HashPolicy{filterStateHP("fs")},
++				headers:     []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false), headerHP("x-b", false)},
++				sourceIP:    sourceIPHashPolicy(true),
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{
++				headerHP("X-A", true),
++				headerHP("x-b", false),
++				cookieHP("c"),
++				filterStateHP("fs"),
++			},
++			expectedOrigins: []string{p1Ref.ID(), p2Ref.ID()},
++		},
++		{
++			name:     "overridable strategy prefers p2",
++			strategy: policy.OverridableShallowMerge,
++			p1: &consistentHashIR{
++				headers:  []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", true)},
++				sourceIP: sourceIPHashPolicy(true),
++			},
++			p2: &consistentHashIR{
++				headers:         []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false)},
++				queryParameters: []*envoyroutev3.RouteAction_HashPolicy{queryHP("q")},
++				sourceIP:        sourceIPHashPolicy(false),
++			},
++			expected: []*envoyroutev3.RouteAction_HashPolicy{
++				headerHP("x-a", false),
++				queryHP("q"),
++				sourceIPHashPolicy(false),
++			},
++			expectedOrigins: []string{p1Ref.ID(), p2Ref.ID()},
++		},
++		{
++			name:            "higher priority disable suppresses lower priority",
++			strategy:        policy.AugmentedShallowMerge,
++			p1:              &consistentHashIR{disable: true},
++			p2:              &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false)}},
++			expectedNil:     true,
++			expectedOrigins: []string{p1Ref.ID()},
++		},
++		{
++			name:            "lower priority disable does not suppress higher priority",
++			strategy:        policy.AugmentedShallowMerge,
++			p1:              &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false)}},
++			p2:              &consistentHashIR{disable: true},
++			expected:        []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false)},
++			expectedOrigins: []string{p1Ref.ID()},
++		},
++		{
++			name:            "overridable strategy with p2 disable",
++			strategy:        policy.OverridableDeepMerge,
++			p1:              &consistentHashIR{headers: []*envoyroutev3.RouteAction_HashPolicy{headerHP("x-a", false)}},
++			p2:              &consistentHashIR{disable: true},
++			expectedNil:     true,
++			expectedOrigins: []string{p2Ref.ID()},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			p1 := &TrafficPolicy{spec: trafficPolicySpecIr{consistentHash: tt.p1}}
++			p2 := &TrafficPolicy{spec: trafficPolicySpecIr{consistentHash: tt.p2}}
++			origins := ir.MergeOrigins{}
++			if tt.p1 != nil {
++				origins.SetOne("consistentHash", p1Ref, nil)
++			}
++			var p1HeadersBefore []*envoyroutev3.RouteAction_HashPolicy
++			if tt.p1 != nil {
++				p1HeadersBefore = append(p1HeadersBefore, tt.p1.headers...)
++			}
++
++			MergeTrafficPolicies(p1, p2, p2Ref, nil, policy.MergeOptions{Strategy: tt.strategy}, origins, TrafficPolicyMergeOpts{})
++
++			require.NotNil(t, p1.spec.consistentHash)
++			if tt.expectedNil {
++				assert.Nil(t, p1.spec.consistentHash.hashPolicies())
++			} else {
++				assertHashPolicies(t, tt.expected, p1.spec.consistentHash.hashPolicies())
++			}
++			assert.ElementsMatch(t, tt.expectedOrigins, origins.Get("consistentHash"))
++			if tt.p1 != nil {
++				assertHashPolicies(t, p1HeadersBefore, tt.p1.headers)
++			}
++		})
++	}
++}
+diff --git a/pkg/kgateway/extensions2/plugins/trafficpolicy/constructor.go b/pkg/kgateway/extensions2/plugins/trafficpolicy/constructor.go
+index 1845bdeb6..6832384e6 100644
+--- a/pkg/kgateway/extensions2/plugins/trafficpolicy/constructor.go
++++ b/pkg/kgateway/extensions2/plugins/trafficpolicy/constructor.go
+@@ -86,6 +86,10 @@ func (c *TrafficPolicyConstructor) ConstructIR(
+ 	constructBuffer(policyCR.Spec, &outSpec)
+ 	// Construct timeout and retry specific IR
+ 	constructTimeoutRetry(policyCR.Spec, &outSpec)
++	// Construct consistent hash specific IR
++	if err := constructConsistentHash(policyCR.Spec, &outSpec); err != nil {
++		errors = append(errors, err)
++	}
+ 
+ 	// Construct rbac specific IR
+ 	if err := constructRBAC(policyCR, &outSpec); err != nil {
+diff --git a/pkg/kgateway/extensions2/plugins/trafficpolicy/merge.go b/pkg/kgateway/extensions2/plugins/trafficpolicy/merge.go
+index b20f4a9ac..11ef61e8c 100644
+--- a/pkg/kgateway/extensions2/plugins/trafficpolicy/merge.go
++++ b/pkg/kgateway/extensions2/plugins/trafficpolicy/merge.go
+@@ -61,6 +61,7 @@ func MergeTrafficPolicies(
+ 		mergeURLRewrite,
+ 		mergeAPIKeyAuth,
+ 		mergeOAuth,
++		mergeConsistentHash,
+ 	}
+ 
+ 	for _, mergeFunc := range mergeFuncs {
+@@ -621,6 +622,61 @@ func mergeURLRewrite(
+ 	defaultMerge(p1, p2, p2Ref, p2MergeOrigins, opts, mergeOrigins, accessor, "urlRewrite")
+ }
+ 
++// mergeConsistentHash unions the hash policies of p1 and p2 regardless of the merge strategy,
++// with the entries of the higher priority policy first. A higher priority policy that disables
++// consistent hashing suppresses the hash policies of the lower priority policy.
++func mergeConsistentHash(
++	p1, p2 *TrafficPolicy,
++	p2Ref *ir.AttachedPolicyRef,
++	p2MergeOrigins ir.MergeOrigins,
++	opts policy.MergeOptions,
++	mergeOrigins ir.MergeOrigins,
++	_ TrafficPolicyMergeOpts,
++) {
++	const fieldName = "consistentHash"
++
++	p2Field := p2.spec.consistentHash
++	if p2Field == nil {
++		return
++	}
++	p1Field := p1.spec.consistentHash
++	if p1Field == nil {
++		p1.spec.consistentHash = p2Field
++		mergeOrigins.SetOne(fieldName, p2Ref, p2MergeOrigins)
++		return
++	}
++
++	var p2HasPriority bool
++	switch opts.Strategy {
++	case policy.AugmentedShallowMerge, policy.AugmentedDeepMerge:
++		p2HasPriority = false
++	case policy.OverridableShallowMerge, policy.OverridableDeepMerge:
++		p2HasPriority = true
++	default:
++		logger.Warn("unsupported merge strategy for policy", "strategy", opts.Strategy, "policy", p2Ref, "field", fieldName)
++		return
++	}
++
++	high, low := p1Field, p2Field
++	if p2HasPriority {
++		high, low = p2Field, p1Field
++	}
++
++	switch {
++	case high.disable || low.disable:
++		// A disabled higher priority policy suppresses the lower priority hash policies,
++		// while a disabled lower priority policy cannot suppress the higher priority ones.
++		// Either way, the higher priority policy is retained as is.
++		if p2HasPriority {
++			p1.spec.consistentHash = p2Field
++			mergeOrigins.SetOne(fieldName, p2Ref, p2MergeOrigins)
++		}
++	default:
++		p1.spec.consistentHash = mergeConsistentHashIR(high, low)
++		mergeOrigins.Append(fieldName, p2Ref, p2MergeOrigins)
++	}
++}
++
+ // fieldAccessor defines how to access and set a field on trafficPolicySpecIr
+ type fieldAccessor[T any] struct {
+ 	Get func(*trafficPolicySpecIr) *T
+diff --git a/pkg/kgateway/extensions2/plugins/trafficpolicy/traffic_policy_plugin.go b/pkg/kgateway/extensions2/plugins/trafficpolicy/traffic_policy_plugin.go
+index 369482871..8db7769e4 100644
+--- a/pkg/kgateway/extensions2/plugins/trafficpolicy/traffic_policy_plugin.go
++++ b/pkg/kgateway/extensions2/plugins/trafficpolicy/traffic_policy_plugin.go
+@@ -101,6 +101,7 @@ type trafficPolicySpecIr struct {
+ 	urlRewrite      *urlRewriteIR
+ 	apiKeyAuth      *apiKeyAuthIR
+ 	oauth2          *oauthIR
++	consistentHash  *consistentHashIR
+ }
+ 
+ func (d *TrafficPolicy) CreationTime() time.Time {
+@@ -176,6 +177,9 @@ func (d *TrafficPolicy) Equals(in any) bool {
+ 	if !d.spec.oauth2.Equals(d2.spec.oauth2) {
+ 		return false
+ 	}
++	if !d.spec.consistentHash.Equals(d2.spec.consistentHash) {
++		return false
++	}
+ 	return true
+ }
+ 
+@@ -202,6 +206,7 @@ func (p *TrafficPolicy) Validate() error {
+ 	validators = append(validators, p.spec.urlRewrite.Validate)
+ 	validators = append(validators, p.spec.apiKeyAuth.Validate)
+ 	validators = append(validators, p.spec.oauth2.Validate)
++	validators = append(validators, p.spec.consistentHash.Validate)
+ 	for _, validator := range validators {
+ 		if err := validator(); err != nil {
+ 			return err
+@@ -661,6 +666,8 @@ func (p *trafficPolicyPluginGwPass) handlePerRoutePolicies(
+ 		action.RetryPolicy = spec.retry.policy
+ 	}
+ 
++	applyConsistentHash(spec.consistentHash, action)
++
+ 	// Apply URL rewrite configuration
+ 	applyURLRewrite(spec.urlRewrite, out)
+ }
+diff --git a/pkg/kgateway/translator/gateway/gateway_translator_test.go b/pkg/kgateway/translator/gateway/gateway_translator_test.go
+index d1a739fa0..86fcf3645 100644
+--- a/pkg/kgateway/translator/gateway/gateway_translator_test.go
++++ b/pkg/kgateway/translator/gateway/gateway_translator_test.go
+@@ -787,6 +787,17 @@ func TestBasic(t *testing.T) {
+ 		})
+ 	})
+ 
++	t.Run("TrafficPolicy with consistent hash", func(t *testing.T) {
++		test(t, translatorTestCase{
++			inputFile:  "traffic-policy/consistent-hash.yaml",
++			outputFile: "traffic-policy/consistent-hash.yaml",
++			gwNN: types.NamespacedName{
++				Namespace: "default",
++				Name:      "example-gateway",
++			},
++		})
++	})
++
+ 	t.Run("tcp gateway with basic routing", func(t *testing.T) {
+ 		test(t, translatorTestCase{
+ 			inputFile:  "tcp-routing/basic.yaml",
+diff --git a/pkg/kgateway/translator/gateway/testutils/inputs/traffic-policy/consistent-hash.yaml b/pkg/kgateway/translator/gateway/testutils/inputs/traffic-policy/consistent-hash.yaml
+new file mode 100644
+index 000000000..9dc865a72
+--- /dev/null
++++ b/pkg/kgateway/translator/gateway/testutils/inputs/traffic-policy/consistent-hash.yaml
+@@ -0,0 +1,196 @@
++kind: Gateway
++apiVersion: gateway.networking.k8s.io/v1
++metadata:
++  name: example-gateway
++spec:
++  gatewayClassName: kgateway
++  listeners:
++    - protocol: HTTP
++      port: 8080
++      name: http
++      allowedRoutes:
++        namespaces:
++          from: Same
++---
++apiVersion: v1
++kind: Service
++metadata:
++  name: example-svc
++spec:
++  selector:
++    test: example-gateway
++  ports:
++    - name: http
++      port: 8000
++      targetPort: 8080
++---
++# Route with multiple TrafficPolicies whose hash policies are merged
++apiVersion: gateway.networking.k8s.io/v1
++kind: HTTPRoute
++metadata:
++  name: route-merged
++spec:
++  parentRefs:
++    - name: example-gateway
++  hostnames:
++    - "merged.example.com"
++  rules:
++    - backendRefs:
++        - name: example-svc
++          port: 8000
++---
++# Route with a rule that disables consistent hashing inherited from the route-level policy,
++# and a rule that inherits it
++apiVersion: gateway.networking.k8s.io/v1
++kind: HTTPRoute
++metadata:
++  name: route-inherit
++spec:
++  parentRefs:
++    - name: example-gateway
++  hostnames:
++    - "inherit.example.com"
++  rules:
++    - name: disabled
++      matches:
++        - path:
++            type: PathPrefix
++            value: /disabled
++      backendRefs:
++        - name: example-svc
++          port: 8000
++    - name: inherited
++      matches:
++        - path:
++            type: PathPrefix
++            value: /inherited
++      backendRefs:
++        - name: example-svc
++          port: 8000
++    - name: unset-source-ip
++      matches:
++        - path:
++            type: PathPrefix
++            value: /unset-source-ip
++      backendRefs:
++        - name: example-svc
++          port: 8000
++---
++# Route with an empty consistentHash that defaults to source IP hashing
++apiVersion: gateway.networking.k8s.io/v1
++kind: HTTPRoute
++metadata:
++  name: route-default
++spec:
++  parentRefs:
++    - name: example-gateway
++  hostnames:
++    - "default.example.com"
++  rules:
++    - backendRefs:
++        - name: example-svc
++          port: 8000
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: route-inherit-policy
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-inherit
++  consistentHash:
++    headers:
++      - headerName: x-route
++    sourceIp:
++      terminal: true
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: rule-disabled-policy
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-inherit
++      sectionName: disabled
++  consistentHash:
++    disable: true
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: rule-unset-source-ip-policy
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-inherit
++      sectionName: unset-source-ip
++  consistentHash:
++    queryParameters:
++      - name: user
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: route-default-policy
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-default
++  consistentHash: {}
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: route-policy-a
++  creationTimestamp: "2024-01-01T00:00:00Z"
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-merged
++  consistentHash:
++    headers:
++      - headerName: X-User
++        regexRewrite:
++          pattern: "^([^-]+)-.*$"
++          substitution: "\\1"
++        terminal: true
++      - headerName: x-user
++    cookies:
++      - name: session
++        ttl: 1h30m
++        path: /
++        attributes:
++          - name: SameSite
++            value: Strict
++          - name: Secure
++      - name: legacy
++        ttl: "3600"
++---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: route-policy-b
++  creationTimestamp: "2024-01-02T00:00:00Z"
++spec:
++  targetRefs:
++    - group: gateway.networking.k8s.io
++      kind: HTTPRoute
++      name: route-merged
++  consistentHash:
++    filterState:
++      - key: io.istio.peer_principal
++    queryParameters:
++      - name: user
++        terminal: true
++    headers:
++      - headerName: x-user
++      - headerName: x-tenant
++    cookies:
++      - name: session
+diff --git a/pkg/kgateway/translator/gateway/testutils/outputs/traffic-policy/consistent-hash.yaml b/pkg/kgateway/translator/gateway/testutils/outputs/traffic-policy/consistent-hash.yaml
+new file mode 100644
+index 000000000..c45b054d2
+--- /dev/null
++++ b/pkg/kgateway/translator/gateway/testutils/outputs/traffic-policy/consistent-hash.yaml
+@@ -0,0 +1,370 @@
++Clusters:
++- connectTimeout: 5s
++  edsClusterConfig:
++    edsConfig:
++      ads: {}
++      resourceApiVersion: V3
++  ignoreHealthOnHostRemoval: true
++  metadata: {}
++  name: kube_default_example-svc_8000
++  type: EDS
++- connectTimeout: 5s
++  metadata: {}
++  name: test-backend-plugin_default_example-svc_80
++Listeners:
++- address:
++    socketAddress:
++      address: '::'
++      ipv4Compat: true
++      portValue: 8080
++  filterChains:
++  - filters:
++    - name: envoy.filters.network.http_connection_manager
++      typedConfig:
++        '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
++        httpFilters:
++        - name: envoy.filters.http.router
++          typedConfig:
++            '@type': type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
++        mergeSlashes: true
++        normalizePath: true
++        rds:
++          configSource:
++            ads: {}
++            resourceApiVersion: V3
++          routeConfigName: listener~8080
++        statPrefix: http
++        useRemoteAddress: true
++    name: listener~8080
++  name: listener~8080
++Routes:
++- ignorePortInHostMatching: true
++  name: listener~8080
++  virtualHosts:
++  - domains:
++    - default.example.com
++    name: listener~8080~default_example_com
++    routes:
++    - match:
++        prefix: /
++      metadata:
++        filterMetadata:
++          merge.TrafficPolicy.gateway.kgateway.dev:
++            consistentHash:
++            - gateway.kgateway.dev/TrafficPolicy/default/route-default-policy
++      name: listener~8080~default_example_com-route-0-httproute-route-default-default-0-0-matcher-0
++      route:
++        cluster: kube_default_example-svc_8000
++        clusterNotFoundResponseCode: INTERNAL_SERVER_ERROR
++        hashPolicy:
++        - connectionProperties:
++            sourceIp: true
++  - domains:
++    - inherit.example.com
++    name: listener~8080~inherit_example_com
++    routes:
++    - match:
++        pathSeparatedPrefix: /unset-source-ip
++      metadata:
++        filterMetadata:
++          merge.TrafficPolicy.gateway.kgateway.dev:
++            consistentHash:
++            - gateway.kgateway.dev/TrafficPolicy/default/route-inherit-policy
++            - gateway.kgateway.dev/TrafficPolicy/default/rule-unset-source-ip-policy
++      name: listener~8080~inherit_example_com-route-0-httproute-route-inherit-default-2-0-unset-source-ip-matcher-0
++      route:
++        cluster: kube_default_example-svc_8000
++        clusterNotFoundResponseCode: INTERNAL_SERVER_ERROR
++        hashPolicy:
++        - header:
++            headerName: x-route
++        - queryParameter:
++            name: user
++    - match:
++        pathSeparatedPrefix: /inherited
++      metadata:
++        filterMetadata:
++          merge.TrafficPolicy.gateway.kgateway.dev:
++            consistentHash:
++            - gateway.kgateway.dev/TrafficPolicy/default/route-inherit-policy
++      name: listener~8080~inherit_example_com-route-1-httproute-route-inherit-default-1-0-inherited-matcher-0
++      route:
++        cluster: kube_default_example-svc_8000
++        clusterNotFoundResponseCode: INTERNAL_SERVER_ERROR
++        hashPolicy:
++        - header:
++            headerName: x-route
++        - connectionProperties:
++            sourceIp: true
++          terminal: true
++    - match:
++        pathSeparatedPrefix: /disabled
++      metadata:
++        filterMetadata:
++          merge.TrafficPolicy.gateway.kgateway.dev:
++            consistentHash:
++            - gateway.kgateway.dev/TrafficPolicy/default/rule-disabled-policy
++      name: listener~8080~inherit_example_com-route-2-httproute-route-inherit-default-0-0-disabled-matcher-0
++      route:
++        cluster: kube_default_example-svc_8000
++        clusterNotFoundResponseCode: INTERNAL_SERVER_ERROR
++  - domains:
++    - merged.example.com
++    name: listener~8080~merged_example_com
++    routes:
++    - match:
++        prefix: /
++      metadata:
++        filterMetadata:
++          merge.TrafficPolicy.gateway.kgateway.dev:
++            consistentHash:
++            - gateway.kgateway.dev/TrafficPolicy/default/route-policy-a
++            - gateway.kgateway.dev/TrafficPolicy/default/route-policy-b
++      name: listener~8080~merged_example_com-route-0-httproute-route-merged-default-0-0-matcher-0
++      route:
++        cluster: kube_default_example-svc_8000
++        clusterNotFoundResponseCode: INTERNAL_SERVER_ERROR
++        hashPolicy:
++        - header:
++            headerName: X-User
++            regexRewrite:
++              pattern:
++                regex: ^([^-]+)-.*$
++              substitution: \1
++          terminal: true
++        - header:
++            headerName: x-tenant
++        - cookie:
++            attributes:
++            - name: SameSite
++              value: Strict
++            - name: Secure
++            name: session
++            path: /
++            ttl: 5400s
++        - cookie:
++            name: legacy
++            ttl: 3600s
++        - queryParameter:
++            name: user
++          terminal: true
++        - filterState:
++            key: io.istio.peer_principal
++Statuses:
++  gateways:
++    default/example-gateway:
++      conditions:
++      - lastTransitionTime: null
++        message: ""
++        reason: ListenerSetsNotAllowed
++        status: Unknown
++        type: AttachedListenerSets
++      - lastTransitionTime: null
++        message: Successfully accepted Gateway
++        reason: Accepted
++        status: "True"
++        type: Accepted
++      - lastTransitionTime: null
++        message: Successfully programmed Gateway
++        reason: Programmed
++        status: "True"
++        type: Programmed
++      listeners:
++      - attachedRoutes: 3
++        conditions:
++        - lastTransitionTime: null
++          message: Successfully accepted Listener
++          reason: Accepted
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Successfully verified that Listener has no conflicts
++          reason: NoConflicts
++          status: "False"
++          type: Conflicted
++        - lastTransitionTime: null
++          message: Successfully resolved all references
++          reason: ResolvedRefs
++          status: "True"
++          type: ResolvedRefs
++        - lastTransitionTime: null
++          message: Successfully programmed Listener
++          reason: Programmed
++          status: "True"
++          type: Programmed
++        name: http
++        supportedKinds:
++        - group: gateway.networking.k8s.io
++          kind: HTTPRoute
++        - group: gateway.networking.k8s.io
++          kind: GRPCRoute
++  httpRoutes:
++    default/route-default:
++      parents:
++      - conditions:
++        - lastTransitionTime: null
++          message: Successfully accepted Route
++          reason: Accepted
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Successfully resolved all references
++          reason: ResolvedRefs
++          status: "True"
++          type: ResolvedRefs
++        controllerName: kgateway
++        parentRef:
++          group: ""
++          kind: ""
++          name: example-gateway
++    default/route-inherit:
++      parents:
++      - conditions:
++        - lastTransitionTime: null
++          message: Successfully accepted Route
++          reason: Accepted
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Successfully resolved all references
++          reason: ResolvedRefs
++          status: "True"
++          type: ResolvedRefs
++        controllerName: kgateway
++        parentRef:
++          group: ""
++          kind: ""
++          name: example-gateway
++    default/route-merged:
++      parents:
++      - conditions:
++        - lastTransitionTime: null
++          message: Successfully accepted Route
++          reason: Accepted
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Successfully resolved all references
++          reason: ResolvedRefs
++          status: "True"
++          type: ResolvedRefs
++        controllerName: kgateway
++        parentRef:
++          group: ""
++          kind: ""
++          name: example-gateway
++  policies:
++    TrafficPolicy/default/route-default-policy:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Attached to all targets
++          reason: Attached
++          status: "True"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
++    TrafficPolicy/default/route-inherit-policy:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Overridden due to conflict with higher priority policy in target(s)
++          reason: Overridden
++          status: "False"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
++    TrafficPolicy/default/route-policy-a:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Attached to all targets
++          reason: Attached
++          status: "True"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
++    TrafficPolicy/default/route-policy-b:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Attached to all targets
++          reason: Attached
++          status: "True"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
++    TrafficPolicy/default/rule-disabled-policy:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Attached to all targets
++          reason: Attached
++          status: "True"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
++    TrafficPolicy/default/rule-unset-source-ip-policy:
++      ancestors:
++      - ancestorRef:
++          group: gateway.networking.k8s.io
++          kind: Gateway
++          name: example-gateway
++          namespace: default
++        conditions:
++        - lastTransitionTime: null
++          message: Policy accepted
++          reason: Valid
++          status: "True"
++          type: Accepted
++        - lastTransitionTime: null
++          message: Attached to all targets
++          reason: Attached
++          status: "True"
++          type: Attached
++        controllerName: kgateway.dev/kgateway
+diff --git a/test/e2e/tests/api_validation_test.go b/test/e2e/tests/api_validation_test.go
+index ab4e342f8..024f2553f 100644
+--- a/test/e2e/tests/api_validation_test.go
++++ b/test/e2e/tests/api_validation_test.go
+@@ -443,6 +443,67 @@ spec:
+ `,
+ 			wantErrors: []string{"retryOn or statusCodes must be set"},
+ 		},
++		{
++			name: "TrafficPolicy: valid consistentHash",
++			input: `---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: test
++spec:
++  consistentHash:
++    headers:
++    - headerName: x-user
++      regexRewrite:
++        pattern: "^(.*)-.*$"
++        substitution: "\\1"
++      terminal: true
++    cookies:
++    - name: session
++      ttl: 1h30m
++      path: /
++      attributes:
++      - name: SameSite
++        value: Strict
++    - name: legacy
++      ttl: "3600"
++    queryParameters:
++    - name: user
++    filterState:
++    - key: io.istio.peer_principal
++    sourceIp:
++      terminal: false
++`,
++		},
++		{
++			name: "TrafficPolicy: consistentHash.disable with other fields",
++			input: `---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: test
++spec:
++  consistentHash:
++    disable: true
++    sourceIp: {}
++`,
++			wantErrors: []string{"no other fields may be set when disable is true"},
++		},
++		{
++			name: "TrafficPolicy: consistentHash invalid cookie ttl",
++			input: `---
++apiVersion: gateway.kgateway.dev/v1alpha1
++kind: TrafficPolicy
++metadata:
++  name: test
++spec:
++  consistentHash:
++    cookies:
++    - name: session
++      ttl: abc
++`,
++			wantErrors: []string{"spec.consistentHash.cookies\\[0\\].ttl in body should match"},
++		},
+ 		{
+ 			name: "TrafficPolicy: retry.perTryTimeout must be less than timeouts.request",
+ 			input: `---

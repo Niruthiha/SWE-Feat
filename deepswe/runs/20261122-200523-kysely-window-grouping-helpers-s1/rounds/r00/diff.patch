@@ -1,0 +1,2232 @@
+diff --git a/src/index.ts b/src/index.ts
+index d9ce5753..1adfa183 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -25,6 +25,7 @@ export * from './query-builder/delete-result.js'
+ export * from './query-builder/update-result.js'
+ export * from './query-builder/on-conflict-builder.js'
+ export * from './query-builder/aggregate-function-builder.js'
++export * from './query-builder/frame-builder.js'
+ export * from './query-builder/case-builder.js'
+ export * from './query-builder/json-path-builder.js'
+ export * from './query-builder/merge-query-builder.js'
+@@ -116,6 +117,7 @@ export * from './plugin/with-schema/with-schema-plugin.js'
+ export * from './plugin/parse-json-results/parse-json-results-plugin.js'
+ export * from './plugin/handle-empty-in-lists/handle-empty-in-lists-plugin.js'
+ export * from './plugin/handle-empty-in-lists/handle-empty-in-lists.js'
++export * from './plugin/simplify-frame/simplify-frame-plugin.js'
+ 
+ export * from './operation-node/add-column-node.js'
+ export * from './operation-node/add-constraint-node.js'
+@@ -189,6 +191,9 @@ export * from './operation-node/order-by-item-node.js'
+ export * from './operation-node/order-by-node.js'
+ export * from './operation-node/output-node.js'
+ export * from './operation-node/over-node.js'
++export * from './operation-node/frame-node.js'
++export * from './operation-node/frame-bound-node.js'
++export * from './operation-node/grouping-sets-node.js'
+ export * from './operation-node/parens-node.js'
+ export * from './operation-node/partition-by-item-node.js'
+ export * from './operation-node/partition-by-node.js'
+diff --git a/src/operation-node/aggregate-function-node.ts b/src/operation-node/aggregate-function-node.ts
+index 9dd7e850..72737fa4 100644
+--- a/src/operation-node/aggregate-function-node.ts
++++ b/src/operation-node/aggregate-function-node.ts
+@@ -5,12 +5,15 @@ import { WhereNode } from './where-node.js'
+ import { OrderByNode } from './order-by-node.js'
+ import type { OrderByItemNode } from './order-by-item-node.js'
+ 
++export type NullTreatment = 'respect nulls' | 'ignore nulls'
++
+ export interface AggregateFunctionNode extends OperationNode {
+   readonly kind: 'AggregateFunctionNode'
+   readonly func: string
+   readonly aggregated: readonly OperationNode[]
+   readonly distinct?: boolean
+   readonly orderBy?: OrderByNode
++  readonly nullTreatment?: NullTreatment
+   readonly withinGroup?: OrderByNode
+   readonly filter?: WhereNode
+   readonly over?: OverNode
+@@ -38,6 +41,10 @@ type AggregateFunctionNodeFactory = Readonly<{
+     aggregateFunctionNode: AggregateFunctionNode,
+     filter: OperationNode,
+   ): Readonly<AggregateFunctionNode>
++  cloneWithNullTreatment(
++    aggregateFunctionNode: AggregateFunctionNode,
++    nullTreatment: NullTreatment,
++  ): Readonly<AggregateFunctionNode>
+   cloneWithOver(
+     aggregateFunctionNode: AggregateFunctionNode,
+     over?: OverNode,
+@@ -105,6 +112,13 @@ export const AggregateFunctionNode: AggregateFunctionNodeFactory =
+       })
+     },
+ 
++    cloneWithNullTreatment(aggregateFunctionNode, nullTreatment) {
++      return freeze({
++        ...aggregateFunctionNode,
++        nullTreatment,
++      })
++    },
++
+     cloneWithOver(aggregateFunctionNode, over?) {
+       return freeze({
+         ...aggregateFunctionNode,
+diff --git a/src/operation-node/frame-bound-node.ts b/src/operation-node/frame-bound-node.ts
+new file mode 100644
+index 00000000..f6f68416
+--- /dev/null
++++ b/src/operation-node/frame-bound-node.ts
+@@ -0,0 +1,38 @@
++import { freeze } from '../util/object-utils.js'
++import type { OperationNode } from './operation-node.js'
++
++export type FrameBoundType =
++  | 'unbounded preceding'
++  | 'preceding'
++  | 'current row'
++  | 'following'
++  | 'unbounded following'
++
++export interface FrameBoundNode extends OperationNode {
++  readonly kind: 'FrameBoundNode'
++  readonly type: FrameBoundType
++  readonly offset?: OperationNode
++}
++
++type FrameBoundNodeFactory = Readonly<{
++  is(node: OperationNode): node is FrameBoundNode
++  create(type: FrameBoundType, offset?: OperationNode): Readonly<FrameBoundNode>
++}>
++
++/**
++ * @internal
++ */
++export const FrameBoundNode: FrameBoundNodeFactory =
++  freeze<FrameBoundNodeFactory>({
++    is(node): node is FrameBoundNode {
++      return node.kind === 'FrameBoundNode'
++    },
++
++    create(type, offset?) {
++      return freeze({
++        kind: 'FrameBoundNode',
++        type,
++        ...(offset ? { offset } : {}),
++      })
++    },
++  })
+diff --git a/src/operation-node/frame-node.ts b/src/operation-node/frame-node.ts
+new file mode 100644
+index 00000000..ec7a787c
+--- /dev/null
++++ b/src/operation-node/frame-node.ts
+@@ -0,0 +1,53 @@
++import { freeze } from '../util/object-utils.js'
++import type { FrameBoundNode } from './frame-bound-node.js'
++import type { OperationNode } from './operation-node.js'
++
++export type FrameMode = 'rows' | 'range' | 'groups'
++
++export type FrameExclusion = 'current row' | 'group' | 'ties' | 'no others'
++
++export interface FrameNode extends OperationNode {
++  readonly kind: 'FrameNode'
++  readonly mode: FrameMode
++  readonly start: FrameBoundNode
++  readonly end?: FrameBoundNode
++  readonly exclusion?: FrameExclusion
++}
++
++type FrameNodeFactory = Readonly<{
++  is(node: OperationNode): node is FrameNode
++  create(
++    mode: FrameMode,
++    start: FrameBoundNode,
++    end?: FrameBoundNode,
++  ): Readonly<FrameNode>
++  cloneWithExclusion(
++    frameNode: FrameNode,
++    exclusion: FrameExclusion,
++  ): Readonly<FrameNode>
++}>
++
++/**
++ * @internal
++ */
++export const FrameNode: FrameNodeFactory = freeze<FrameNodeFactory>({
++  is(node): node is FrameNode {
++    return node.kind === 'FrameNode'
++  },
++
++  create(mode, start, end?) {
++    return freeze({
++      kind: 'FrameNode',
++      mode,
++      start,
++      ...(end ? { end } : {}),
++    })
++  },
++
++  cloneWithExclusion(frameNode, exclusion) {
++    return freeze({
++      ...frameNode,
++      exclusion,
++    })
++  },
++})
+diff --git a/src/operation-node/grouping-sets-node.ts b/src/operation-node/grouping-sets-node.ts
+new file mode 100644
+index 00000000..51bbf356
+--- /dev/null
++++ b/src/operation-node/grouping-sets-node.ts
+@@ -0,0 +1,36 @@
++import { freeze } from '../util/object-utils.js'
++import type { OperationNode } from './operation-node.js'
++
++export type GroupingSetsType = 'cube' | 'rollup' | 'grouping sets'
++
++export interface GroupingSetsNode extends OperationNode {
++  readonly kind: 'GroupingSetsNode'
++  readonly type: GroupingSetsType
++  readonly items: ReadonlyArray<OperationNode>
++}
++
++type GroupingSetsNodeFactory = Readonly<{
++  is(node: OperationNode): node is GroupingSetsNode
++  create(
++    type: GroupingSetsType,
++    items: ReadonlyArray<OperationNode>,
++  ): Readonly<GroupingSetsNode>
++}>
++
++/**
++ * @internal
++ */
++export const GroupingSetsNode: GroupingSetsNodeFactory =
++  freeze<GroupingSetsNodeFactory>({
++    is(node): node is GroupingSetsNode {
++      return node.kind === 'GroupingSetsNode'
++    },
++
++    create(type, items) {
++      return freeze({
++        kind: 'GroupingSetsNode',
++        type,
++        items: freeze(items),
++      })
++    },
++  })
+diff --git a/src/operation-node/operation-node-transformer.ts b/src/operation-node/operation-node-transformer.ts
+index 6a2da3c7..3d41936f 100644
+--- a/src/operation-node/operation-node-transformer.ts
++++ b/src/operation-node/operation-node-transformer.ts
+@@ -97,6 +97,9 @@ import type { OutputNode } from './output-node.js'
+ import type { RefreshMaterializedViewNode } from './refresh-materialized-view-node.js'
+ import type { OrActionNode } from './or-action-node.js'
+ import type { CollateNode } from './collate-node.js'
++import type { GroupingSetsNode } from './grouping-sets-node.js'
++import type { FrameNode } from './frame-node.js'
++import type { FrameBoundNode } from './frame-bound-node.js'
+ import type { QueryId } from '../util/query-id.js'
+ import type { RenameConstraintNode } from './rename-constraint-node.js'
+ 
+@@ -242,6 +245,9 @@ export class OperationNodeTransformer {
+     OutputNode: this.transformOutput.bind(this),
+     OrActionNode: this.transformOrAction.bind(this),
+     CollateNode: this.transformCollate.bind(this),
++    GroupingSetsNode: this.transformGroupingSets.bind(this),
++    FrameNode: this.transformFrame.bind(this),
++    FrameBoundNode: this.transformFrameBound.bind(this),
+   })
+ 
+   transformNode<T extends OperationNode | undefined>(
+@@ -1068,6 +1074,7 @@ export class OperationNodeTransformer {
+       aggregated: this.transformNodeList(node.aggregated, queryId),
+       distinct: node.distinct,
+       orderBy: this.transformNode(node.orderBy, queryId),
++      nullTreatment: node.nullTreatment,
+       withinGroup: this.transformNode(node.withinGroup, queryId),
+       filter: this.transformNode(node.filter, queryId),
+       over: this.transformNode(node.over, queryId),
+@@ -1079,6 +1086,7 @@ export class OperationNodeTransformer {
+       kind: 'OverNode',
+       orderBy: this.transformNode(node.orderBy, queryId),
+       partitionBy: this.transformNode(node.partitionBy, queryId),
++      frame: this.transformNode(node.frame, queryId),
+     })
+   }
+ 
+@@ -1353,4 +1361,36 @@ export class OperationNodeTransformer {
+     // An Object.freezed leaf node. No need to clone.
+     return node
+   }
++
++  protected transformGroupingSets(
++    node: GroupingSetsNode,
++    queryId?: QueryId,
++  ): GroupingSetsNode {
++    return requireAllProps<GroupingSetsNode>({
++      kind: 'GroupingSetsNode',
++      type: node.type,
++      items: this.transformNodeList(node.items, queryId),
++    })
++  }
++
++  protected transformFrame(node: FrameNode, queryId?: QueryId): FrameNode {
++    return requireAllProps<FrameNode>({
++      kind: 'FrameNode',
++      mode: node.mode,
++      start: this.transformNode(node.start, queryId),
++      end: this.transformNode(node.end, queryId),
++      exclusion: node.exclusion,
++    })
++  }
++
++  protected transformFrameBound(
++    node: FrameBoundNode,
++    queryId?: QueryId,
++  ): FrameBoundNode {
++    return requireAllProps<FrameBoundNode>({
++      kind: 'FrameBoundNode',
++      type: node.type,
++      offset: this.transformNode(node.offset, queryId),
++    })
++  }
+ }
+diff --git a/src/operation-node/operation-node-visitor.ts b/src/operation-node/operation-node-visitor.ts
+index 58e8b510..78d49236 100644
+--- a/src/operation-node/operation-node-visitor.ts
++++ b/src/operation-node/operation-node-visitor.ts
+@@ -99,6 +99,9 @@ import type { OutputNode } from './output-node.js'
+ import type { RefreshMaterializedViewNode } from './refresh-materialized-view-node.js'
+ import type { OrActionNode } from './or-action-node.js'
+ import type { CollateNode } from './collate-node.js'
++import type { GroupingSetsNode } from './grouping-sets-node.js'
++import type { FrameNode } from './frame-node.js'
++import type { FrameBoundNode } from './frame-bound-node.js'
+ import type { RenameConstraintNode } from './rename-constraint-node.js'
+ 
+ export abstract class OperationNodeVisitor {
+@@ -207,6 +210,9 @@ export abstract class OperationNodeVisitor {
+     OutputNode: this.visitOutput.bind(this),
+     OrActionNode: this.visitOrAction.bind(this),
+     CollateNode: this.visitCollate.bind(this),
++    GroupingSetsNode: this.visitGroupingSets.bind(this),
++    FrameNode: this.visitFrame.bind(this),
++    FrameBoundNode: this.visitFrameBound.bind(this),
+   })
+ 
+   protected readonly visitNode = (node: OperationNode): void => {
+@@ -324,4 +330,7 @@ export abstract class OperationNodeVisitor {
+   protected abstract visitOutput(node: OutputNode): void
+   protected abstract visitOrAction(node: OrActionNode): void
+   protected abstract visitCollate(node: CollateNode): void
++  protected abstract visitGroupingSets(node: GroupingSetsNode): void
++  protected abstract visitFrame(node: FrameNode): void
++  protected abstract visitFrameBound(node: FrameBoundNode): void
+ }
+diff --git a/src/operation-node/operation-node.ts b/src/operation-node/operation-node.ts
+index 85776ac0..b93901e7 100644
+--- a/src/operation-node/operation-node.ts
++++ b/src/operation-node/operation-node.ts
+@@ -96,6 +96,9 @@ export type OperationNodeKind =
+   | 'OrActionNode'
+   | 'CollateNode'
+   | 'RenameConstraintNode'
++  | 'GroupingSetsNode'
++  | 'FrameNode'
++  | 'FrameBoundNode'
+ 
+ export interface OperationNode {
+   readonly kind: OperationNodeKind
+diff --git a/src/operation-node/over-node.ts b/src/operation-node/over-node.ts
+index b3c3a84f..48896c85 100644
+--- a/src/operation-node/over-node.ts
++++ b/src/operation-node/over-node.ts
+@@ -1,4 +1,5 @@
+ import { freeze } from '../util/object-utils.js'
++import type { FrameNode } from './frame-node.js'
+ import type { OperationNode } from './operation-node.js'
+ import type { OrderByItemNode } from './order-by-item-node.js'
+ import { OrderByNode } from './order-by-node.js'
+@@ -9,6 +10,7 @@ export interface OverNode extends OperationNode {
+   readonly kind: 'OverNode'
+   readonly orderBy?: OrderByNode
+   readonly partitionBy?: PartitionByNode
++  readonly frame?: FrameNode
+ }
+ 
+ type OverNodeFactory = Readonly<{
+@@ -22,6 +24,7 @@ type OverNodeFactory = Readonly<{
+     overNode: OverNode,
+     items: ReadonlyArray<PartitionByItemNode>,
+   ): Readonly<OverNode>
++  cloneWithFrame(overNode: OverNode, frame: FrameNode): Readonly<OverNode>
+ }>
+ 
+ /**
+@@ -55,4 +58,11 @@ export const OverNode: OverNodeFactory = freeze<OverNodeFactory>({
+         : PartitionByNode.create(items),
+     })
+   },
++
++  cloneWithFrame(overNode, frame) {
++    return freeze({
++      ...overNode,
++      frame,
++    })
++  },
+ })
+diff --git a/src/parser/group-by-parser.ts b/src/parser/group-by-parser.ts
+index dcb69bfa..8e9882c8 100644
+--- a/src/parser/group-by-parser.ts
++++ b/src/parser/group-by-parser.ts
+@@ -1,9 +1,14 @@
+ import { GroupByItemNode } from '../operation-node/group-by-item-node.js'
++import {
++  GroupingSetsNode,
++  type GroupingSetsType,
++} from '../operation-node/grouping-sets-node.js'
++import { TupleNode } from '../operation-node/tuple-node.js'
+ import {
+   expressionBuilder,
+   type ExpressionBuilder,
+ } from '../expression/expression-builder.js'
+-import { isFunction } from '../util/object-utils.js'
++import { isFunction, isReadonlyArray } from '../util/object-utils.js'
+ import {
+   parseReferenceExpressionOrList,
+   type ReferenceExpression,
+@@ -26,3 +31,35 @@ export function parseGroupBy(
+   groupBy = isFunction(groupBy) ? groupBy(expressionBuilder()) : groupBy
+   return parseReferenceExpressionOrList(groupBy).map(GroupByItemNode.create)
+ }
++
++export type GroupingSet<DB, TB extends keyof DB, O> =
++  | GroupByExpression<DB, TB, O>
++  | ReadonlyArray<GroupByExpression<DB, TB, O>>
++
++export function parseGroupByGrouping(
++  type: Exclude<GroupingSetsType, 'grouping sets'>,
++  columns: ReadonlyArray<GroupByExpression<any, any, any>>,
++): GroupByItemNode[] {
++  return [
++    GroupByItemNode.create(
++      GroupingSetsNode.create(type, parseReferenceExpressionOrList(columns)),
++    ),
++  ]
++}
++
++export function parseGroupByGroupingSets(
++  sets: ReadonlyArray<GroupingSet<any, any, any>>,
++): GroupByItemNode[] {
++  return [
++    GroupByItemNode.create(
++      GroupingSetsNode.create(
++        'grouping sets',
++        sets.map((set) =>
++          TupleNode.create(
++            parseReferenceExpressionOrList(isReadonlyArray(set) ? set : [set]),
++          ),
++        ),
++      ),
++    ),
++  ]
++}
+diff --git a/src/plugin/simplify-frame/simplify-frame-plugin.ts b/src/plugin/simplify-frame/simplify-frame-plugin.ts
+new file mode 100644
+index 00000000..3171898c
+--- /dev/null
++++ b/src/plugin/simplify-frame/simplify-frame-plugin.ts
+@@ -0,0 +1,61 @@
++import type { QueryResult } from '../../driver/database-connection.js'
++import type { RootOperationNode } from '../../query-compiler/query-compiler.js'
++import type { UnknownRow } from '../../util/type-utils.js'
++import type {
++  KyselyPlugin,
++  PluginTransformQueryArgs,
++  PluginTransformResultArgs,
++} from '../kysely-plugin.js'
++import { SimplifyFrameTransformer } from './simplify-frame-transformer.js'
++
++/**
++ * Plugin that removes window frame clauses that replicate the SQL standard's
++ * implicit default frame.
++ *
++ * When an `over` clause has an `order by`, the implicit frame is
++ * `range between unbounded preceding and current row`. Without an `order by`,
++ * it is `range between unbounded preceding and unbounded following`. Frames
++ * that exactly match the applicable default are stripped before compilation.
++ *
++ * Frames using `rows` or `groups` mode, frames with an exclusion clause, and
++ * frames with any other bounds are left untouched.
++ *
++ * ### Examples
++ *
++ * ```ts
++ * import { Kysely, SimplifyFramePlugin } from 'kysely'
++ *
++ * const db = new Kysely<Database>({
++ *   dialect,
++ *   plugins: [new SimplifyFramePlugin()],
++ * })
++ *
++ * db.selectFrom('person')
++ *   .select((eb) =>
++ *     eb.fn.sum<number>('age')
++ *       .over((ob) =>
++ *         ob.orderBy('id').range((fb) => fb.betweenUnboundedPreceding().andCurrentRow())
++ *       )
++ *       .as('running_age')
++ *   )
++ * ```
++ *
++ * The generated SQL (PostgreSQL):
++ *
++ * ```sql
++ * select sum("age") over(order by "id") as "running_age" from "person"
++ * ```
++ */
++export class SimplifyFramePlugin implements KyselyPlugin {
++  readonly #transformer = new SimplifyFrameTransformer()
++
++  transformQuery(args: PluginTransformQueryArgs): RootOperationNode {
++    return this.#transformer.transformNode(args.node, args.queryId)
++  }
++
++  transformResult(
++    args: PluginTransformResultArgs,
++  ): Promise<QueryResult<UnknownRow>> {
++    return Promise.resolve(args.result)
++  }
++}
+diff --git a/src/plugin/simplify-frame/simplify-frame-transformer.ts b/src/plugin/simplify-frame/simplify-frame-transformer.ts
+new file mode 100644
+index 00000000..3fe9c855
+--- /dev/null
++++ b/src/plugin/simplify-frame/simplify-frame-transformer.ts
+@@ -0,0 +1,50 @@
++import type { FrameBoundType } from '../../operation-node/frame-bound-node.js'
++import type { FrameNode } from '../../operation-node/frame-node.js'
++import { OperationNodeTransformer } from '../../operation-node/operation-node-transformer.js'
++import type { OverNode } from '../../operation-node/over-node.js'
++import { freeze } from '../../util/object-utils.js'
++import type { QueryId } from '../../util/query-id.js'
++
++export class SimplifyFrameTransformer extends OperationNodeTransformer {
++  protected override transformOver(
++    node: OverNode,
++    queryId?: QueryId,
++  ): OverNode {
++    const transformed = super.transformOver(node, queryId)
++
++    if (
++      !transformed.frame ||
++      !isImplicitDefaultFrame(transformed.frame, !!transformed.orderBy)
++    ) {
++      return transformed
++    }
++
++    const { frame: _, ...rest } = transformed
++
++    return freeze(rest)
++  }
++}
++
++/**
++ * With `order by` the implicit frame is
++ * `range between unbounded preceding and current row`, without it
++ * `range between unbounded preceding and unbounded following`.
++ */
++function isImplicitDefaultFrame(
++  frame: FrameNode,
++  hasOrderBy: boolean,
++): boolean {
++  const defaultEnd: FrameBoundType = hasOrderBy
++    ? 'current row'
++    : 'unbounded following'
++
++  return (
++    frame.mode === 'range' &&
++    !frame.exclusion &&
++    frame.start.type === 'unbounded preceding' &&
++    !frame.start.offset &&
++    frame.end !== undefined &&
++    frame.end.type === defaultEnd &&
++    !frame.end.offset
++  )
++}
+diff --git a/src/query-builder/aggregate-function-builder.ts b/src/query-builder/aggregate-function-builder.ts
+index 82db8872..2b35e4a1 100644
+--- a/src/query-builder/aggregate-function-builder.ts
++++ b/src/query-builder/aggregate-function-builder.ts
+@@ -102,6 +102,74 @@ export class AggregateFunctionBuilder<DB, TB extends keyof DB, O = unknown>
+     })
+   }
+ 
++  /**
++   * Adds `respect nulls` after the function's arguments.
++   *
++   * Used with value window functions such as `first_value`, `last_value`,
++   * `nth_value`, `lag` and `lead`.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.lag('first_name').respectNulls().over((ob) => ob.orderBy('id')).as('previous_first_name')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (MySQL):
++   *
++   * ```sql
++   * select lag(`first_name`) respect nulls over(order by `id`) as `previous_first_name`
++   * from `person`
++   * ```
++   */
++  respectNulls(): AggregateFunctionBuilder<DB, TB, O> {
++    return new AggregateFunctionBuilder({
++      ...this.#props,
++      aggregateFunctionNode: AggregateFunctionNode.cloneWithNullTreatment(
++        this.#props.aggregateFunctionNode,
++        'respect nulls',
++      ),
++    })
++  }
++
++  /**
++   * Adds `ignore nulls` after the function's arguments.
++   *
++   * Used with value window functions such as `first_value`, `last_value`,
++   * `nth_value`, `lag` and `lead`.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.firstValue('middle_name').ignoreNulls().over((ob) => ob.orderBy('id')).as('first_middle_name')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (MSSQL):
++   *
++   * ```sql
++   * select first_value("middle_name") ignore nulls over(order by "id") as "first_middle_name"
++   * from "person"
++   * ```
++   */
++  ignoreNulls(): AggregateFunctionBuilder<DB, TB, O> {
++    return new AggregateFunctionBuilder({
++      ...this.#props,
++      aggregateFunctionNode: AggregateFunctionNode.cloneWithNullTreatment(
++        this.#props.aggregateFunctionNode,
++        'ignore nulls',
++      ),
++    })
++  }
++
+   /**
+    * Adds an `order by` clause inside the aggregate function.
+    *
+diff --git a/src/query-builder/frame-builder.ts b/src/query-builder/frame-builder.ts
+new file mode 100644
+index 00000000..9a959023
+--- /dev/null
++++ b/src/query-builder/frame-builder.ts
+@@ -0,0 +1,238 @@
++import type { Expression } from '../expression/expression.js'
++import {
++  FrameBoundNode,
++  type FrameBoundType,
++} from '../operation-node/frame-bound-node.js'
++import {
++  type FrameExclusion,
++  type FrameMode,
++  FrameNode,
++} from '../operation-node/frame-node.js'
++import type { OperationNode } from '../operation-node/operation-node.js'
++import type { OperationNodeSource } from '../operation-node/operation-node-source.js'
++import { ValueNode } from '../operation-node/value-node.js'
++import { freeze, isBigInt, isNumber } from '../util/object-utils.js'
++
++/**
++ * A frame offset. Numbers and bigints are passed as parameters. Use an
++ * expression such as `sql.lit(3)` to inline the offset in the SQL.
++ */
++export type FrameOffset = number | bigint | Expression<any>
++
++/**
++ * The entry point for building a window frame inside an `over` clause.
++ *
++ * Returned to the callbacks of {@link OverBuilder.rows}, {@link OverBuilder.range}
++ * and {@link OverBuilder.groups}.
++ */
++export class FrameStartBuilder {
++  readonly #props: FrameStartBuilderProps
++
++  constructor(props: FrameStartBuilderProps) {
++    this.#props = freeze(props)
++  }
++
++  /**
++   * Single-bound frame `unbounded preceding`.
++   */
++  unboundedPreceding(): FrameBuilder {
++    return this.#single(FrameBoundNode.create('unbounded preceding'))
++  }
++
++  /**
++   * Single-bound frame `<offset> preceding`.
++   */
++  preceding(offset: FrameOffset): FrameBuilder {
++    return this.#single(createBound('preceding', offset))
++  }
++
++  /**
++   * Single-bound frame `current row`.
++   */
++  currentRow(): FrameBuilder {
++    return this.#single(FrameBoundNode.create('current row'))
++  }
++
++  /**
++   * Single-bound frame `<offset> following`.
++   */
++  following(offset: FrameOffset): FrameBuilder {
++    return this.#single(createBound('following', offset))
++  }
++
++  /**
++   * Single-bound frame `unbounded following`.
++   */
++  unboundedFollowing(): FrameBuilder {
++    return this.#single(FrameBoundNode.create('unbounded following'))
++  }
++
++  /**
++   * Starts a `between unbounded preceding and ...` frame.
++   */
++  betweenUnboundedPreceding(): FrameBetweenBuilder {
++    return this.#between(FrameBoundNode.create('unbounded preceding'))
++  }
++
++  /**
++   * Starts a `between <offset> preceding and ...` frame.
++   */
++  betweenPreceding(offset: FrameOffset): FrameBetweenBuilder {
++    return this.#between(createBound('preceding', offset))
++  }
++
++  /**
++   * Starts a `between current row and ...` frame.
++   */
++  betweenCurrentRow(): FrameBetweenBuilder {
++    return this.#between(FrameBoundNode.create('current row'))
++  }
++
++  /**
++   * Starts a `between <offset> following and ...` frame.
++   */
++  betweenFollowing(offset: FrameOffset): FrameBetweenBuilder {
++    return this.#between(createBound('following', offset))
++  }
++
++  #single(start: FrameBoundNode): FrameBuilder {
++    return new FrameBuilder({
++      frameNode: FrameNode.create(this.#props.mode, start),
++    })
++  }
++
++  #between(start: FrameBoundNode): FrameBetweenBuilder {
++    return new FrameBetweenBuilder({ mode: this.#props.mode, start })
++  }
++}
++
++export interface FrameStartBuilderProps {
++  readonly mode: FrameMode
++}
++
++/**
++ * Completes a `between ... and ...` frame.
++ */
++export class FrameBetweenBuilder {
++  readonly #props: FrameBetweenBuilderProps
++
++  constructor(props: FrameBetweenBuilderProps) {
++    this.#props = freeze(props)
++  }
++
++  /**
++   * Ends the frame with `and unbounded preceding`.
++   */
++  andUnboundedPreceding(): FrameBuilder {
++    return this.#end(FrameBoundNode.create('unbounded preceding'))
++  }
++
++  /**
++   * Ends the frame with `and <offset> preceding`.
++   */
++  andPreceding(offset: FrameOffset): FrameBuilder {
++    return this.#end(createBound('preceding', offset))
++  }
++
++  /**
++   * Ends the frame with `and current row`.
++   */
++  andCurrentRow(): FrameBuilder {
++    return this.#end(FrameBoundNode.create('current row'))
++  }
++
++  /**
++   * Ends the frame with `and <offset> following`.
++   */
++  andFollowing(offset: FrameOffset): FrameBuilder {
++    return this.#end(createBound('following', offset))
++  }
++
++  /**
++   * Ends the frame with `and unbounded following`.
++   */
++  andUnboundedFollowing(): FrameBuilder {
++    return this.#end(FrameBoundNode.create('unbounded following'))
++  }
++
++  #end(end: FrameBoundNode): FrameBuilder {
++    return new FrameBuilder({
++      frameNode: FrameNode.create(this.#props.mode, this.#props.start, end),
++    })
++  }
++}
++
++export interface FrameBetweenBuilderProps {
++  readonly mode: FrameMode
++  readonly start: FrameBoundNode
++}
++
++/**
++ * A complete window frame. Optionally add an exclusion clause.
++ */
++export class FrameBuilder implements OperationNodeSource {
++  readonly #props: FrameBuilderProps
++
++  constructor(props: FrameBuilderProps) {
++    this.#props = freeze(props)
++  }
++
++  /**
++   * Adds `exclude current row` to the frame.
++   */
++  excludeCurrentRow(): FrameBuilder {
++    return this.#exclude('current row')
++  }
++
++  /**
++   * Adds `exclude group` to the frame.
++   */
++  excludeGroup(): FrameBuilder {
++    return this.#exclude('group')
++  }
++
++  /**
++   * Adds `exclude ties` to the frame.
++   */
++  excludeTies(): FrameBuilder {
++    return this.#exclude('ties')
++  }
++
++  /**
++   * Adds `exclude no others` to the frame.
++   */
++  excludeNoOthers(): FrameBuilder {
++    return this.#exclude('no others')
++  }
++
++  toOperationNode(): FrameNode {
++    return this.#props.frameNode
++  }
++
++  #exclude(exclusion: FrameExclusion): FrameBuilder {
++    return new FrameBuilder({
++      frameNode: FrameNode.cloneWithExclusion(this.#props.frameNode, exclusion),
++    })
++  }
++}
++
++export interface FrameBuilderProps {
++  readonly frameNode: FrameNode
++}
++
++export type FrameBuilderCallback = (fb: FrameStartBuilder) => FrameBuilder
++
++function createBound(
++  type: FrameBoundType,
++  offset: FrameOffset,
++): FrameBoundNode {
++  return FrameBoundNode.create(type, parseFrameOffset(offset))
++}
++
++function parseFrameOffset(offset: FrameOffset): OperationNode {
++  if (isNumber(offset) || isBigInt(offset)) {
++    return ValueNode.create(offset)
++  }
++
++  return offset.toOperationNode()
++}
+diff --git a/src/query-builder/function-module.ts b/src/query-builder/function-module.ts
+index 27eaa71c..5daeb24d 100644
+--- a/src/query-builder/function-module.ts
++++ b/src/query-builder/function-module.ts
+@@ -26,7 +26,8 @@ import type {
+ } from '../util/type-utils.js'
+ import { AggregateFunctionBuilder } from './aggregate-function-builder.js'
+ import type { SelectQueryBuilderExpression } from '../query-builder/select-query-builder-expression.js'
+-import { isString } from '../util/object-utils.js'
++import { isString, isUndefined } from '../util/object-utils.js'
++import { ValueNode } from '../operation-node/value-node.js'
+ import { parseTable } from '../parser/table-parser.js'
+ import type { Selectable, SelectType } from '../util/column-type.js'
+ 
+@@ -622,6 +623,376 @@ export interface FunctionModule<DB, TB extends keyof DB> {
+     expr: RE,
+   ): AggregateFunctionBuilder<DB, TB, O>
+ 
++  /**
++   * Calls the `grouping` function for the column or expression given as the argument.
++   *
++   * Returns `1` for rows where the column was aggregated over (the row is a
++   * super-aggregate row in which the column is null-filled) and `0` otherwise.
++   * Useful together with {@link SelectQueryBuilder.groupByCube},
++   * {@link SelectQueryBuilder.groupByRollup} and {@link SelectQueryBuilder.groupByGroupingSets}.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => [
++   *     'gender',
++   *     eb.fn.grouping('gender').as('is_total'),
++   *     eb.fn.countAll<number>().as('person_count'),
++   *   ])
++   *   .groupByRollup('gender')
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select "gender", grouping("gender") as "is_total", count(*) as "person_count"
++   * from "person"
++   * group by rollup("gender")
++   * ```
++   */
++  grouping<
++    O extends number | string | bigint = number,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++  ): ExpressionWrapper<DB, TB, O>
++
++  /**
++   * Calls the `row_number` window function.
++   *
++   * Use {@link AggregateFunctionBuilder.over} to add the window.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => [
++   *     'id',
++   *     eb.fn.rowNumber<number>().over((ob) => ob.orderBy('first_name')).as('row_number'),
++   *   ])
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select "id", row_number() over(order by "first_name") as "row_number"
++   * from "person"
++   * ```
++   *
++   * Like {@link count}, the default output type is `number | string | bigint`,
++   * since Kysely can't know how the driver represents the result. Provide the
++   * type as the first type argument to narrow it.
++   */
++  rowNumber<
++    O extends number | string | bigint = number | string | bigint,
++  >(): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `rank` window function.
++   *
++   * See {@link rowNumber} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => eb.fn.rank<number>().over((ob) => ob.orderBy('age', 'desc')).as('age_rank'))
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select rank() over(order by "age" desc) as "age_rank" from "person"
++   * ```
++   */
++  rank<
++    O extends number | string | bigint = number | string | bigint,
++  >(): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `dense_rank` window function.
++   *
++   * See {@link rowNumber} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => eb.fn.denseRank<number>().over((ob) => ob.orderBy('age', 'desc')).as('age_rank'))
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select dense_rank() over(order by "age" desc) as "age_rank" from "person"
++   * ```
++   */
++  denseRank<
++    O extends number | string | bigint = number | string | bigint,
++  >(): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `percent_rank` window function.
++   *
++   * See {@link rowNumber} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => eb.fn.percentRank<number>().over((ob) => ob.orderBy('age')).as('age_percent_rank'))
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select percent_rank() over(order by "age") as "age_percent_rank" from "person"
++   * ```
++   */
++  percentRank<
++    O extends number | string = number | string,
++  >(): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `cume_dist` window function.
++   *
++   * See {@link rowNumber} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => eb.fn.cumeDist<number>().over((ob) => ob.orderBy('age')).as('age_cume_dist'))
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select cume_dist() over(order by "age") as "age_cume_dist" from "person"
++   * ```
++   */
++  cumeDist<
++    O extends number | string = number | string,
++  >(): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `ntile` window function with the given bucket count.
++   *
++   * The bucket count is passed as a parameter.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) => eb.fn.ntile<number>(4).over((ob) => ob.orderBy('age')).as('age_quartile'))
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select ntile($1) over(order by "age") as "age_quartile" from "person"
++   * ```
++   */
++  ntile<O extends number | string | bigint = number | string | bigint>(
++    buckets: number | bigint,
++  ): AggregateFunctionBuilder<DB, TB, O>
++
++  /**
++   * Calls the `first_value` window function.
++   *
++   * The output type is inferred from the referenced column unless provided as
++   * the first type argument. See {@link AggregateFunctionBuilder.ignoreNulls} and
++   * {@link AggregateFunctionBuilder.respectNulls} for null treatment.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.firstValue('first_name')
++   *       .over((ob) => ob.partitionBy('last_name').orderBy('id'))
++   *       .as('first_first_name')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select first_value("first_name") over(partition by "last_name" order by "id") as "first_first_name"
++   * from "person"
++   * ```
++   */
++  firstValue<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true ? ExtractTypeFromReferenceExpression<DB, TB, RE> : O
++  >
++
++  /**
++   * Calls the `last_value` window function.
++   *
++   * See {@link firstValue} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.lastValue('first_name')
++   *       .over((ob) => ob.orderBy('id').rows((fb) => fb.betweenUnboundedPreceding().andUnboundedFollowing()))
++   *       .as('last_first_name')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select last_value("first_name") over(order by "id" rows between unbounded preceding and unbounded following) as "last_first_name"
++   * from "person"
++   * ```
++   */
++  lastValue<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true ? ExtractTypeFromReferenceExpression<DB, TB, RE> : O
++  >
++
++  /**
++   * Calls the `nth_value` window function.
++   *
++   * The position is passed as a parameter. The output type includes `null`,
++   * since there may be no row at the given position.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.nthValue('first_name', 2).over((ob) => ob.orderBy('id')).as('second_first_name')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select nth_value("first_name", $1) over(order by "id") as "second_first_name"
++   * from "person"
++   * ```
++   */
++  nthValue<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++    n: number | bigint,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true
++      ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
++      : O
++  >
++
++  /**
++   * Calls the `lag` window function.
++   *
++   * The offset and default value are passed as parameters. The output type
++   * includes `null` unless a default value is provided.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.lag('age', 1, 0).over((ob) => ob.orderBy('id')).as('previous_age')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select lag("age", $1, $2) over(order by "id") as "previous_age"
++   * from "person"
++   * ```
++   */
++  lag<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++    offset?: number | bigint,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true
++      ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
++      : O
++  >
++
++  lag<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++    offset: number | bigint,
++    defaultValue: number | bigint,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true ? ExtractTypeFromReferenceExpression<DB, TB, RE> : O
++  >
++
++  /**
++   * Calls the `lead` window function.
++   *
++   * See {@link lag} for more information.
++   *
++   * ```ts
++   * await db.selectFrom('person')
++   *   .select((eb) =>
++   *     eb.fn.lead('age').over((ob) => ob.orderBy('id')).as('next_age')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select lead("age") over(order by "id") as "next_age"
++   * from "person"
++   * ```
++   */
++  lead<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++    offset?: number | bigint,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true
++      ? ExtractTypeFromReferenceExpression<DB, TB, RE> | null
++      : O
++  >
++
++  lead<
++    O = never,
++    RE extends ReferenceExpression<DB, TB> = ReferenceExpression<DB, TB>,
++  >(
++    expr: RE,
++    offset: number | bigint,
++    defaultValue: number | bigint,
++  ): AggregateFunctionBuilder<
++    DB,
++    TB,
++    IsNever<O> extends true ? ExtractTypeFromReferenceExpression<DB, TB, RE> : O
++  >
++
+   /**
+    * Calls the `any` function for the column or expression given as the argument.
+    *
+@@ -796,6 +1167,21 @@ export function createFunctionModule<DB, TB extends keyof DB>(): FunctionModule<
+     })
+   }
+ 
++  const windowFn = <O>(
++    name: string,
++    args: ReadonlyArray<ReferenceExpression<DB, TB>>,
++    values: ReadonlyArray<number | bigint | undefined>,
++  ): AggregateFunctionBuilder<DB, TB, O> => {
++    return new AggregateFunctionBuilder({
++      aggregateFunctionNode: AggregateFunctionNode.create(name, [
++        ...parseReferenceExpressionOrList(args),
++        ...values
++          .filter((value) => !isUndefined(value))
++          .map((value) => ValueNode.create(value)),
++      ]),
++    })
++  }
++
+   return Object.assign(fn, {
+     agg,
+ 
+@@ -841,6 +1227,60 @@ export function createFunctionModule<DB, TB extends keyof DB>(): FunctionModule<
+       return agg('sum', [column])
+     },
+ 
++    grouping(column: ReferenceExpression<DB, TB>): any {
++      return fn('grouping', [column])
++    },
++
++    rowNumber(): any {
++      return agg('row_number')
++    },
++
++    rank(): any {
++      return agg('rank')
++    },
++
++    denseRank(): any {
++      return agg('dense_rank')
++    },
++
++    percentRank(): any {
++      return agg('percent_rank')
++    },
++
++    cumeDist(): any {
++      return agg('cume_dist')
++    },
++
++    ntile(buckets: number | bigint): any {
++      return windowFn('ntile', [], [buckets])
++    },
++
++    firstValue(column: ReferenceExpression<DB, TB>): any {
++      return agg('first_value', [column])
++    },
++
++    lastValue(column: ReferenceExpression<DB, TB>): any {
++      return agg('last_value', [column])
++    },
++
++    nthValue(column: ReferenceExpression<DB, TB>, n: number | bigint): any {
++      return windowFn('nth_value', [column], [n])
++    },
++
++    lag(
++      column: ReferenceExpression<DB, TB>,
++      ...values: Array<number | bigint | undefined>
++    ): any {
++      return windowFn('lag', [column], values)
++    },
++
++    lead(
++      column: ReferenceExpression<DB, TB>,
++      ...values: Array<number | bigint | undefined>
++    ): any {
++      return windowFn('lead', [column], values)
++    },
++
+     any<RE extends ReferenceExpression<DB, TB>>(column: RE): any {
+       return fn('any', [column])
+     },
+diff --git a/src/query-builder/over-builder.ts b/src/query-builder/over-builder.ts
+index 8bf926b7..6942ca70 100644
+--- a/src/query-builder/over-builder.ts
++++ b/src/query-builder/over-builder.ts
+@@ -14,6 +14,11 @@ import {
+   type PartitionByExpressionOrList,
+ } from '../parser/partition-by-parser.js'
+ import { freeze } from '../util/object-utils.js'
++import type { FrameMode } from '../operation-node/frame-node.js'
++import {
++  type FrameBuilderCallback,
++  FrameStartBuilder,
++} from './frame-builder.js'
+ import type { OrderByInterface } from './order-by-interface.js'
+ 
+ export class OverBuilder<DB, TB extends keyof DB>
+@@ -131,6 +136,96 @@ export class OverBuilder<DB, TB extends keyof DB>
+     })
+   }
+ 
++  /**
++   * Adds a `rows` frame clause inside the over function.
++   *
++   * Calling `rows`, `range` or `groups` again replaces the previous frame.
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select(
++   *     (eb) => eb.fn.avg<number>('age').over(
++   *       ob => ob
++   *         .orderBy('first_name')
++   *         .rows((fb) => fb.betweenPreceding(2).andCurrentRow())
++   *     ).as('moving_average_age')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select avg("age") over(order by "first_name" rows between $1 preceding and current row) as "moving_average_age"
++   * from "person"
++   * ```
++   *
++   * Numeric offsets are passed as parameters. Pass an expression such as
++   * `sql.lit(2)` to inline the offset instead.
++   */
++  rows(cb: FrameBuilderCallback): OverBuilder<DB, TB> {
++    return this.#frame('rows', cb)
++  }
++
++  /**
++   * Adds a `range` frame clause inside the over function.
++   *
++   * See {@link rows} for more information.
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select(
++   *     (eb) => eb.fn.sum<number>('age').over(
++   *       ob => ob
++   *         .orderBy('age')
++   *         .range((fb) => fb.betweenCurrentRow().andUnboundedFollowing().excludeTies())
++   *     ).as('age_sum')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select sum("age") over(order by "age" range between current row and unbounded following exclude ties) as "age_sum"
++   * from "person"
++   * ```
++   */
++  range(cb: FrameBuilderCallback): OverBuilder<DB, TB> {
++    return this.#frame('range', cb)
++  }
++
++  /**
++   * Adds a `groups` frame clause inside the over function.
++   *
++   * See {@link rows} for more information.
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select(
++   *     (eb) => eb.fn.count<number>('id').over(
++   *       ob => ob
++   *         .orderBy('age')
++   *         .groups((fb) => fb.betweenPreceding(1).andFollowing(1))
++   *     ).as('neighbour_count')
++   *   )
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select count("id") over(order by "age" groups between $1 preceding and $2 following) as "neighbour_count"
++   * from "person"
++   * ```
++   */
++  groups(cb: FrameBuilderCallback): OverBuilder<DB, TB> {
++    return this.#frame('groups', cb)
++  }
++
+   /**
+    * Simply calls the provided function passing `this` as the only argument. `$call` returns
+    * what the provided function returns.
+@@ -142,6 +237,15 @@ export class OverBuilder<DB, TB extends keyof DB>
+   toOperationNode(): OverNode {
+     return this.#props.overNode
+   }
++
++  #frame(mode: FrameMode, cb: FrameBuilderCallback): OverBuilder<DB, TB> {
++    return new OverBuilder({
++      overNode: OverNode.cloneWithFrame(
++        this.#props.overNode,
++        cb(new FrameStartBuilder({ mode })).toOperationNode(),
++      ),
++    })
++  }
+ }
+ 
+ export interface OverBuilderProps {
+diff --git a/src/query-builder/select-query-builder.ts b/src/query-builder/select-query-builder.ts
+index 8f85a055..29e9c051 100644
+--- a/src/query-builder/select-query-builder.ts
++++ b/src/query-builder/select-query-builder.ts
+@@ -45,7 +45,14 @@ import type { Compilable } from '../util/compilable.js'
+ import type { QueryExecutor } from '../query-executor/query-executor.js'
+ import type { QueryId } from '../util/query-id.js'
+ import { asArray, freeze } from '../util/object-utils.js'
+-import { type GroupByArg, parseGroupBy } from '../parser/group-by-parser.js'
++import {
++  type GroupByArg,
++  type GroupByExpression,
++  type GroupingSet,
++  parseGroupBy,
++  parseGroupByGrouping,
++  parseGroupByGroupingSets,
++} from '../parser/group-by-parser.js'
+ import type { KyselyPlugin } from '../plugin/kysely-plugin.js'
+ import type { WhereInterface } from './where-interface.js'
+ import {
+@@ -1088,6 +1095,99 @@ export interface SelectQueryBuilder<DB, TB extends keyof DB, O>
+     groupBy: GE,
+   ): SelectQueryBuilder<DB, TB, O>
+ 
++  /**
++   * Adds a `group by cube(...)` item to the query.
++   *
++   * Can be combined with {@link groupBy} and the other grouping methods. Each
++   * call adds a new item to the `group by` clause.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select((eb) => [
++   *     'gender',
++   *     'last_name',
++   *     eb.fn.grouping('gender').as('gender_grouped'),
++   *     eb.fn.countAll<number>().as('person_count'),
++   *   ])
++   *   .groupByCube('gender', 'last_name')
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select "gender", "last_name", grouping("gender") as "gender_grouped", count(*) as "person_count"
++   * from "person"
++   * group by cube("gender", "last_name")
++   * ```
++   */
++  groupByCube(
++    ...columns: ReadonlyArray<GroupByExpression<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O>
++
++  /**
++   * Adds a `group by rollup(...)` item to the query.
++   *
++   * Can be combined with {@link groupBy} and the other grouping methods. Each
++   * call adds a new item to the `group by` clause.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select((eb) => ['gender', 'last_name', eb.fn.countAll<number>().as('person_count')])
++   *   .groupBy('gender')
++   *   .groupByRollup('last_name', 'first_name')
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select "gender", "last_name", count(*) as "person_count"
++   * from "person"
++   * group by "gender", rollup("last_name", "first_name")
++   * ```
++   */
++  groupByRollup(
++    ...columns: ReadonlyArray<GroupByExpression<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O>
++
++  /**
++   * Adds a `group by grouping sets(...)` item to the query.
++   *
++   * Each argument is a grouping set: an array of columns (or a single column).
++   * Every set is wrapped in its own parentheses. Pass an empty array for the
++   * grand total set `()`.
++   *
++   * Can be combined with {@link groupBy} and the other grouping methods.
++   *
++   * ### Examples
++   *
++   * ```ts
++   * const result = await db
++   *   .selectFrom('person')
++   *   .select((eb) => ['gender', 'last_name', eb.fn.countAll<number>().as('person_count')])
++   *   .groupByGroupingSets(['gender', 'last_name'], ['gender'], [])
++   *   .execute()
++   * ```
++   *
++   * The generated SQL (PostgreSQL):
++   *
++   * ```sql
++   * select "gender", "last_name", count(*) as "person_count"
++   * from "person"
++   * group by grouping sets(("gender", "last_name"), ("gender"), ())
++   * ```
++   */
++  groupByGroupingSets(
++    ...sets: ReadonlyArray<GroupingSet<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O>
++
+   orderBy<OE extends OrderByExpression<DB, TB, O>>(
+     expr: OE,
+     modifiers?: OrderByModifiers,
+@@ -2422,6 +2522,42 @@ class SelectQueryBuilderImpl<
+     })
+   }
+ 
++  groupByCube(
++    ...columns: ReadonlyArray<GroupByExpression<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O> {
++    return new SelectQueryBuilderImpl({
++      ...this.#props,
++      queryNode: SelectQueryNode.cloneWithGroupByItems(
++        this.#props.queryNode,
++        parseGroupByGrouping('cube', columns),
++      ),
++    })
++  }
++
++  groupByRollup(
++    ...columns: ReadonlyArray<GroupByExpression<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O> {
++    return new SelectQueryBuilderImpl({
++      ...this.#props,
++      queryNode: SelectQueryNode.cloneWithGroupByItems(
++        this.#props.queryNode,
++        parseGroupByGrouping('rollup', columns),
++      ),
++    })
++  }
++
++  groupByGroupingSets(
++    ...sets: ReadonlyArray<GroupingSet<DB, TB, O>>
++  ): SelectQueryBuilder<DB, TB, O> {
++    return new SelectQueryBuilderImpl({
++      ...this.#props,
++      queryNode: SelectQueryNode.cloneWithGroupByItems(
++        this.#props.queryNode,
++        parseGroupByGroupingSets(sets),
++      ),
++    })
++  }
++
+   limit(
+     limit: ValueExpression<DB, TB, number | bigint | null>,
+   ): SelectQueryBuilder<DB, TB, O> {
+diff --git a/src/query-compiler/default-query-compiler.ts b/src/query-compiler/default-query-compiler.ts
+index d900de2b..34904695 100644
+--- a/src/query-compiler/default-query-compiler.ts
++++ b/src/query-compiler/default-query-compiler.ts
+@@ -115,6 +115,9 @@ import type { RefreshMaterializedViewNode } from '../operation-node/refresh-mate
+ import type { OrActionNode } from '../operation-node/or-action-node.js'
+ import { logOnce } from '../util/log-once.js'
+ import type { CollateNode } from '../operation-node/collate-node.js'
++import type { GroupingSetsNode } from '../operation-node/grouping-sets-node.js'
++import type { FrameNode } from '../operation-node/frame-node.js'
++import type { FrameBoundNode } from '../operation-node/frame-bound-node.js'
+ import type { QueryId } from '../util/query-id.js'
+ import type { RenameConstraintNode } from '../operation-node/rename-constraint-node.js'
+ 
+@@ -797,6 +800,13 @@ export class DefaultQueryCompiler
+     this.visitNode(node.groupBy)
+   }
+ 
++  protected override visitGroupingSets(node: GroupingSetsNode): void {
++    this.append(node.type)
++    this.append('(')
++    this.compileList(node.items)
++    this.append(')')
++  }
++
+   protected override visitUpdateQuery(node: UpdateQueryNode): void {
+     const wrapInParens =
+       this.parentNode !== undefined &&
+@@ -1488,6 +1498,11 @@ export class DefaultQueryCompiler
+ 
+     this.append(')')
+ 
++    if (node.nullTreatment) {
++      this.append(' ')
++      this.append(node.nullTreatment)
++    }
++
+     if (node.withinGroup) {
+       this.append(' within group (')
+       this.visitNode(node.withinGroup)
+@@ -1512,18 +1527,54 @@ export class DefaultQueryCompiler
+     if (node.partitionBy) {
+       this.visitNode(node.partitionBy)
+ 
+-      if (node.orderBy) {
++      if (node.orderBy || node.frame) {
+         this.append(' ')
+       }
+     }
+ 
+     if (node.orderBy) {
+       this.visitNode(node.orderBy)
++
++      if (node.frame) {
++        this.append(' ')
++      }
++    }
++
++    if (node.frame) {
++      this.visitNode(node.frame)
+     }
+ 
+     this.append(')')
+   }
+ 
++  protected override visitFrame(node: FrameNode): void {
++    this.append(node.mode)
++    this.append(' ')
++
++    if (node.end) {
++      this.append('between ')
++      this.visitNode(node.start)
++      this.append(' and ')
++      this.visitNode(node.end)
++    } else {
++      this.visitNode(node.start)
++    }
++
++    if (node.exclusion) {
++      this.append(' exclude ')
++      this.append(node.exclusion)
++    }
++  }
++
++  protected override visitFrameBound(node: FrameBoundNode): void {
++    if (node.offset) {
++      this.visitNode(node.offset)
++      this.append(' ')
++    }
++
++    this.append(node.type)
++  }
++
+   protected override visitPartitionBy(node: PartitionByNode): void {
+     this.append('partition by ')
+     this.compileList(node.items)
+diff --git a/test/node/src/window-function.test.ts b/test/node/src/window-function.test.ts
+new file mode 100644
+index 00000000..0ba05aaf
+--- /dev/null
++++ b/test/node/src/window-function.test.ts
+@@ -0,0 +1,384 @@
++import {
++  DummyDriver,
++  Kysely,
++  PostgresAdapter,
++  PostgresIntrospector,
++  PostgresQueryCompiler,
++  SimplifyFramePlugin,
++  sql,
++} from '../../../'
++import { Database, NOT_SUPPORTED, expect, testSql } from './test-setup.js'
++
++function createDb(plugins = [] as SimplifyFramePlugin[]): Kysely<Database> {
++  return new Kysely<Database>({
++    dialect: {
++      createAdapter: () => new PostgresAdapter(),
++      createDriver: () => new DummyDriver(),
++      createIntrospector: (db) => new PostgresIntrospector(db),
++      createQueryCompiler: () => new PostgresQueryCompiler(),
++    },
++    plugins,
++  })
++}
++
++function expectPostgres(query: any, sql: string, parameters: unknown[] = []) {
++  testSql(query, 'postgres', {
++    postgres: { sql, parameters },
++    mysql: NOT_SUPPORTED,
++    mssql: NOT_SUPPORTED,
++    sqlite: NOT_SUPPORTED,
++  })
++}
++
++describe('window functions, frames and grouping sets', () => {
++  const db = createDb()
++
++  describe('grouping', () => {
++    it('should compile group by cube', () => {
++      const query = db
++        .selectFrom('person')
++        .select(['gender', 'last_name'])
++        .groupByCube('gender', 'last_name')
++
++      expectPostgres(
++        query,
++        'select "gender", "last_name" from "person" group by cube("gender", "last_name")',
++      )
++    })
++
++    it('should compile group by rollup composed with group by', () => {
++      const query = db
++        .selectFrom('person')
++        .select(['gender', 'last_name', 'first_name'])
++        .groupBy('gender')
++        .groupByRollup('last_name', 'first_name')
++        .groupBy(['id'])
++
++      expectPostgres(
++        query,
++        'select "gender", "last_name", "first_name" from "person" group by "gender", rollup("last_name", "first_name"), "id"',
++      )
++    })
++
++    it('should compile group by grouping sets', () => {
++      const query = db
++        .selectFrom('person')
++        .select((eb) => [
++          'gender',
++          'last_name',
++          eb.fn.grouping('gender').as('g'),
++        ])
++        .groupByGroupingSets(
++          ['gender', 'last_name'],
++          ['gender'],
++          'last_name',
++          [],
++        )
++
++      expectPostgres(
++        query,
++        'select "gender", "last_name", grouping("gender") as "g" from "person" group by grouping sets(("gender", "last_name"), ("gender"), ("last_name"), ())',
++      )
++    })
++  })
++
++  describe('ranking and value functions', () => {
++    it('should compile ranking functions', () => {
++      const query = db.selectFrom('person').select((eb) => [
++        eb.fn
++          .rowNumber<number>()
++          .over((ob) => ob.orderBy('id'))
++          .as('a'),
++        eb.fn
++          .rank()
++          .over((ob) => ob.orderBy('id'))
++          .as('b'),
++        eb.fn.denseRank().over().as('c'),
++        eb.fn.percentRank().over().as('d'),
++        eb.fn.cumeDist().over().as('e'),
++        eb.fn.ntile(4).over().as('f'),
++      ])
++
++      expectPostgres(
++        query,
++        'select row_number() over(order by "id") as "a", rank() over(order by "id") as "b", dense_rank() over() as "c", percent_rank() over() as "d", cume_dist() over() as "e", ntile($1) over() as "f" from "person"',
++        [4],
++      )
++    })
++
++    it('should compile value functions with null treatment', () => {
++      const query = db
++        .selectFrom('person')
++        .select((eb) => [
++          eb.fn.firstValue('first_name').ignoreNulls().over().as('a'),
++          eb.fn.lastValue('first_name').respectNulls().over().as('b'),
++          eb.fn.nthValue('first_name', 2).over().as('c'),
++          eb.fn.lag('id').over().as('d'),
++          eb.fn.lag('id', 2).over().as('e'),
++          eb.fn
++            .lead('id', 1, 0n)
++            .ignoreNulls()
++            .filterWhere('id', '>', 1)
++            .over()
++            .as('f'),
++        ])
++
++      expectPostgres(
++        query,
++        'select first_value("first_name") ignore nulls over() as "a", last_value("first_name") respect nulls over() as "b", nth_value("first_name", $1) over() as "c", lag("id") over() as "d", lag("id", $2) over() as "e", lead("id", $3, $4) ignore nulls filter(where "id" > $5) over() as "f" from "person"',
++        [2, 2, 1, 0n, 1],
++      )
++    })
++  })
++
++  describe('frames', () => {
++    it('should compile single bound frames', () => {
++      const query = db.selectFrom('person').select((eb) => [
++        eb.fn
++          .sum('id')
++          .over((ob) => ob.rows((fb) => fb.unboundedPreceding()))
++          .as('a'),
++        eb.fn
++          .sum('id')
++          .over((ob) => ob.orderBy('id').range((fb) => fb.preceding(3)))
++          .as('b'),
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob.partitionBy('gender').groups((fb) => fb.currentRow()),
++          )
++          .as('c'),
++        eb.fn
++          .sum('id')
++          .over((ob) => ob.rows((fb) => fb.following(sql.lit(1))))
++          .as('d'),
++        eb.fn
++          .sum('id')
++          .over((ob) => ob.rows((fb) => fb.unboundedFollowing()))
++          .as('e'),
++      ])
++
++      expectPostgres(
++        query,
++        'select sum("id") over(rows unbounded preceding) as "a", sum("id") over(order by "id" range $1 preceding) as "b", sum("id") over(partition by "gender" groups current row) as "c", sum("id") over(rows 1 following) as "d", sum("id") over(rows unbounded following) as "e" from "person"',
++        [3],
++      )
++    })
++
++    it('should compile between frames with exclusions', () => {
++      const query = db.selectFrom('person').select((eb) => [
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob
++              .partitionBy('gender')
++              .orderBy('id')
++              .rows((fb) =>
++                fb.betweenPreceding(2).andFollowing(3n).excludeCurrentRow(),
++              ),
++          )
++          .as('a'),
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob.range((fb) =>
++              fb
++                .betweenUnboundedPreceding()
++                .andUnboundedFollowing()
++                .excludeGroup(),
++            ),
++          )
++          .as('b'),
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob.groups((fb) =>
++              fb.betweenCurrentRow().andCurrentRow().excludeTies(),
++            ),
++          )
++          .as('c'),
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob.rows((fb) =>
++              fb.betweenFollowing(1).andUnboundedFollowing().excludeNoOthers(),
++            ),
++          )
++          .as('d'),
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob.rows((fb) => fb.betweenUnboundedPreceding().andPreceding(1)),
++          )
++          .as('e'),
++        eb.fn
++          .avg('id')
++          .over((ob) =>
++            ob.rows((fb) =>
++              fb.betweenUnboundedPreceding().andUnboundedPreceding(),
++            ),
++          )
++          .as('f'),
++      ])
++
++      expectPostgres(
++        query,
++        'select avg("id") over(partition by "gender" order by "id" rows between $1 preceding and $2 following exclude current row) as "a", avg("id") over(range between unbounded preceding and unbounded following exclude group) as "b", avg("id") over(groups between current row and current row exclude ties) as "c", avg("id") over(rows between $3 following and unbounded following exclude no others) as "d", avg("id") over(rows between unbounded preceding and $4 preceding) as "e", avg("id") over(rows between unbounded preceding and unbounded preceding) as "f" from "person"',
++        [2, 3n, 1, 1],
++      )
++    })
++
++    it('should replace a previous frame', () => {
++      const query = db.selectFrom('person').select((eb) =>
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .rows((fb) => fb.currentRow())
++              .range((fb) => fb.unboundedPreceding()),
++          )
++          .as('a'),
++      )
++
++      expectPostgres(
++        query,
++        'select sum("id") over(range unbounded preceding) as "a" from "person"',
++      )
++    })
++  })
++
++  describe('SimplifyFramePlugin', () => {
++    const simplified = createDb([new SimplifyFramePlugin()])
++
++    it('should strip the implicit default frame with order by', () => {
++      const query = simplified.selectFrom('person').select((eb) =>
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .orderBy('id')
++              .range((fb) => fb.betweenUnboundedPreceding().andCurrentRow()),
++          )
++          .as('a'),
++      )
++
++      expectPostgres(
++        query,
++        'select sum("id") over(order by "id") as "a" from "person"',
++      )
++    })
++
++    it('should strip the implicit default frame without order by', () => {
++      const query = simplified.selectFrom('person').select((eb) =>
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .partitionBy('gender')
++              .range((fb) =>
++                fb.betweenUnboundedPreceding().andUnboundedFollowing(),
++              ),
++          )
++          .as('a'),
++      )
++
++      expectPostgres(
++        query,
++        'select sum("id") over(partition by "gender") as "a" from "person"',
++      )
++    })
++
++    it('should preserve frames that are not the implicit default', () => {
++      const query = simplified.selectFrom('person').select((eb) => [
++        // rows mode
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .orderBy('id')
++              .rows((fb) => fb.betweenUnboundedPreceding().andCurrentRow()),
++          )
++          .as('a'),
++        // groups mode
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob.groups((fb) =>
++              fb.betweenUnboundedPreceding().andUnboundedFollowing(),
++            ),
++          )
++          .as('b'),
++        // exclusion
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .orderBy('id')
++              .range((fb) =>
++                fb
++                  .betweenUnboundedPreceding()
++                  .andCurrentRow()
++                  .excludeNoOthers(),
++              ),
++          )
++          .as('c'),
++        // default of the other case
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .orderBy('id')
++              .range((fb) =>
++                fb.betweenUnboundedPreceding().andUnboundedFollowing(),
++              ),
++          )
++          .as('d'),
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob.range((fb) => fb.betweenUnboundedPreceding().andCurrentRow()),
++          )
++          .as('e'),
++        // offsets
++        eb.fn
++          .sum('id')
++          .over((ob) =>
++            ob
++              .orderBy('id')
++              .range((fb) => fb.betweenPreceding(sql.lit(1)).andCurrentRow()),
++          )
++          .as('f'),
++      ])
++
++      expectPostgres(
++        query,
++        'select sum("id") over(order by "id" rows between unbounded preceding and current row) as "a", sum("id") over(groups between unbounded preceding and unbounded following) as "b", sum("id") over(order by "id" range between unbounded preceding and current row exclude no others) as "c", sum("id") over(order by "id" range between unbounded preceding and unbounded following) as "d", sum("id") over(range between unbounded preceding and current row) as "e", sum("id") over(order by "id" range between 1 preceding and current row) as "f" from "person"',
++      )
++    })
++
++    it('should strip frames in nested over clauses', () => {
++      const query = simplified
++        .selectFrom((eb) =>
++          eb
++            .selectFrom('person')
++            .select((eb) =>
++              eb.fn
++                .count('id')
++                .over((ob) =>
++                  ob.range((fb) =>
++                    fb.betweenUnboundedPreceding().andUnboundedFollowing(),
++                  ),
++                )
++                .as('c'),
++            )
++            .as('p'),
++        )
++        .selectAll()
++
++      const compiled = query.compile()
++      expect(compiled.sql).to.equal(
++        'select * from (select count("id") over() as "c" from "person") as "p"',
++      )
++    })
++  })
++})
+diff --git a/test/typings/test-d/window-function.test-d.ts b/test/typings/test-d/window-function.test-d.ts
+new file mode 100644
+index 00000000..ab8bcb17
+--- /dev/null
++++ b/test/typings/test-d/window-function.test-d.ts
+@@ -0,0 +1,91 @@
++import { expectError, expectType } from 'tsd'
++import { type Kysely, sql } from '..'
++import type { Database } from '../shared'
++
++async function testWindowFunctions(db: Kysely<Database>) {
++  const r = await db
++    .selectFrom('person')
++    .select((eb) => [
++      eb.fn.rowNumber().over().as('rn'),
++      eb.fn.rank<number>().over().as('rank'),
++      eb.fn.denseRank<string>().over().as('dense_rank'),
++      eb.fn.percentRank().over().as('percent_rank'),
++      eb.fn.cumeDist<number>().over().as('cume_dist'),
++      eb.fn.ntile<number>(4).over().as('ntile'),
++      eb.fn.firstValue('first_name').ignoreNulls().over().as('first'),
++      eb.fn.lastValue('last_name').respectNulls().over().as('last'),
++      eb.fn.lastValue<number>('last_name').over().as('last_explicit'),
++      eb.fn.nthValue('age', 2).over().as('nth'),
++      eb.fn.lag('age').over().as('lag'),
++      eb.fn.lag('age', 1, 0).over().as('lag_default'),
++      eb.fn.lead('age', 1n).over().as('lead'),
++      eb.fn.grouping('gender').as('grouping'),
++    ])
++    .groupByCube('gender', 'first_name')
++    .groupByRollup('age')
++    .groupByGroupingSets(['gender'], 'age', [])
++    .executeTakeFirstOrThrow()
++
++  expectType<{
++    rn: number | string | bigint
++    rank: number
++    dense_rank: string
++    percent_rank: number | string
++    cume_dist: number
++    ntile: number
++    first: string
++    last: string | null
++    last_explicit: number
++    nth: number | null
++    lag: number | null
++    lag_default: number
++    lead: number | null
++    grouping: number
++  }>(r)
++
++  // Offsets must be numeric, not references.
++  expectError(
++    db.selectFrom('person').select((eb) => eb.fn.ntile('age').over().as('n')),
++  )
++  expectError(
++    db
++      .selectFrom('person')
++      .select((eb) => eb.fn.lag('age', 'id').over().as('n')),
++  )
++  expectError(db.selectFrom('person').groupByCube('not_a_column'))
++}
++
++async function testFrames(db: Kysely<Database>) {
++  db.selectFrom('person').select((eb) =>
++    eb.fn
++      .sum('age')
++      .over((ob) =>
++        ob
++          .orderBy('id')
++          .rows((fb) =>
++            fb.betweenPreceding(sql.lit(1)).andFollowing(2n).excludeTies(),
++          ),
++      )
++      .as('s'),
++  )
++
++  // A between frame must be completed.
++  expectError(
++    db.selectFrom('person').select((eb) =>
++      eb.fn
++        .sum('age')
++        .over((ob) => ob.rows((fb) => fb.betweenCurrentRow()))
++        .as('s'),
++    ),
++  )
++
++  // Exclusions require a bound.
++  expectError(
++    db.selectFrom('person').select((eb) =>
++      eb.fn
++        .sum('age')
++        .over((ob) => ob.range((fb) => fb.excludeTies()))
++        .as('s'),
++    ),
++  )
++}

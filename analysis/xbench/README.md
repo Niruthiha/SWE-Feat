@@ -21,7 +21,7 @@ Two kinds of distance are used, for different questions:
 
 A needed file is **missed** if the agent did not open it before its first edit, so it found the file later or never.
 
-We mainly look at the agent's **first attempt** at each task. After a failure, runs were retried with no extra hints until they passed or hit a round cap (DeepSWE: 20 rounds); 6 of the 17 failed first attempts never passed. So "passed in the end" tells us little; the outcomes are whether the first attempt passed, how many retries it took, and the cost.
+We mainly look at the agent's **first attempt** at each task. After a failure, runs were retried with no extra hints until they passed or hit a round cap (DeepSWE: 20 rounds); 7 of the 17 failed first attempts never passed. So "passed in the end" tells us little; the outcomes are whether the first attempt passed, how many retries it took, and the cost.
 
 The three benchmarks differ a lot, so each is analysed on its own. To compare tasks of different size fairly, we control for the number of lines changed.
 
@@ -99,6 +99,7 @@ Folders: `places_distance/`, `xb_stats.*`, `robustness/`, `repos/`.
 | `xb_stats.py` → `xb_stats.json`, `xb_stats.txt`, `xb_runs_merged.csv` | The main statistical tests, per benchmark: correlations with and without the size control, splits, and pass/fail comparisons. |
 | `prompt_cues.csv`, `cue_runs_deepswe.csv`, `cue_tests.csv`, `xb_cues_stats.py` | What the task prompt names (files, functions) and whether that changes how the agent navigates. |
 | `pipeline/` | Builds the datasets for the results page (`xb_export.py`, `x_qaexport.py`, `x_kfexport.py`), checks them against the earlier published table (`xb_validate.py`), and holds the audit behind the 2026-11-30 mobly correction (`a0scan.py`, `a0scan.csv`). |
+| `../traces/` | The raw agent traces of all 132 runs, flattened into `runs.csv`, `rounds.csv` and `tool_calls.csv` for new analyses. See its `README.md`. |
 | `qual_all/` | A structured reading of all 132 first attempts. `TRACE_SPEC.md` is the coding guide, `json/K001–K132.json` holds one record per run, and `xb_qualall.py` produces the tables. `xb_parnas.py` does the information-hiding analysis (RQ3). |
 | `modularity/` | FeatureBench import graphs and which needed files get missed. It also computes which files change together in the project history, but that is no longer reported: with 21 runs it gave only leads. |
 | `places_distance/` | Number of places vs distance between them (RQ1, RQ4). `build_locdist.py` measures them per run; `stats_locdist.py` runs the models, including the per-file "was this file missed?" model behind the 3.4× figure. Results in `results.md` and `tables.md`. |

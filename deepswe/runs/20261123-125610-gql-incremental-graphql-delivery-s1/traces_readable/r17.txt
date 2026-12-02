@@ -1,0 +1,80 @@
+ASSISTANT: Checking the working tree first. My previous turn ended without a report yet again, and that keeps happening. Here's what it should have said: I relaxed one strictness decision from round 12, committed as `2d91528`, with the full suite passing (991 passed, 30 skipped). Details are below. 
+
+TOOL CALL [Bash]: {"command": "git status --short; git diff --stat; git log --oneline -3"} 
+
+TOOL RESULT: 2d91528 Accept an explicit end of the response before hasNext false
+99202ce Fix a race in the tests checking that payloads are received early
+4657d57 Add randomized tests for the multipart parser and the merge 
+
+TOOL CALL [Bash]: {"command": "for f in gql/incremental.py gql/transport/common/multipart.py; do for name in $(grep -oE \"^(def|class|async def) [A-Za-z_]+|^[A-Z_][A-Z_0-9]+(: [^=]+)? =\" $f | sed -E 's/^(async def|def|class) //; s/[:= ].*//'); do n=$(grep -rnw \"$name\" gql tests docs --include=*.py --include=*.rst | grep -v \"^$f:.*\\(def\\|class\\) $name\" | wc -l); [ \"$n\" -le 1 ] && echo \"$f: $name referenced $n time(s)\"; done; done; echo \"--- done\""} 
+
+TOOL RESULT: gql/incremental.py: _is_list_of_dicts referenced 1 time(s)
+--- done 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nimport re, subprocess, importlib, os\nfiles = subprocess.check_output([\"git\",\"diff\",\"--name-only\",\"main...HEAD\",\"--\",\"*.rst\"],text=True).split()\nlabels = set()\nfor root, _, names in os.walk(\"docs\"):\n    for n in names:\n        if n.endswith(\".rst\"):\n            labels |= set(re.findall(r\"^\\.\\. _([^:]+):\\s*$\", open(os.path.join(root,n)).read(), re.M))\nproblems = 0\nfor f in files:\n    text = open(f).read()\n    for target in re.findall(r\":ref:`(?:[^`<]*<)?([^`>]+)>?`\", text):\n        if target not in labels:\n            print(f, \"missing ref label:\", target); problems += 1\n    for target in re.findall(r\":doc:`(?:[^`<]*<)?([^`>]+)>?`\", text):\n        path = os.path.normpath(os.path.join(os.path.dirname(f), target + \".rst\"))\n        if not os.path.exists(path):\n            print(f, \"missing doc:\", target); problems += 1\n    for path in re.findall(r\"literalinclude:: (\\S+)\", text):\n        if not os.path.exists(os.path.normpath(os.path.join(os.path.dirname(f), path))):\n            print(f, \"missing literalinclude:\", path); problems += 1\n    for kind, target in re.findall(r\":(class|meth|func):`(?:[^`<]*<)?([^`>]+)>?`\", text):\n        mod, _, attr = target.rpartition(\".\")\n        obj = None\n        for split in range(target.count(\".\"), 0, -1):\n            parts = target.split(\".\")\n            try:\n                obj = importlib.import_module(\".\".join(parts[:split]))\n                for p in parts[split:]:\n                    obj = getattr(obj, p)\n                break\n            except (ImportError, AttributeError):\n                obj = None\n        if obj is None:\n            print(f, f\"unresolved :{kind}:\", target); problems += 1\nprint(len(files), \"rst files checked,\", problems, \"problems\")\nEOF"} 
+
+TOOL RESULT: 8 rst files checked, 0 problems 
+
+ASSISTANT: All references in the docs pages resolve. The new Python docstrings also contain cross-references, which Sphinx renders through autodoc, so I'll check those too: 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nimport re, subprocess, importlib\ndiff = subprocess.check_output([\"git\",\"diff\",\"main...HEAD\",\"--\",\"gql/*.py\"],text=True)\nadded = \"\\n\".join(l[1:] for l in diff.splitlines() if l.startswith(\"+\") and not l.startswith(\"+++\"))\ntargets = set(re.findall(r\":(?:class|meth|func):`(?:[^`<]*<)?\\s*([^`>]+?)\\s*>?`\", added, re.S))\nbad = 0\nfor target in sorted(targets):\n    target = \" \".join(target.split())\n    parts = target.split(\".\")\n    obj = None\n    for split in range(len(parts), 0, -1):\n        try:\n            obj = importlib.import_module(\".\".join(parts[:split]))\n            for p in parts[split:]:\n                obj = getattr(obj, p)\n            break\n        except (ImportError, AttributeError):\n            obj = None\n    print((\"OK  \" if obj is not None else \"BAD \") + target)\n    bad += obj is None\nprint(bad, \"unresolved\")\nEOF"} 
+
+TOOL RESULT: BAD IncrementalExecutionResult
+BAD feed
+OK  gql.GraphQLRequest
+OK  gql.client.AsyncClientSession.execute_incremental
+OK  gql.incremental.ExecutionPatchResult
+OK  gql.incremental.IncrementalExecutionResult
+OK  graphql.ExecutionResult
+2 unresolved 
+
+ASSISTANT: Both "unresolved" names are short-form references that Sphinx resolves relative to the current module or class. `IncrementalExecutionResult` is referenced inside `gql/incremental.py` itself, and `feed` is inside `MultipartStreamParser`'s own docstring. So the docs cross-references are all valid.
+
+This round's checks found nothing new, so here's a complete summary of the branch. Several of my recent turns ended without one, and you should have a single accurate picture.
+
+## What's on `feature/defer-stream`
+
+It branches from `main` (created at the same commit as `master`, `f07c89f`) and has 20 commits. The full suite passes on Python 3.12 (991 passed, 30 skipped), and also passed on 3.11 when I last ran it.
+
+**API**
+- `session.execute_incremental(query)` is an async generator. Each result has:
+  - `.data`: everything received so far, merged together;
+  - `.errors` and `.extensions`: only what came in that payload, including errors from individual deferred or streamed items;
+  - `.has_next` and `.incremental` (the raw items, which carry the labels).
+- `client.execute_incremental_async(query)` and the sync `client.execute_incremental(query)` work without an explicit session, like the other gql operations.
+- **DSL:** `.defer(label=, if_=)` on `DSLFragment`, `DSLFragmentSpread` and `DSLInlineFragment`, and `.stream(label=, initial_count=, if_=)` on list fields.
+
+**Transports**
+- `AIOHTTPTransport` and `HTTPXAsyncTransport` use HTTP multipart with `deferSpec=20220824`. Each payload is yielded as soon as it arrives, in linear time even for very large responses.
+- Both WebSocket transports work, with both protocols.
+- The local schema works through graphql-core's experimental execution. It produces a newer format, which is converted.
+- A plain JSON response gives a single result.
+
+**Merge rules (your spec)**
+- Deferred `data` is merged at its path; an item without a path merges at the root.
+- `items` are inserted at the path's last index.
+- Paths can go through lists by index, fields are overwritten, and items arriving together are all applied.
+- A `null` returned by the server stays `null`.
+- Errors don't stop later payloads.
+- Empty `incremental` arrays and payloads with only `hasNext` still yield a result.
+
+**Robustness**
+- Malformed payloads raise `TransportProtocolError`.
+- A truncated HTTP response raises.
+- An explicit end from the server ends normally, with a warning logged. This is the round 12 strictness I relaxed in `2d91528`.
+- `execute_timeout` applies to each payload.
+- Cancelling or breaking out early cleans up properly, and the session can be reused.
+- Earlier results never change.
+
+**Verification**
+- Two rounds of independent black-box testing, from the spec alone and from the docs alone.
+- Fuzzing: 9,000 random multipart streams and 80,000 random merges against a simple reference implementation, with no failures.
+- Static checks that the code avoids syntax and APIs newer than Python 3.8.
+- This round: every Sphinx cross-reference resolves, and there's no dead code.
+
+**Not done:** black, flake8, isort and mypy never ran, because the proxy blocks PyPI. I checked their rules by hand and with scripts I wrote. Python 3.8 to 3.10 were checked statically, not by running the tests.
+
+I've run out of ways to find problems without input from you. If something is still wrong, please tell me what you're seeing, even just one failing test name or one behaviour you expected, and I'll fix exactly that. 
+
+== RESULT: cost_usd=37.8508002 turns=5 subtype=success
+

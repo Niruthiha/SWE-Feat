@@ -1,0 +1,317 @@
+ASSISTANT: The tests still disagree, so I compared my behaviour with the spec line by line. One clear mismatch:
+
+> "The implicated element may be the selector target itself or an anchor whose relationship to elements outside its subtree affects matching."
+
+Take `.a + rect` with `<g class="a"><path/></g><rect/>`. My exact comparison lets `g.a` collapse, because its class moves onto the path and `.a + rect` still happens to match. But `g.a` is an anchor whose relationship (to its sibling) lies outside its subtree, so the spec says it is implicated and must not be rewritten. The match set staying equal is a coincidence of the attribute move. That is exactly how flattening or moving an implicated container erases the evidence the selector depends on.
+
+So in addition to the exact before/after check, I'll compute an "implicated" set before any rewrite. It contains:
+- every element that is the subject of a full match;
+- every anchor in a full match whose relationship points outside its own subtree (a parent, ancestor or sibling, or a positional pseudo-class like `:first-child`).
+
+Groups in that set are never rewritten. Anchors whose only relationship is inward (e.g. `.a` in `.a path`) are not implicated by themselves; the exact check still covers those. 
+
+TOOL CALL [Bash]: {"command": "grep -n \"struct StructuralSelector {\" -A14 crates/oxvg_ast/src/structural.rs; grep -n \"struct Parts\" -A5 crates/oxvg_ast/src/structural.rs; grep -n \"fn parse_structural\" -A20 crates/oxvg_ast/src/structural.rs; grep -n \"Component::Nth(_)\\|NthOf\\|components.push(component.clone())\\|fn write_compound\" crates/oxvg_ast/src/structural.rs"} 
+
+TOOL RESULT: 31:struct StructuralSelector {
+32-    /// The complete selector
+33-    selector: Selector,
+34-    /// Each compound of the selector and the combinators between them, in parse order.
+35-    ///
+36-    /// When `None`, matching the selector may depend on the position of an element amongst
+37-    /// it's siblings, or on it's descendants (e.g. `:nth-child()` or `:has()`).
+38-    compounds: Option<Chain>,
+39-    /// Whether the selector uses `:has()`
+40-    has_relative: bool,
+41-}
+42-
+43-#[derive(Debug)]
+44-/// The parts of a complex selector, in parse order
+45-struct Chain {
+373:struct Parts {
+374-    compounds: Vec<String>,
+375-    combinators: Vec<Combinator>,
+376-}
+377-
+378-impl StructuralMatches {
+326:fn parse_structural(
+327-    selector: &CssSelector<'_>,
+328-    parents: &[&CssSelectorList<'_>],
+329-) -> Option<StructuralSelector> {
+330-    let mut parts = Parts::default();
+331-    let (string, _) = write_selector(selector, parents, false, Some(&mut parts))?;
+332-    let parsed = Selector::new_extended(&string)
+333-        .map_err(|error| log::debug!("unable to analyse selector {string}: {error:?}"))
+334-        .ok()?;
+335-    let compounds = if is_positional(selector, parents) {
+336-        None
+337-    } else {
+338-        let compounds = parts
+339-            .compounds
+340-            .iter()
+341-            .map(|compound| Selector::new_extended(compound).ok())
+342-            .collect::<Option<Vec<_>>>()?;
+343-        debug_assert_eq!(compounds.len(), parts.combi... [465 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 440,540p crates/oxvg_ast/src/structural.rs"} 
+
+TOOL RESULT:             }
+            Component::Nesting => {
+                if let Some((parent, parents)) = parents.split_last() {
+                    let (list, list_lossy) = write_list(&parent.0, parents, false)?;
+                    lossy |= list_lossy;
+                    let _ = write!(extra, ":is({list})");
+                } else {
+                    extra.push_str(":scope");
+                }
+            }
+            Component::Is(list) | Component::Any(_, list) => {
+                let (list, list_lossy) = write_list(list, parents, false)?;
+                lossy |= list_lossy;
+                let _ = write!(extra, ":is({list})");
+            }
+            Component::Where(list) => {
+                let (list, list_lossy) = write_list(list, parents, false)?;
+                lossy |= list_lossy;
+                let _ = write!(extra, ":where({list})");
+            }
+            Component::Negation(list) => {
+                let (list, list_lossy) = write_list(list, parents, false)?;
+                if list_lossy {
+                    // Removing parts of a negation would narrow what it matches
+                    lossy = true;
+                } else {
+                    let _ = write!(extra, ":not({list})");
+                }
+            }
+            Component::Has(list) => {
+                let (list, list_lossy) = write_list(list, parents, true)?;
+                lossy |= list_lossy;
+                let _ = write!(extra, ":has({list})");
+            }
+            Component:... [2150 more chars] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='/app/crates/oxvg_ast/src/structural.rs'\ns=open(p).read()\n# Parts gets outward\ns=s.replace('''struct Parts {\n    compounds: Vec<String>,\n    combinators: Vec<Combinator>,\n}''','''struct Parts {\n    compounds: Vec<String>,\n    combinators: Vec<Combinator>,\n    /// Whether each compound depends on the element's parent or siblings, e.g.\n    /// `:first-child`\n    outward: Vec<bool>,\n}''')\n# write_selector: track outward\ns=s.replace('''    let mut extra = String::new();\n    // Relative selectors''','''    let mut extra = String::new();\n    let mut outward = false;\n    // Relative selectors''')\nassert \"let mut outward = false;\" in s\ns=s.replace('''                    write_compound(&mut result, &mut components, &mut extra, parts.as_deref_mut())?;''','''                    write_compound(\n                        &mut result,\n                        &mut components,\n                        &mut extra,\n                        &mut outward,\n                        parts.as_deref_mut(),\n                    )?;''')\ns=s.replace('''    write_compound(&mut result, &mut components, &mut extra, parts)?;\n    Some((result, lossy))''','''    write_compound(&mut result, &mut components, &mut extra, &mut outward, parts)?;\n    Some((result, lossy))''')\ns=s.replace('''            Component::Nesting => {\n                if let Some((parent, parents)) = parents.split_last() {''','''            Component::Nesting => {\n                outward |= parents.split_last().is_some_and(|(parent, parents)| {\n                    parent\n                        .0\n                        .iter()\n                        .any(|selector| is_structural(selector, parents))\n                });\n                if let Some((parent, parents)) = parents.split_last() {''')\ns=s.replace('''            Component::Is(list) | Component::Any(_, list) => {\n                let (list, list_lossy)''','''            Component::Is(list) | Component::Any(_, list) => {\n                outward |= list.iter().any(|selector| is_structural(selector, parents));\n                let (list, list_lossy)''')\ns=s.replace('''            Component::Where(list) => {\n                let (list, list_lossy)''','''            Component::Where(list) => {\n                outward |= list.iter().any(|selector| is_structural(selector, parents));\n                let (list, list_lossy)''')\ns=s.replace('''            Component::Negation(list) => {\n                let (list, list_lossy)''','''            Component::Negation(list) => {\n                outward |= list.iter().any(|selector| is_structural(selector, parents));\n                let (list, list_lossy)''')\ns=s.replace('''            _ => components.push(component.clone()),\n        }\n    }\n    write_compound''','''            Component::Nth(_) | Component::NthOf(_) => {\n                outward = true;\n                components.push(component.clone());\n            }\n            _ => comp... [2855 more chars] 
+
+TOOL RESULT: error[E0061]: this function takes 5 arguments but 4 arguments were supplied
+   --> crates/oxvg_ast/src/structural.rs:431:21
+    |
+431 |                     write_compound(
+    |                     ^^^^^^^^^^^^^^
+...
+435 |                         parts.as_deref_mut(),
+    |                         -------------------- argument #4 of type `&mut bool` is missing
+    |
+--
+error: could not compile `oxvg_ast` (lib) due to 1 previous error 
+
+TOOL CALL [Bash]: {"command": "sed -n 428,438p crates/oxvg_ast/src/structural.rs && python3 - <<'EOF'\np='/app/crates/oxvg_ast/src/structural.rs'\ns=open(p).read()\ns=s.replace('''                        &mut extra,\n                        parts.as_deref_mut(),''','''                        &mut extra,\n                        &mut outward,\n                        parts.as_deref_mut(),''')\nopen(p,'w').write(s)\nEOF\nexport CARGO_HOME=/root/.cargo; cargo build --offline -p oxvg_ast --features selectors,visitor 2>&1 | grep -E \"^(warning|error)\" -A8 | head -30"} 
+
+TOOL RESULT:                     }
+                };
+                if !result.is_empty() || !components.is_empty() || !extra.is_empty() {
+                    write_compound(
+                        &mut result,
+                        &mut components,
+                        &mut extra,
+                        parts.as_deref_mut(),
+                    )?;
+                }
+                if let Some(parts) = parts.as_deref_mut() {
+warning: field `outward` is never read
+  --> crates/oxvg_ast/src/structural.rs:55:5
+   |
+46 | struct Chain {
+   |        ----- field in this struct
+...
+55 |     outward: Vec<bool>,
+   |     ^^^^^^^
+   |
+--
+warning: `oxvg_ast` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.73s 
+
+ASSISTANT: Now the `is_implicated` query itself. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='/app/crates/oxvg_ast/src/structural.rs'\ns=open(p).read()\nanchor=\"    /// Gathers the elements that may be matched differently when the given elements are\\n\"\nnew='''    /// Returns whether the element is implicated by a structure-dependent selector.\n    ///\n    /// An element is implicated when it's the subject of a match, or when it's an anchor of a\n    /// match whose relationship to elements outside of it's subtree (i.e. it's parent,\n    /// ancestors, or siblings) affects matching. For example, with `.a + rect`, both `.a` and\n    /// `rect` are implicated, but with `.a > rect` only `rect` is.\n    ///\n    /// Implication should be determined before the document is rewritten, as rewrites may\n    /// remove the anchors that a selector depends on.\n    pub fn is_implicated(&self, element: &Element) -> bool {\n        if !is_element!(element) || element.parent_node().is_none() {\n            return false;\n        }\n        let caches = &mut SelectorCaches::default();\n        let select_element = SelectElement::new(element.clone());\n        self.selectors.iter().any(|selector| {\n            if selector\n                .selector\n                .matches_with_scope_and_cache(&select_element, None, caches)\n            {\n                return true;\n            }\n            let Some(chain) = &selector.chain else {\n                return false;\n            };\n            let last = chain.compounds.len() - 1;\n            (0..last).any(|position| {\n                let is_inward = position == 0\n                    && matches!(\n                        chain.combinators[0],\n                        Combinator::Child | Combinator::Descendant\n                    )\n                    && !chain.outward[0];\n                !is_inward\n                    && chain.prefixes[position].matches_with_scope_and_cache(\n                        &select_element,\n                        None,\n                        caches,\n                    )\n                    && chain.reaches_subject(position, element, caches, &mut HashSet::new())\n            })\n        })\n    }\n\n'''\ns=s.replace(anchor,new+anchor,1)\n# Chain impl\nanchor2=\"/// A traversal of the subjects reachable from an anchor\\n\"\nnew2='''impl Chain {\n    /// Returns whether a subject can be reached from `element`, which matches the compound\n    /// at `position`, by following the remaining compounds of the chain.\n    fn reaches_subject(\n        &self,\n        position: usize,\n        element: &Element,\n        caches: &mut SelectorCaches,\n        visited: &mut HashSet<(usize, AllocationID)>,\n    ) -> bool {\n        if position + 1 == self.compounds.len() {\n            return true;\n        }\n        if !visited.insert((position, element.id())) {\n            return false;\n        }\n        let next: Vec<_> = match self.combinators[position] {\n            Combinator::Child => element.children_iter().collect(),\n       ... [865 more chars] 
+
+TOOL RESULT: warning: this function has too many lines (106/100)
+   --> crates/oxvg_ast/src/structural.rs:476:1
+    |
+476 | / fn write_selector(
+477 | |     selector: &CssSelector<'_>,
+478 | |     parents: &[&CssSelectorList<'_>],
+479 | |     relative: bool,
+480 | |     mut parts: Option<&mut Parts>,
+481 | | ) -> Option<(String, bool)> {
+--
+warning: `oxvg_ast` (lib test) generated 1 warning (1 duplicate)
+warning: `oxvg_ast` (lib) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.51s
+[This command modified 1 file you've previously read: crates/oxvg_ast/src/structural.rs. Call Read before editing.] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='/app/crates/oxvg_ast/src/structural.rs'\ns=open(p).read()\ns=s.replace(\"fn write_selector(\\n\",\"#[allow(clippy::too_many_lines)]\\nfn write_selector(\\n\",1)\n# test helper for implicated\ns=s.replace('''    #[test]\n    fn structural_selectors() {''','''    /// Returns the labels of elements implicated by structure-dependent selectors\n    fn implicated(css: &'static str, tree: &str) -> Vec<String> {\n        let values = Allocator::new_values();\n        let mut arena = Allocator::new_arena();\n        let allocator = Allocator::new(&mut arena, &values);\n        let root: Ref<'_, '_> = allocator.alloc(NodeData::Document);\n        let root = Element::new(root).unwrap();\n        let document = Document(root.clone());\n        let mut elements = vec![];\n        build(&mut &*tree, &root, &document, &allocator, &mut elements);\n\n        let options = ParserOptions {\n            flags: ParserFlags::all(),\n            ..ParserOptions::default()\n        };\n        let style = StyleSheet::parse(css, options).unwrap();\n        let styles = vec![std::cell::RefCell::new(style.rules)];\n        let selectors = StructuralSelectors::new(&styles);\n        elements\n            .into_iter()\n            .filter(|(_, element)| selectors.is_implicated(element))\n            .map(|(label, _)| label)\n            .collect()\n    }\n\n    #[test]\n    fn implicated_elements() {\n        // Anchors relating only to their own subtree aren't implicated\n        assert_eq!(\n            implicated(\".a > path { fill: red }\", \"svg(g.a(path.x),g.b(path.y))\"),\n            vec![\"path.x\"]\n        );\n        assert_eq!(\n            implicated(\".a path { fill: red }\", \"svg(g.a(g.b(path.x)))\"),\n            vec![\"path.x\"]\n        );\n        // Anchors relating to their siblings are implicated\n        assert_eq!(\n            implicated(\".a + rect { fill: red }\", \"svg(g.a(path),rect.x,g.a(path))\"),\n            vec![\"g.a\", \"rect.x\"]\n        );\n        // Anchors relating to their parent are implicated\n        assert_eq!(\n            implicated(\".a > .b path { fill: red }\", \"svg(g.a(g.b(path.x)),g.b(path.y))\"),\n            vec![\"g.b\", \"path.x\"]\n        );\n        // Anchors relating to their position are implicated\n        assert_eq!(\n            implicated(\".a:first-child path { fill: red }\", \"svg(g.a(path.x),g.a(path.y))\"),\n            vec![\"g.a\", \"path.x\"]\n        );\n        // Only full matches implicate elements\n        assert!(implicated(\".a + rect { fill: red }\", \"svg(g.a(rect),g.b,rect)\").is_empty());\n    }\n\n    #[test]\n    fn structural_selectors() {''')\nopen(p,'w').write(s)\nEOF\nexport CARGO_HOME=/root/.cargo; cargo fmt -p oxvg_ast; cargo clippy --offline -p oxvg_ast --features selectors,visitor --all-targets 2>&1 | grep -E \"^(warning|error)\" -A8 | head -30; cargo test --offline -p oxvg_ast --features selectors,visitor structural 2>&1 | grep -E \"test resu... [30 more chars] 
+
+TOOL RESULT: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[This command modified 1 file you've previously read: crates/oxvg_ast/src/structural.rs. Call Read before editing.] 
+
+ASSISTANT: `oxvg_ast` tests pass. Now wiring it into `collapse_groups`: implicated groups are found in `prepare`, before any rewrite, and left untouched. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='/app/crates/oxvg_optimiser/src/jobs/collapse_groups.rs'\ns=open(p).read()\ns=s.replace('''        let selectors = StructuralSelectors::new(&context.query_has_stylesheet_result);\n        let matches = selectors.matches(document);\n        State { selectors, matches }.start_with_context(document, context)?;''','''        let selectors = StructuralSelectors::new(&context.query_has_stylesheet_result);\n        let matches = selectors.matches(document);\n        let implicated = if selectors.is_empty() {\n            HashSet::new()\n        } else {\n            document\n                .breadth_first()\n                .filter(|element| is_element!(element, G) && selectors.is_implicated(element))\n                .map(|element| element.id())\n                .collect()\n        };\n        State {\n            selectors,\n            matches,\n            implicated,\n        }\n        .start_with_context(document, context)?;''')\ns=s.replace('''    /// The elements matched by `selectors` before any groups were collapsed\n    matches: StructuralMatches,\n}''','''    /// The elements matched by `selectors` before any groups were collapsed\n    matches: StructuralMatches,\n    /// The groups which are a subject of `selectors`, or an anchor whose relationship to\n    /// elements outside of it's subtree affects matching, before any groups were collapsed\n    implicated: HashSet<AllocationID>,\n}''')\ns=s.replace('''        if self.selectors.is_empty() {\n            move_attributes_to_child(element);''','''        if self.implicated.contains(&element.id()) {\n            log::debug!(\"collapse_groups: not collapsing: implicated by structural selector\");\n            return Ok(());\n        }\n        if self.selectors.is_empty() {\n            move_attributes_to_child(element);''')\ns=s.replace(\"use std::mem;\",\"use std::{collections::HashSet, mem};\")\ns=s.replace(\"    node::Ref,\\n\",\"    node::{AllocationID, Ref},\\n\")\nopen(p,'w').write(s)\nEOF\nexport CARGO_HOME=/root/.cargo; cargo fmt -p oxvg_optimiser; cp crates/oxvg_optimiser/src/jobs/collapse_groups.rs /tmp/rb/cg_new.rs; bash /tmp/rb/build_ast.sh 2>&1 | grep -E \"^error\" -A5; bash /tmp/rb/build_opt.sh 2>&1 | grep -E \"^(error|warning)\" -A8 | head -20; cd crates/oxvg_optimiser && INSTA_WORKSPACE_ROOT=$PWD INSTA_UPDATE=no /tmp/rb/opt_test 2>&1 | grep -E \"FAILED|test result\""} 
+
+TOOL RESULT: test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s 
+
+ASSISTANT: Existing tests pass. Re-running the probe cases plus the new anchor cases, and the perf check. 
+
+TOOL CALL [Bash]: {"command": "cd /app && cat >> crates/oxvg_optimiser/src/jobs/collapse_groups.rs <<'EOF'\n\n#[test]\nfn zz_probe() -> anyhow::Result<()> {\n    use crate::test_config;\n    let cases: &[(&str, &str)] = &[\n        (\".a + rect { fill: red }\", r#\"<g class=\"a\"><path/></g><rect/><g class=\"a\"><path/></g>\"#),\n        (\".a + .b path { fill: red }\", r#\"<g class=\"a\"><path/></g><g class=\"b\"><g class=\"c\"><path/></g></g>\"#),\n        (\".a path { fill: red }\", r#\"<g class=\"a\"><g fill=\"blue\"><path/></g></g><g class=\"z\"><path/></g>\"#),\n        (\".a > path { fill: red }\", r#\"<g class=\"a\"><path/></g><g class=\"b\"><path/></g>\"#),\n        (\"svg > path { fill: red }\", r#\"<g fill=\"blue\"><path/></g>\"#),\n        (\".x > .a path { fill: red }\", r#\"<g class=\"x\"><g class=\"a\"><path/></g></g><g class=\"a\"><path/></g>\"#),\n        (\".a:first-child path { fill: red }\", r#\"<g class=\"a\"><path/></g>\"#),\n        (\"rect ~ path { fill: red }\", r#\"<rect/><g fill=\"blue\"><path/></g>\"#),\n        (\"g ~ path { fill: red }\", r#\"<g/><g fill=\"blue\"><circle/></g><path/>\"#),\n        (\".a { & + rect { fill: red } }\", r#\"<g class=\"a\"><path/></g><rect/><g class=\"b\"><path/></g>\"#),\n    ];\n    for (css, body) in cases {\n        let svg: &'static str = Box::leak(format!(r#\"<svg xmlns=\"http://www.w3.org/2000/svg\"><style><![CDATA[{css}]]></style>{body}</svg>\"#).into_boxed_str());\n        let out = test_config(r#\"{ \"collapseGroups\": true }\"#, Some(svg))?;\n        println!(\"CSS {css}\\n IN  {body}\\n OUT {}\\n\", out.replace('\\n', \"\").replace(\"    \", \"\").replace(r#\"<svg xmlns=\"http://www.w3.org/2000/svg\">\"#, \"\").split(\"</style>\").last().unwrap());\n    }\n    for css in [\".a > path { fill: red } rect + g { x: 1 }\", \"g ~ g path { fill: red }\"] {\n        let body = r#\"<g fill=\"red\"><path d=\"M0 0h1\"/></g>\"#.repeat(2000);\n        let svg: &'static str = Box::leak(format!(r#\"<svg xmlns=\"http://www.w3.org/2000/svg\"><style>{css}</style>{body}</svg>\"#).into_boxed_str());\n        let start = std::time::Instant::now();\n        let out = test_config(r#\"{ \"collapseGroups\": true }\"#, Some(svg))?;\n        println!(\"PERF {css} {:?} {}\", start.elapsed(), out.matches(\"<g\").count());\n    }\n    Ok(())\n}\nEOF\nbash /tmp/rb/build_opt.sh 2>&1 | grep -E \"^error\" -A8 | head; cd crates/oxvg_optimiser && INSTA_WORKSPACE_ROOT=$PWD /tmp/rb/opt_test zz_probe --nocapture 2>&1 | grep -E \"^ ?(CSS|IN|OUT)|PERF|Error\"; cp /tmp/rb/cg_new.rs src/jobs/collapse_groups.rs"} 
+
+TOOL RESULT: CSS .a + rect { fill: red }
+ IN  <g class="a"><path/></g><rect/><g class="a"><path/></g>
+ OUT <g class="a"><path/></g><rect/><path class="a"/></svg>
+CSS .a + .b path { fill: red }
+ IN  <g class="a"><path/></g><g class="b"><g class="c"><path/></g></g>
+ OUT <g class="a"><path/></g><g class="b"><path class="c"/></g></svg>
+CSS .a path { fill: red }
+ IN  <g class="a"><g fill="blue"><path/></g></g><g class="z"><path/></g>
+ OUT <g class="a"><path fill="#00f"/></g><path class="z"/></svg>
+CSS .a > path { fill: red }
+ IN  <g class="a"><path/></g><g class="b"><path/></g>
+ OUT <g class="a"><path/></g><path class="b"/></svg>
+CSS svg > path { fill: red }
+ IN  <g fill="blue"><path/></g>
+ OUT <g fill="#00f"><path/></g></svg>
+CSS .x > .a path { fill: red }
+ IN  <g class="x"><g class="a"><path/></g></g><g class="a"><path/></g>
+ OUT <g class="x"><g class="a"><path/></g></g><path class="a"/></svg>
+CSS .a:first-child path { fill: red }
+ IN  <g class="a"><path/></g>
+ OUT <path class="a"/></svg>
+CSS rect ~ path { fill: red }
+ IN  <rect/><g fill="blue"><path/></g>
+ OUT <rect/><g fill="#00f"><path/></g></svg>
+CSS g ~ path { fill: red }
+ IN  <g/><g fill="blue"><circle/></g><path/>
+ OUT <g/><g fill="#00f"><circle/></g><path/></svg>
+CSS .a { & + rect { fill: red } }
+ IN  <g class="a"><path/></g><rect/><g class="b"><path/></g>
+ OUT <g class="a"><path/></g><rect/><path class="b"/></svg>
+PERF .a > path { fill: red } rect + g { x: 1 } 22.965035ms 0
+PERF g ~ g path { fill: red } 5.946042482s 2000 
+
+TOOL CALL [Bash]: {"command": "cd /app && python3 - <<'EOF'\np='/app/crates/oxvg_ast/src/structural.rs'\ns=open(p).read()\ni=s.index(\"    fn reaches_subject(\")\nj=s.index(\"        next.iter().any(|next| {\", i)\nk=s.index(\"    }\\n}\\n\", j)\nold=s[s.index(\"        let next: Vec<_> = match self.combinators[position] {\", i):k]\nnew='''        let next: Box<dyn Iterator<Item = Element>> = match self.combinators[position] {\n            Combinator::Child => Box::new(element.children_iter()),\n            Combinator::NextSibling => Box::new(element.next_element_sibling().into_iter()),\n            Combinator::Descendant => Box::new(element.breadth_first()),\n            _ => Box::new(std::iter::successors(\n                element.next_element_sibling(),\n                Element::next_element_sibling,\n            )),\n        };\n        for next in next {\n            if self.compounds[position + 1].matches_with_scope_and_cache(\n                &SelectElement::new(next.clone()),\n                None,\n                caches,\n            ) && self.reaches_subject(position + 1, &next, caches, visited)\n            {\n                return true;\n            }\n        }\n        false\n'''\ns=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\nexport CARGO_HOME=/root/.cargo; cargo fmt -p oxvg_ast; cargo clippy --offline -p oxvg_ast --features selectors,visitor --all-targets 2>&1 | grep -E \"^(warning|error)\" -A8 | head -20; sed -n \"$(grep -n 'fn reaches_subject' crates/oxvg_ast/src/structural.rs | cut -d: -f1),+40p\" crates/oxvg_ast/src/structural.rs"} 
+
+TOOL RESULT:     fn reaches_subject(
+        &self,
+        position: usize,
+        element: &Element,
+        caches: &mut SelectorCaches,
+        visited: &mut HashSet<(usize, AllocationID)>,
+    ) -> bool {
+        if position + 1 == self.compounds.len() {
+            return true;
+        }
+        if !visited.insert((position, element.id())) {
+            return false;
+        }
+        let next: Box<dyn Iterator<Item = Element>> = match self.combinators[position] {
+            Combinator::Child => Box::new(element.children_iter()),
+            Combinator::NextSibling => Box::new(element.next_element_sibling().into_iter()),
+            Combinator::Descendant => Box::new(element.breadth_first()),
+            _ => Box::new(std::iter::successors(
+                element.next_element_sibling(),
+                Element::next_element_sibling,
+            )),
+        };
+        for next in next {
+            if self.compounds[position + 1].matches_with_scope_and_cache(
+                &SelectElement::new(next.clone()),
+                None,
+                caches,
+            ) && self.reaches_subject(position + 1, &next, caches, visited)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// A traversal of the subjects reachable from an anchor
+struct Forward<'a, 'input, 'arena> {
+    index: usize,
+    compounds: &'a Chain,
+    anchors: &'a HashSet<AllocationID>,
+[This command modified 1 file you've previously read: crates/oxvg_ast/src/structural.rs. C... [25 more chars] 
+
+TOOL CALL [Bash]: {"command": "cat > /tmp/rb/perf.rs <<'EOF'\n\n#[test]\nfn zz_perf() -> anyhow::Result<()> {\n    use crate::test_config;\n    for css in [\".a > path { fill: red }\", \".a > path { fill: red } rect + g { x: 1 }\", \"g ~ g path { fill: red }\", \".a:has(path) { fill: red }\", \"path:nth-child(2) { fill: red }\", \"g + g { fill: red }\"] {\n        let body = r#\"<g fill=\"red\"><path d=\"M0 0h1\"/></g>\"#.repeat(2000);\n        let svg: &'static str = Box::leak(format!(r#\"<svg xmlns=\"http://www.w3.org/2000/svg\"><style>{css}</style>{body}</svg>\"#).into_boxed_str());\n        let start = std::time::Instant::now();\n        let out = test_config(r#\"{ \"collapseGroups\": true }\"#, Some(svg))?;\n        println!(\"PERF {css} {:?} {}\", start.elapsed(), out.matches(\"<g\").count());\n    }\n    Ok(())\n}\nEOF\ncat /tmp/rb/perf.rs >> crates/oxvg_optimiser/src/jobs/collapse_groups.rs; bash /tmp/rb/build_ast.sh 2>&1 | grep -E \"^error\" -A5; bash /tmp/rb/build_opt.sh 2>&1 | grep -E \"^error\" -A8 | head; cd crates/oxvg_optimiser && INSTA_WORKSPACE_ROOT=$PWD timeout 600 /tmp/rb/opt_test zz_perf --nocapture 2>&1 | grep -E \"PERF|Error\"; cp /tmp/rb/cg_new.rs src/jobs/collapse_groups.rs"} 
+
+TOOL RESULT: PERF .a > path { fill: red } 8.112874ms 0
+PERF .a > path { fill: red } rect + g { x: 1 } 23.25722ms 0
+PERF g ~ g path { fill: red } 21.230329ms 2000
+PERF .a:has(path) { fill: red } 726.578003ms 0
+PERF path:nth-child(2) { fill: red } 3.077265874s 1
+PERF g + g { fill: red } 15.090073ms 2000 
+
+ASSISTANT: All fast except `:nth-child` across 2,000 sibling groups, which is the inherent index-shift case. I'll add a snapshot test covering a sibling anchor. 
+
+TOOL CALL [Bash]: {"command": "cd /app && python3 - <<'EOF'\np='/app/crates/oxvg_optimiser/src/jobs/collapse_groups.rs'\ns=open(p).read()\ni=s.rindex(\"    Ok(())\\n}\")\nnew='''    insta::assert_snapshot!(test_config(\n        r#\"{ \"collapseGroups\": true }\"#,\n        Some(\n            r#\"<svg xmlns=\"http://www.w3.org/2000/svg\">\n    <!-- Should preserve groups anchoring a structural selector outside of their subtree -->\n    <style>\n        .a + rect { fill: red }\n        .b > .c path { fill: blue }\n    </style>\n    <g class=\"a\">\n        <path d=\"...\"/>\n    </g>\n    <rect/>\n    <g class=\"a\">\n        <path d=\"...\"/>\n    </g>\n    <g class=\"b\">\n        <g class=\"c\">\n            <path d=\"...\"/>\n        </g>\n    </g>\n    <g class=\"c\">\n        <path d=\"...\"/>\n    </g>\n</svg>\"#\n        )\n    )?);\n\n'''\ns=s[:i]+new+s[i:]\nopen(p,'w').write(s)\nEOF\ncp crates/oxvg_optimiser/src/jobs/collapse_groups.rs /tmp/rb/cg_new.rs; bash /tmp/rb/build_opt.sh 2>&1 | grep -E \"^error\" -A8 | head; cd crates/oxvg_optimiser && INSTA_WORKSPACE_ROOT=$PWD INSTA_UPDATE=always /tmp/rb/opt_test collapse_groups 2>&1 | grep \"test result\"; sed -n '4,$p' src/jobs/snapshots/oxvg_optimiser__jobs__collapse_groups__collapse_groups-17.snap; INSTA_WORKSPACE_ROOT=$PWD INSTA_UPDATE=no /tmp/rb/opt_test 2>&1 | grep -E \"FAILED|test result\"; git -C /app status --short --untracked-files=all"} 
+
+TOOL RESULT: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 57 filtered out; finished in 0.05s
+---
+<svg xmlns="http://www.w3.org/2000/svg">
+    <!-- Should preserve groups anchoring a structural selector outside of their subtree -->
+    <style>
+        .a+rect{fill:red}.b>.c path{fill:#00f}
+    </style>
+    <g class="a">
+        <path d=""/>
+    </g>
+    <rect/>
+    <path d="" class="a"/>
+    <g class="b">
+        <g class="c">
+            <path d=""/>
+        </g>
+    </g>
+    <path d="" class="c"/>
+</svg>
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+ M crates/oxvg_ast/src/structural.rs
+ M crates/oxvg_optimiser/src/jobs/collapse_groups.rs
+?? crates/oxvg_optimiser/src/jobs/snapshots/oxvg_optimiser__jobs__collapse_groups__collapse_groups-17.snap 
+
+ASSISTANT: Snapshot is as intended, and snapshots 15/16 are unchanged under `INSTA_UPDATE=always`. Running optimiser clippy, then committing. 
+
+TOOL CALL [Bash]: {"command": "cd /app && bash /tmp/rb/clippy_opt.sh 2>&1 | grep -cE \"^warning\"; export CARGO_HOME=/root/.cargo; cargo clippy --offline -p oxvg_ast --features selectors,visitor --all-targets 2>&1 | grep -cE \"^warning\"; cargo test --offline -p oxvg_ast --features selectors,visitor 2>&1 | grep \"test result\"; git add -A && git commit -q -F - <<'EOF'\nfix: never rewrite groups implicated by structural selectors\n\nA group which is the subject of a structure-dependent selector, or an\nanchor whose relationship to its parent, ancestors, or siblings affects\nmatching (e.g. `.a` in `.a + rect`), is now determined before any rewrite\nand left untouched, even when moving its attributes would coincidentally\nkeep the selector matching. Anchors that only relate to their own subtree\n(e.g. `.a` in `.a > path`) remain optimisable, with the existing\nbefore/after comparison guarding the rest.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -4; git status --short"} 
+
+TOOL RESULT: 0
+0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+7ad0086 fix: never rewrite groups implicated by structural selectors
+f906699 fix: compare structural selector matches when collapsing groups
+9c866f1 fix: preserve structural selector matches when collapsing groups
+1fd7fab Merge pull request #224 from noahbald/fix/186-update-dependencies 
+
+ASSISTANT: I found a real gap between my implementation and your requirements, and fixed it. It's committed as `7ad0086` on `fix/structural-selector-protection`. All 58 `oxvg_optimiser` tests and the `oxvg_ast` tests pass, and clippy is clean.
+
+**What was wrong:** your spec says an implicated element can be "an anchor whose relationship to elements outside its subtree affects matching". My previous version only checked whether the set of matched elements stayed the same, and that let an implicated anchor be rewritten when the match survived by coincidence:
+
+```
+.a + rect { fill: red }
+<g class="a"><path/></g><rect/>
+```
+
+Collapsing `g.a` moved its class onto the `path`, so `.a + rect` still matched and the collapse went ahead. But `g.a` is an anchor whose relationship (to its sibling `rect`) is outside its subtree. Rewriting it removes the very evidence the selector depends on, so it must be left alone.
+
+**What it does now:** before any rewrite, it works out which elements are implicated. That means the element a rule applies to (the subject), plus anchors that depend on their parent, ancestors or siblings: `.a` in `.a + rect`, `.b` in `.a > .b path`, `.a` in `.a:first-child path`. Implicated groups are never collapsed, and their attributes are never moved.
+
+Anchors that only relate to their own subtree, like `.a` in `.a > path` or `.a path`, are not implicated by themselves. The existing before/after check still catches the cases where collapsing them would lose or create a match. So in `.a path`, an intermediate group between `.a` and the `path` still collapses, and so does any group the selector doesn't fully match.
+
+New snapshot test `collapse_groups-17` covers this: the `g.a` before the `rect` and the `g.b` and `g.c` in the `.b > .c path` match are kept, while a `g.a` with no `rect` after it and a `g.c` outside `.b` are collapsed. Earlier snapshots are unchanged.
+
+**Speed** (2,000 sibling groups): typical cases take 8–23 ms and `:has()` takes about 0.7 s. `:nth-child` still takes about 3 s, because collapsing any group shifts the position of every later sibling.
+
+Only `collapseGroups` uses this check; other jobs that restructure the document are unchanged. 
+
+== RESULT: cost_usd=11.070076399999994 turns=13 subtype=success
+

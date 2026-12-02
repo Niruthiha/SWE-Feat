@@ -1,0 +1,1848 @@
+diff --git a/crates/wasmi/src/engine/code_map.rs b/crates/wasmi/src/engine/code_map.rs
+index 1dc8ec09..bd038fd4 100644
+--- a/crates/wasmi/src/engine/code_map.rs
++++ b/crates/wasmi/src/engine/code_map.rs
+@@ -10,6 +10,7 @@ use crate::{
+     Config,
+     Error,
+     TrapCode,
++    ValType,
+     collections::arena::{Arena, ArenaKey},
+     core::{Fuel, FuelCostsProvider},
+     engine::{ResumableOutOfFuelError, utils::unreachable_unchecked},
+@@ -315,6 +316,29 @@ impl CodeMap {
+         }
+     }
+ 
++    /// Returns the [`CompiledFuncRef`] of the compiled function in `funcs`
++    /// whose encoded instructions contain the address `ip`.
++    ///
++    /// Returns `None` if no such compiled function exists.
++    ///
++    /// # Note
++    ///
++    /// This does not compile any functions and is used for coredump generation.
++    pub fn find_compiled_containing(
++        &self,
++        funcs: EngineFuncSpan,
++        ip: *const u8,
++    ) -> Option<(EngineFunc, CompiledFuncRef<'_>)> {
++        let ip = ip as usize;
++        funcs.iter().find_map(|func| {
++            let cref = self.get_compiled(func)?;
++            let ops = cref.ops();
++            let start = ops.as_ptr() as usize;
++            let end = start + ops.len();
++            (start <= ip && ip < end).then_some((func, cref))
++        })
++    }
++
+     /// Returns the [`CompiledFuncRef`] of `func` if possible, otherwise returns `None`.
+     #[inline]
+     fn get_compiled(&self, func: EngineFunc) -> Option<CompiledFuncRef<'_>> {
+@@ -802,9 +826,21 @@ pub struct CompiledFuncEntity {
+     /// This includes stack slots to store the function local constant values,
+     /// function parameters, function locals and dynamically used stack slots.
+     len_stack_slots: u16,
++    /// The run-length encoded types of the function parameters and locals.
++    ///
++    /// # Note
++    ///
++    /// This is only populated if coredump generation is enabled.
++    /// Each item is a pair of the number of locals and their shared type.
++    local_types: Box<[(u32, ValType)]>,
+ }
+ 
+ impl CompiledFuncEntity {
++    /// Sets the run-length encoded types of the function parameters and locals.
++    pub fn set_local_types(&mut self, local_types: Box<[(u32, ValType)]>) {
++        self.local_types = local_types;
++    }
++
+     /// Create a new initialized [`CompiledFuncEntity`].
+     ///
+     /// # Panics
+@@ -829,6 +865,7 @@ impl CompiledFuncEntity {
+         Self {
+             ops,
+             len_stack_slots,
++            local_types: Box::default(),
+         }
+     }
+ }
+@@ -840,6 +877,8 @@ pub struct CompiledFuncRef<'a> {
+     ops: Pin<&'a [u8]>,
+     /// The number of stack slots used by the [`EngineFunc`] in total.
+     len_stack_slots: u16,
++    /// The run-length encoded types of the function parameters and locals.
++    local_types: &'a [(u32, ValType)],
+ }
+ 
+ impl<'a> From<&'a CompiledFuncEntity> for CompiledFuncRef<'a> {
+@@ -848,6 +887,7 @@ impl<'a> From<&'a CompiledFuncEntity> for CompiledFuncRef<'a> {
+         Self {
+             ops: func.ops.as_ref(),
+             len_stack_slots: func.len_stack_slots,
++            local_types: &func.local_types,
+         }
+     }
+ }
+@@ -864,4 +904,14 @@ impl<'a> CompiledFuncRef<'a> {
+     pub fn len_stack_slots(&self) -> u16 {
+         self.len_stack_slots
+     }
++
++    /// Returns the run-length encoded types of the function parameters and locals.
++    ///
++    /// # Note
++    ///
++    /// This is only populated if coredump generation is enabled.
++    #[inline]
++    pub fn local_types(&self) -> &'a [(u32, ValType)] {
++        self.local_types
++    }
+ }
+diff --git a/crates/wasmi/src/engine/config.rs b/crates/wasmi/src/engine/config.rs
+index 7526e054..0dfe360a 100644
+--- a/crates/wasmi/src/engine/config.rs
++++ b/crates/wasmi/src/engine/config.rs
+@@ -1,5 +1,6 @@
+ use super::{EnforcedLimits, StackConfig};
+ use crate::core::FuelCostsProvider;
++use alloc::string::String;
+ use wasmparser::WasmFeatures;
+ 
+ /// Configuration for an [`Engine`].
+@@ -21,6 +22,10 @@ pub struct Config {
+     compilation_mode: CompilationMode,
+     /// Enforced limits for Wasm module parsing and compilation.
+     limits: EnforcedLimits,
++    /// Is `true` if Wasmi shall generate coredumps upon Wasm traps.
++    generate_coredump: bool,
++    /// The executable name recorded in generated coredumps.
++    coredump_executable_name: String,
+ }
+ 
+ /// The chosen mode of Wasm to Wasmi bytecode compilation.
+@@ -50,6 +55,8 @@ impl Default for Config {
+             fuel_costs: FuelCostsProvider::default(),
+             compilation_mode: CompilationMode::default(),
+             limits: EnforcedLimits::default(),
++            generate_coredump: false,
++            coredump_executable_name: String::new(),
+         }
+     }
+ }
+@@ -395,6 +402,47 @@ impl Config {
+         &self.limits
+     }
+ 
++    /// Configures whether Wasmi generates a coredump when a Wasm trap occurs.
++    ///
++    /// If enabled, errors caused by Wasm traps carry a coredump that can be
++    /// queried via [`Error::coredump`]. The coredump is a Wasm binary following
++    /// the [Wasm coredump] format and can be loaded by post-mortem debugging tools.
++    ///
++    /// # Note
++    ///
++    /// Enabling this makes Wasmi record additional information about compiled
++    /// functions, such as the types of their local variables.
++    ///
++    /// Disabled by default.
++    ///
++    /// [`Error::coredump`]: crate::Error::coredump
++    /// [Wasm coredump]: https://github.com/WebAssembly/tool-conventions/blob/main/Coredump.md
++    pub fn generate_coredump(&mut self, enable: bool) -> &mut Self {
++        self.generate_coredump = enable;
++        self
++    }
++
++    /// Returns `true` if the [`Config`] enables coredump generation upon Wasm traps.
++    pub(crate) fn get_generate_coredump(&self) -> bool {
++        self.generate_coredump
++    }
++
++    /// Sets the executable name recorded in generated coredumps.
++    ///
++    /// This only has an effect if coredump generation is enabled
++    /// via [`Config::generate_coredump`].
++    ///
++    /// Default value: `""`
++    pub fn coredump_executable_name(&mut self, name: impl Into<String>) -> &mut Self {
++        self.coredump_executable_name = name.into();
++        self
++    }
++
++    /// Returns the executable name recorded in generated coredumps.
++    pub(crate) fn get_coredump_executable_name(&self) -> &str {
++        &self.coredump_executable_name
++    }
++
+     /// Returns the [`WasmFeatures`] represented by the [`Config`].
+     pub(crate) fn wasm_features(&self) -> WasmFeatures {
+         self.features
+diff --git a/crates/wasmi/src/engine/coredump.rs b/crates/wasmi/src/engine/coredump.rs
+new file mode 100644
+index 00000000..3a7449e0
+--- /dev/null
++++ b/crates/wasmi/src/engine/coredump.rs
+@@ -0,0 +1,623 @@
++//! Generation of Wasm coredumps upon Wasm traps.
++//!
++//! The generated coredumps follow the Wasm coredump format as specified here:
++//! <https://github.com/WebAssembly/tool-conventions/blob/main/Coredump.md>
++
++use super::{CodeMap, executor::FrameInfo};
++use crate::{
++    Store,
++    ValType,
++    core::{CoreGlobal, CoreMemory, RawVal},
++    engine::Cell,
++    instance::InstanceEntity,
++};
++use alloc::{boxed::Box, vec::Vec};
++
++/// The name of the thread recorded in the `corestack` section.
++const THREAD_NAME: &str = "main";
++
++/// A Wasm coredump generated upon a Wasm trap.
++///
++/// # Note
++///
++/// This keeps a structured representation of the coredump next to its encoding
++/// so that the coredump can be extended by outer Wasm executions when a host
++/// function re-entered Wasm and the inner Wasm execution trapped.
++#[derive(Debug)]
++pub struct CoreDump {
++    /// The name of the executable.
++    executable_name: Box<str>,
++    /// The modules of the coredump.
++    modules: Vec<CoreModule>,
++    /// The instances of the coredump.
++    instances: Vec<CoreInstance>,
++    /// The snapshots of all linear memories referenced by the coredump instances.
++    memories: Vec<MemorySnapshot>,
++    /// The snapshots of all global variables referenced by the coredump instances.
++    globals: Vec<GlobalSnapshot>,
++    /// The stack frames ordered from youngest to oldest.
++    frames: Vec<CoreFrame>,
++    /// The encoded coredump.
++    bytes: Box<[u8]>,
++}
++
++/// A module of a [`CoreDump`].
++#[derive(Debug)]
++struct CoreModule {
++    /// The key identifying the module.
++    key: usize,
++    /// The name of the module.
++    name: Box<str>,
++}
++
++/// An instance of a [`CoreDump`].
++#[derive(Debug)]
++struct CoreInstance {
++    /// The key identifying the instance.
++    key: usize,
++    /// The index of the module of the instance.
++    module: u32,
++    /// The indices of the instance's memories into the coredump's memory index space.
++    memories: Vec<u32>,
++    /// The indices of the instance's globals into the coredump's global index space.
++    globals: Vec<u32>,
++}
++
++/// A snapshot of a linear memory taken at the time of the trap.
++#[derive(Debug)]
++struct MemorySnapshot {
++    /// The key identifying the memory.
++    key: usize,
++    /// Is `true` if the memory is a 64-bit memory.
++    is_64: bool,
++    /// The current size of the memory in pages.
++    pages: u64,
++    /// The maximum size of the memory in pages if any.
++    maximum: Option<u64>,
++    /// The base-2 logarithm of the page size of the memory.
++    page_size_log2: u8,
++    /// The contents of the memory.
++    data: Box<[u8]>,
++}
++
++/// A snapshot of a global variable taken at the time of the trap.
++#[derive(Debug)]
++struct GlobalSnapshot {
++    /// The key identifying the global variable.
++    key: usize,
++    /// The type of the global variable's value.
++    ty: ValType,
++    /// Is `true` if the global variable is mutable.
++    mutable: bool,
++    /// The value of the global variable.
++    value: RawVal,
++}
++
++/// A stack frame of a [`CoreDump`].
++#[derive(Debug)]
++struct CoreFrame {
++    /// The index of the frame's instance in the coredump's instances.
++    instance: u32,
++    /// The Wasm function index within its module.
++    func: u32,
++    /// The code offset of the frame or 0 if not available.
++    code_offset: u32,
++    /// The values of the function's parameters and locals.
++    locals: Vec<CoreValue>,
++    /// The values of the function's operand stack.
++    stack: Vec<CoreValue>,
++}
++
++/// A value stored in a [`CoreFrame`].
++#[derive(Debug, Copy, Clone)]
++enum CoreValue {
++    /// A value that could not be recovered.
++    Missing,
++    I32(i32),
++    I64(i64),
++    F32(u32),
++    F64(u64),
++}
++
++impl CoreDump {
++    /// Creates a new empty [`CoreDump`] for the executable `name`.
++    pub fn new(executable_name: &str) -> Self {
++        let mut coredump = Self {
++            executable_name: executable_name.into(),
++            modules: Vec::new(),
++            instances: Vec::new(),
++            memories: Vec::new(),
++            globals: Vec::new(),
++            frames: Vec::new(),
++            bytes: Box::default(),
++        };
++        coredump.encode();
++        coredump
++    }
++
++    /// Returns `true` if the [`CoreDump`] contains no frames.
++    pub fn is_empty(&self) -> bool {
++        self.frames.is_empty()
++    }
++
++    /// Returns the encoded bytes of the [`CoreDump`].
++    pub fn as_bytes(&self) -> &[u8] {
++        &self.bytes
++    }
++
++    /// Appends the Wasm `frames` to the [`CoreDump`].
++    ///
++    /// The `frames` must be ordered from youngest to oldest and are appended
++    /// after the already existing frames which are therefore considered younger.
++    ///
++    /// # Note
++    ///
++    /// All instances, memories and global variables referenced by `frames`
++    /// that are not yet part of the [`CoreDump`] are added to it.
++    pub fn append_frames<T>(&mut self, store: &Store<T>, code_map: &CodeMap, frames: &[FrameInfo]) {
++        if frames.is_empty() {
++            return;
++        }
++        for frame in frames {
++            self.append_frame(store, code_map, frame);
++        }
++        self.encode();
++    }
++
++    /// Appends a single Wasm `frame` to the [`CoreDump`].
++    fn append_frame<T>(&mut self, store: &Store<T>, code_map: &CodeMap, frame: &FrameInfo) {
++        // Safety: instances referenced by the frames of a stack are owned
++        //         by the store and are alive as long as the store is alive.
++        let instance = unsafe { frame.instance.as_ref() };
++        let Some(module) = instance.module() else {
++            return;
++        };
++        let header = module.header();
++        let Some((engine_func, compiled)) =
++            code_map.find_compiled_containing(header.engine_funcs(), frame.ip)
++        else {
++            return;
++        };
++        let Some(func_index) = header.get_func_index(engine_func) else {
++            return;
++        };
++        let instance_index = self.instance_index(store, instance);
++        let mut locals = Vec::new();
++        let mut offset = 0_usize;
++        for &(amount, ty) in compiled.local_types() {
++            for _ in 0..amount {
++                let value = read_value(frame.cells, offset, ty);
++                locals.push(value);
++                offset += required_cells(ty);
++            }
++        }
++        self.frames.push(CoreFrame {
++            instance: instance_index,
++            func: func_index.into_u32(),
++            code_offset: 0,
++            locals,
++            stack: Vec::new(),
++        });
++    }
++
++    /// Returns the index of the `instance`, adding it to the [`CoreDump`] if necessary.
++    fn instance_index<T>(&mut self, store: &Store<T>, instance: &InstanceEntity) -> u32 {
++        let key = instance as *const InstanceEntity as usize;
++        if let Some(index) = self.instances.iter().position(|i| i.key == key) {
++            return index as u32;
++        }
++        let module = match instance.module() {
++            Some(module) => self.module_index(module),
++            None => 0,
++        };
++        let memories = instance
++            .memories()
++            .iter()
++            .map(|memory| self.memory_index(store.inner.resolve_memory(memory)))
++            .collect();
++        let globals = instance
++            .globals()
++            .iter()
++            .map(|global| self.global_index(store.inner.resolve_global(global)))
++            .collect();
++        let index = self.instances.len() as u32;
++        self.instances.push(CoreInstance {
++            key,
++            module,
++            memories,
++            globals,
++        });
++        index
++    }
++
++    /// Returns the index of the `module`, adding it to the [`CoreDump`] if necessary.
++    fn module_index(&mut self, module: &crate::Module) -> u32 {
++        let key = module.identity_key();
++        if let Some(index) = self.modules.iter().position(|m| m.key == key) {
++            return index as u32;
++        }
++        let name = module.name_from_name_section().unwrap_or("");
++        let index = self.modules.len() as u32;
++        self.modules.push(CoreModule {
++            key,
++            name: name.into(),
++        });
++        index
++    }
++
++    /// Returns the index of the `memory`, adding a snapshot of it if necessary.
++    fn memory_index(&mut self, memory: &CoreMemory) -> u32 {
++        let key = memory as *const CoreMemory as usize;
++        if let Some(index) = self.memories.iter().position(|m| m.key == key) {
++            return index as u32;
++        }
++        let ty = memory.ty();
++        let index = self.memories.len() as u32;
++        self.memories.push(MemorySnapshot {
++            key,
++            is_64: ty.is_64(),
++            pages: memory.size(),
++            maximum: ty.maximum(),
++            page_size_log2: ty.page_size_log2(),
++            data: memory.data().into(),
++        });
++        index
++    }
++
++    /// Returns the index of the `global`, adding a snapshot of it if necessary.
++    fn global_index(&mut self, global: &CoreGlobal) -> u32 {
++        let key = global as *const CoreGlobal as usize;
++        if let Some(index) = self.globals.iter().position(|g| g.key == key) {
++            return index as u32;
++        }
++        let ty = global.ty();
++        let index = self.globals.len() as u32;
++        self.globals.push(GlobalSnapshot {
++            key,
++            ty: ty.content(),
++            mutable: ty.mutability().is_mut(),
++            value: global.get().raw(),
++        });
++        index
++    }
++
++    /// Encodes the [`CoreDump`] and stores the result.
++    fn encode(&mut self) {
++        let mut out = Encoder::default();
++        out.bytes(b"\0asm");
++        out.bytes(&[0x01, 0x00, 0x00, 0x00]);
++        // Section: `core`
++        out.custom_section("core", |s| {
++            s.byte(0x00);
++            s.name(&self.executable_name);
++        });
++        // Section: `coremodules`
++        out.custom_section("coremodules", |s| {
++            s.len(self.modules.len());
++            for module in &self.modules {
++                s.byte(0x00);
++                s.name(&module.name);
++            }
++        });
++        // Section: `coreinstances`
++        out.custom_section("coreinstances", |s| {
++            s.len(self.instances.len());
++            for instance in &self.instances {
++                s.byte(0x00);
++                s.u32(instance.module);
++                s.len(instance.memories.len());
++                for &memory in &instance.memories {
++                    s.u32(memory);
++                }
++                s.len(instance.globals.len());
++                for &global in &instance.globals {
++                    s.u32(global);
++                }
++            }
++        });
++        // Section: `corestack`
++        out.custom_section("corestack", |s| {
++            s.byte(0x00);
++            s.name(THREAD_NAME);
++            s.len(self.frames.len());
++            for frame in &self.frames {
++                s.byte(0x00);
++                s.u32(frame.instance);
++                s.u32(frame.func);
++                s.u32(frame.code_offset);
++                s.len(frame.locals.len());
++                for &local in &frame.locals {
++                    s.value(local);
++                }
++                s.len(frame.stack.len());
++                for &value in &frame.stack {
++                    s.value(value);
++                }
++            }
++        });
++        // Section: memory
++        out.section(5, |s| {
++            s.len(self.memories.len());
++            for memory in &self.memories {
++                let mut flags = 0x00;
++                if memory.maximum.is_some() {
++                    flags |= 0x01;
++                }
++                if memory.is_64 {
++                    flags |= 0x04;
++                }
++                let custom_page_size = memory.page_size_log2 != 16;
++                if custom_page_size {
++                    flags |= 0x08;
++                }
++                s.byte(flags);
++                s.u64(memory.pages);
++                if let Some(maximum) = memory.maximum {
++                    s.u64(maximum);
++                }
++                if custom_page_size {
++                    s.u32(u32::from(memory.page_size_log2));
++                }
++            }
++        });
++        // Section: global
++        out.section(6, |s| {
++            s.len(self.globals.len());
++            for global in &self.globals {
++                s.byte(val_type_byte(global.ty));
++                s.byte(u8::from(global.mutable));
++                s.const_expr(global.ty, global.value);
++            }
++        });
++        // Section: data
++        out.section(11, |s| {
++            s.len(self.memories.len());
++            for (index, memory) in self.memories.iter().enumerate() {
++                match index {
++                    0 => s.byte(0x00),
++                    _ => {
++                        s.byte(0x02);
++                        s.len(index);
++                    }
++                }
++                match memory.is_64 {
++                    true => {
++                        s.byte(0x42); // i64.const
++                        s.i64(0);
++                    }
++                    false => {
++                        s.byte(0x41); // i32.const
++                        s.i64(0);
++                    }
++                }
++                s.byte(0x0B); // end
++                s.len(memory.data.len());
++                s.bytes(&memory.data);
++            }
++        });
++        self.bytes = out.finish().into_boxed_slice();
++    }
++}
++
++/// Returns the number of cells required to store a value of type `ty`.
++fn required_cells(ty: ValType) -> usize {
++    match ty {
++        ValType::V128 => 2,
++        _ => 1,
++    }
++}
++
++/// Reads the value of type `ty` from `cells` at `offset`.
++fn read_value(cells: &[Cell], offset: usize, ty: ValType) -> CoreValue {
++    let Some(&cell) = cells.get(offset) else {
++        return CoreValue::Missing;
++    };
++    let bits = u64::from(cell);
++    match ty {
++        ValType::I32 => CoreValue::I32(bits as u32 as i32),
++        ValType::I64 => CoreValue::I64(bits as i64),
++        ValType::F32 => CoreValue::F32(bits as u32),
++        ValType::F64 => CoreValue::F64(bits),
++        ValType::V128 | ValType::FuncRef | ValType::ExternRef => CoreValue::Missing,
++    }
++}
++
++/// Returns the Wasm binary encoding of the value type `ty`.
++fn val_type_byte(ty: ValType) -> u8 {
++    match ty {
++        ValType::I32 => 0x7F,
++        ValType::I64 => 0x7E,
++        ValType::F32 => 0x7D,
++        ValType::F64 => 0x7C,
++        ValType::V128 => 0x7B,
++        ValType::FuncRef => 0x70,
++        ValType::ExternRef => 0x6F,
++    }
++}
++
++/// Utility to encode Wasm binaries.
++#[derive(Debug, Default)]
++struct Encoder {
++    /// The encoded bytes.
++    bytes: Vec<u8>,
++}
++
++impl Encoder {
++    /// Returns the encoded bytes.
++    fn finish(self) -> Vec<u8> {
++        self.bytes
++    }
++
++    /// Encodes a single `byte`.
++    fn byte(&mut self, byte: u8) {
++        self.bytes.push(byte);
++    }
++
++    /// Encodes the raw `bytes`.
++    fn bytes(&mut self, bytes: &[u8]) {
++        self.bytes.extend_from_slice(bytes);
++    }
++
++    /// Encodes `value` using unsigned LEB128 encoding.
++    fn u64(&mut self, mut value: u64) {
++        loop {
++            let byte = (value & 0x7F) as u8;
++            value >>= 7;
++            if value == 0 {
++                self.byte(byte);
++                return;
++            }
++            self.byte(byte | 0x80);
++        }
++    }
++
++    /// Encodes `value` using unsigned LEB128 encoding.
++    fn u32(&mut self, value: u32) {
++        self.u64(u64::from(value));
++    }
++
++    /// Encodes the length `len` using unsigned LEB128 encoding.
++    fn len(&mut self, len: usize) {
++        self.u64(len as u64);
++    }
++
++    /// Encodes `value` using signed LEB128 encoding.
++    fn i64(&mut self, mut value: i64) {
++        loop {
++            let byte = (value & 0x7F) as u8;
++            value >>= 7;
++            let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
++            if done {
++                self.byte(byte);
++                return;
++            }
++            self.byte(byte | 0x80);
++        }
++    }
++
++    /// Encodes `value` using signed LEB128 encoding.
++    fn i32(&mut self, value: i32) {
++        self.i64(i64::from(value));
++    }
++
++    /// Encodes the `name` as LEB128 length-prefixed UTF-8.
++    fn name(&mut self, name: &str) {
++        self.len(name.len());
++        self.bytes(name.as_bytes());
++    }
++
++    /// Encodes a tagged coredump `value`.
++    fn value(&mut self, value: CoreValue) {
++        match value {
++            CoreValue::Missing => self.byte(0x01),
++            CoreValue::I32(value) => {
++                self.byte(0x7F);
++                self.i32(value);
++            }
++            CoreValue::I64(value) => {
++                self.byte(0x7E);
++                self.i64(value);
++            }
++            CoreValue::F32(bits) => {
++                self.byte(0x7D);
++                self.bytes(&bits.to_le_bytes());
++            }
++            CoreValue::F64(bits) => {
++                self.byte(0x7C);
++                self.bytes(&bits.to_le_bytes());
++            }
++        }
++    }
++
++    /// Encodes a constant expression evaluating to `value` of type `ty`.
++    fn const_expr(&mut self, ty: ValType, value: RawVal) {
++        match ty {
++            ValType::I32 => {
++                self.byte(0x41);
++                self.i32(i32::from(value));
++            }
++            ValType::I64 => {
++                self.byte(0x42);
++                self.i64(i64::from(value));
++            }
++            ValType::F32 => {
++                self.byte(0x43);
++                self.bytes(&f32::from(value).to_bits().to_le_bytes());
++            }
++            ValType::F64 => {
++                self.byte(0x44);
++                self.bytes(&f64::from(value).to_bits().to_le_bytes());
++            }
++            ValType::V128 => {
++                #[cfg(feature = "simd")]
++                let bits = crate::V128::from(value).as_u128();
++                #[cfg(not(feature = "simd"))]
++                let bits = u128::from(value.to_bits64());
++                self.bytes(&[0xFD, 0x0C]); // v128.const
++                self.bytes(&bits.to_le_bytes());
++            }
++            ValType::FuncRef | ValType::ExternRef => {
++                // Note: non-null references cannot be represented in a constant
++                //       expression of the coredump and thus are encoded as null.
++                self.byte(0xD0); // ref.null
++                self.byte(val_type_byte(ty));
++            }
++        }
++        self.byte(0x0B); // end
++    }
++
++    /// Encodes a section with `id` whose contents are encoded by `f`.
++    fn section(&mut self, id: u8, f: impl FnOnce(&mut Encoder)) {
++        let mut contents = Encoder::default();
++        f(&mut contents);
++        self.byte(id);
++        self.len(contents.bytes.len());
++        self.bytes(&contents.bytes);
++    }
++
++    /// Encodes a custom section with `name` whose contents are encoded by `f`.
++    fn custom_section(&mut self, name: &str, f: impl FnOnce(&mut Encoder)) {
++        self.section(0, |s| {
++            s.name(name);
++            f(s);
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn leb128_works() {
++        let encode_u = |value: u64| {
++            let mut e = Encoder::default();
++            e.u64(value);
++            e.finish()
++        };
++        let encode_s = |value: i64| {
++            let mut e = Encoder::default();
++            e.i64(value);
++            e.finish()
++        };
++        assert_eq!(encode_u(0), [0x00]);
++        assert_eq!(encode_u(127), [0x7F]);
++        assert_eq!(encode_u(128), [0x80, 0x01]);
++        assert_eq!(encode_u(624485), [0xE5, 0x8E, 0x26]);
++        assert_eq!(encode_s(0), [0x00]);
++        assert_eq!(encode_s(-1), [0x7F]);
++        assert_eq!(encode_s(63), [0x3F]);
++        assert_eq!(encode_s(64), [0xC0, 0x00]);
++        assert_eq!(encode_s(-64), [0x40]);
++        assert_eq!(encode_s(-65), [0xBF, 0x7F]);
++        assert_eq!(encode_s(-123456), [0xC0, 0xBB, 0x78]);
++    }
++
++    #[test]
++    fn empty_coredump_is_valid_wasm() {
++        let coredump = CoreDump::new("test");
++        wasmparser::Validator::new()
++            .validate_all(coredump.as_bytes())
++            .unwrap();
++    }
++}
+diff --git a/crates/wasmi/src/engine/executor/handler/mod.rs b/crates/wasmi/src/engine/executor/handler/mod.rs
+index 8e4bbdff..e7c91e91 100644
+--- a/crates/wasmi/src/engine/executor/handler/mod.rs
++++ b/crates/wasmi/src/engine/executor/handler/mod.rs
+@@ -23,7 +23,7 @@ pub use self::{
+     },
+     dispatch::{ExecutionOutcome, op_code_to_handler},
+     func::{init_host_func_call, init_wasm_func_call, resume_wasm_func_call},
+-    state::{Inst, Stack},
++    state::{FrameInfo, Inst, Stack},
+ };
+ use self::{
+     dispatch::{Break, Control, Done},
+diff --git a/crates/wasmi/src/engine/executor/handler/state.rs b/crates/wasmi/src/engine/executor/handler/state.rs
+index 8bef9096..00025f71 100644
+--- a/crates/wasmi/src/engine/executor/handler/state.rs
++++ b/crates/wasmi/src/engine/executor/handler/state.rs
+@@ -557,6 +557,34 @@ impl Stack {
+             .saturating_add(self.frames.bytes_allocated())
+     }
+ 
++    /// Returns information about all Wasm function frames currently on the [`Stack`].
++    ///
++    /// The frames are ordered from youngest (top-most) to oldest (bottom-most).
++    ///
++    /// # Note
++    ///
++    /// This is used for coredump generation after an execution trapped.
++    pub fn frames_info(&self) -> Vec<FrameInfo<'_>> {
++        let mut instance = self.frames.instance;
++        let mut infos = Vec::with_capacity(self.frames.frames.len());
++        for frame in self.frames.frames.iter().rev() {
++            let Some(frame_instance) = instance else {
++                break;
++            };
++            let start = frame.start.into_inner();
++            let cells = self.values.cells.get(start..).unwrap_or(&[]);
++            infos.push(FrameInfo {
++                ip: frame.ip.value,
++                cells,
++                instance: frame_instance,
++            });
++            if let Some(caller_instance) = frame.instance {
++                instance = Some(caller_instance);
++            }
++        }
++        infos
++    }
++
+     /// Synchronizes the [`Ip`] of the top-most function frame.
+     ///
+     /// # Note
+@@ -656,6 +684,26 @@ impl Stack {
+     }
+ }
+ 
++/// Information about a single Wasm function frame on the [`Stack`].
++///
++/// # Note
++///
++/// This is used for coredump generation.
++#[derive(Debug, Copy, Clone)]
++pub struct FrameInfo<'a> {
++    /// An instruction pointer pointing into the function's encoded instructions.
++    pub ip: *const u8,
++    /// The cells of the value stack starting at the frame's first cell.
++    ///
++    /// # Note
++    ///
++    /// This might include cells of other frames and might be shorter than
++    /// the frame itself if the frame was not fully set up.
++    pub cells: &'a [Cell],
++    /// The instance of the frame's function.
++    pub instance: Inst,
++}
++
+ /// The value stack.
+ ///
+ /// The Wasmi value stack is organized in 64-bit cells
+diff --git a/crates/wasmi/src/engine/executor/mod.rs b/crates/wasmi/src/engine/executor/mod.rs
+index e565e38b..dcdddc4a 100644
+--- a/crates/wasmi/src/engine/executor/mod.rs
++++ b/crates/wasmi/src/engine/executor/mod.rs
+@@ -5,6 +5,7 @@ pub use self::{
+         CellsReader,
+         CellsWriter,
+         ExecutionOutcome,
++        FrameInfo,
+         Inst,
+         LiftFromCells,
+         LiftFromCellsByValue,
+@@ -26,6 +27,7 @@ use crate::{
+     Store,
+     StoreContextMut,
+     engine::{
++        CoreDump,
+         EngineInner,
+         ResumableCallBase,
+         ResumableCallHostTrap,
+@@ -58,9 +60,20 @@ impl EngineInner {
+         Results: LiftFromCells,
+     {
+         let mut stack = self.stacks.lock().reuse_or_new();
+-        let value = EngineExecutor::new(&self.code_map, &mut stack)
+-            .execute_root_func(ctx.store, func, params, results)
+-            .map_err(ExecutionOutcome::into_non_resumable)?;
++        let outcome = EngineExecutor::new(&self.code_map, &mut stack)
++            .execute_root_func(ctx.store, func, params, results);
++        let value = match outcome {
++            Ok(value) => value,
++            Err(outcome) => {
++                let is_wasm_trap = matches!(
++                    outcome,
++                    ExecutionOutcome::Error(_) | ExecutionOutcome::OutOfFuel(_)
++                );
++                let mut error = outcome.into_non_resumable();
++                self.attach_coredump(ctx.store, &stack, &mut error, is_wasm_trap);
++                return Err(error);
++            }
++        };
+         self.stacks.lock().recycle(stack);
+         Ok(value)
+     }
+@@ -92,7 +105,8 @@ impl EngineInner {
+             Err(ExecutionOutcome::Host(error)) => {
+                 let host_func = *error.host_func();
+                 let caller_results = *error.caller_results();
+-                let host_error = error.into_error();
++                let mut host_error = error.into_error();
++                self.attach_coredump(store, &stack, &mut host_error, false);
+                 return Ok(ResumableCallBase::HostTrap(ResumableCallHostTrap::new(
+                     store.engine().clone(),
+                     stack,
+@@ -111,7 +125,8 @@ impl EngineInner {
+                     required_fuel,
+                 )));
+             }
+-            Err(ExecutionOutcome::Error(error)) => {
++            Err(ExecutionOutcome::Error(mut error)) => {
++                self.attach_coredump(store, &stack, &mut error, true);
+                 self.stacks.lock().recycle(stack);
+                 return Err(error);
+             }
+@@ -146,7 +161,9 @@ impl EngineInner {
+             Err(ExecutionOutcome::Host(error)) => {
+                 let host_func = *error.host_func();
+                 let caller_results = *error.caller_results();
+-                invocation.update(host_func, error.into_error(), caller_results);
++                let mut host_error = error.into_error();
++                self.attach_coredump(ctx.store, invocation.common.stack(), &mut host_error, false);
++                invocation.update(host_func, host_error, caller_results);
+                 return Ok(ResumableCallBase::HostTrap(invocation));
+             }
+             Err(ExecutionOutcome::OutOfFuel(error)) => {
+@@ -154,7 +171,8 @@ impl EngineInner {
+                 let invocation = invocation.update_to_out_of_fuel(required_fuel);
+                 return Ok(ResumableCallBase::OutOfFuel(invocation));
+             }
+-            Err(ExecutionOutcome::Error(error)) => {
++            Err(ExecutionOutcome::Error(mut error)) => {
++                self.attach_coredump(ctx.store, invocation.common.stack(), &mut error, true);
+                 self.stacks.lock().recycle(invocation.common.take_stack());
+                 return Err(error);
+             }
+@@ -186,15 +204,18 @@ impl EngineInner {
+             Err(ExecutionOutcome::Host(error)) => {
+                 let host_func = *error.host_func();
+                 let caller_results = *error.caller_results();
++                let mut host_error = error.into_error();
++                self.attach_coredump(ctx.store, invocation.common.stack(), &mut host_error, false);
+                 let invocation =
+-                    invocation.update_to_host_trap(host_func, error.into_error(), caller_results);
++                    invocation.update_to_host_trap(host_func, host_error, caller_results);
+                 return Ok(ResumableCallBase::HostTrap(invocation));
+             }
+             Err(ExecutionOutcome::OutOfFuel(error)) => {
+                 invocation.update(error.required_fuel());
+                 return Ok(ResumableCallBase::OutOfFuel(invocation));
+             }
+-            Err(ExecutionOutcome::Error(error)) => {
++            Err(ExecutionOutcome::Error(mut error)) => {
++                self.attach_coredump(ctx.store, invocation.common.stack(), &mut error, true);
+                 self.stacks.lock().recycle(invocation.common.take_stack());
+                 return Err(error);
+             }
+@@ -204,6 +225,46 @@ impl EngineInner {
+     }
+ }
+ 
++impl EngineInner {
++    /// Attaches a coredump to `error` or extends its existing coredump if enabled.
++    ///
++    /// - If `error` already carries a coredump, for example because it was caused by a
++    ///   Wasm trap in a nested Wasm execution that was invoked by a host function, the
++    ///   Wasm frames of `stack` are appended to it as older frames.
++    /// - Otherwise a new coredump is generated from the Wasm frames of `stack` if
++    ///   `is_wasm_trap` is `true` and `error` represents a trap.
++    ///
++    /// Does nothing if coredump generation is disabled.
++    #[cold]
++    #[inline(never)]
++    fn attach_coredump<T>(
++        &self,
++        store: &Store<T>,
++        stack: &Stack,
++        error: &mut Error,
++        is_wasm_trap: bool,
++    ) {
++        if !self.config.get_generate_coredump() {
++            return;
++        }
++        let frames = stack.frames_info();
++        if let Some(coredump) = error.core_dump_mut() {
++            coredump.append_frames(store, &self.code_map, &frames);
++            return;
++        }
++        if !is_wasm_trap || error.as_trap_code().is_none() {
++            return;
++        }
++        let mut coredump = CoreDump::new(self.config.get_coredump_executable_name());
++        coredump.append_frames(store, &self.code_map, &frames);
++        if coredump.is_empty() {
++            // Note: no Wasm frames means that the trap did not originate from Wasm code.
++            return;
++        }
++        error.set_core_dump(coredump);
++    }
++}
++
+ /// The internal state of the Wasmi engine.
+ #[derive(Debug)]
+ pub struct EngineExecutor<'engine> {
+diff --git a/crates/wasmi/src/engine/mod.rs b/crates/wasmi/src/engine/mod.rs
+index 2aa0c82d..5379eeb1 100644
+--- a/crates/wasmi/src/engine/mod.rs
++++ b/crates/wasmi/src/engine/mod.rs
+@@ -3,6 +3,7 @@
+ mod block_type;
+ mod code_map;
+ mod config;
++mod coredump;
+ mod executor;
+ mod func_types;
+ mod limits;
+@@ -12,6 +13,7 @@ mod utils;
+ 
+ pub(crate) use self::{
+     block_type::BlockType,
++    coredump::CoreDump,
+     executor::{
+         Cell,
+         InOutParams,
+diff --git a/crates/wasmi/src/engine/resumable.rs b/crates/wasmi/src/engine/resumable.rs
+index 0fcbc8e1..30a4bf45 100644
+--- a/crates/wasmi/src/engine/resumable.rs
++++ b/crates/wasmi/src/engine/resumable.rs
+@@ -175,6 +175,11 @@ impl ResumableCallCommon {
+         replace(&mut self.stack, Stack::empty())
+     }
+ 
++    /// Returns a shared reference to the underlying [`Stack`].
++    pub(super) fn stack(&self) -> &Stack {
++        &self.stack
++    }
++
+     /// Returns an exclusive reference to the underlying [`Stack`].
+     pub(super) fn stack_mut(&mut self) -> &mut Stack {
+         &mut self.stack
+diff --git a/crates/wasmi/src/engine/translator/func/locals.rs b/crates/wasmi/src/engine/translator/func/locals.rs
+index 1510e8dd..e19319b6 100644
+--- a/crates/wasmi/src/engine/translator/func/locals.rs
++++ b/crates/wasmi/src/engine/translator/func/locals.rs
+@@ -84,6 +84,21 @@ impl LocalsRegistry {
+         index
+     }
+ 
++    /// Returns the types of all registered local variables as run-length encoded groups.
++    ///
++    /// Each group is a pair of the number of locals and their shared type.
++    pub fn groups(&self) -> Vec<(u32, ValType)> {
++        let mut groups: Vec<(u32, ValType)> = Vec::new();
++        for index in 0..self.len() {
++            let ty = self.ty(LocalIdx(index as u32));
++            match groups.last_mut() {
++                Some((amount, last)) if *last == ty => *amount += 1,
++                _ => groups.push((1, ty)),
++            }
++        }
++        groups
++    }
++
+     /// Returns the type of the local variable at `index` if any.
+     ///
+     /// # Panics
+diff --git a/crates/wasmi/src/engine/translator/func/mod.rs b/crates/wasmi/src/engine/translator/func/mod.rs
+index 625a317a..e3c470e1 100644
+--- a/crates/wasmi/src/engine/translator/func/mod.rs
++++ b/crates/wasmi/src/engine/translator/func/mod.rs
+@@ -190,10 +190,12 @@ impl WasmTranslator<'_> for FuncTranslator {
+         let Some(frame_size) = self.frame_size() else {
+             return Err(Error::from(TranslationError::AllocatedTooManySlots));
+         };
+-        finalize(CompiledFuncEntity::new(
+-            frame_size,
+-            self.instrs.encoded_ops(),
+-        ));
++        let mut compiled_func = CompiledFuncEntity::new(frame_size, self.instrs.encoded_ops());
++        if self.engine.config().get_generate_coredump() {
++            // Note: coredumps require knowledge about the types of all function locals.
++            compiled_func.set_local_types(self.locals.groups().into_boxed_slice());
++        }
++        finalize(compiled_func);
+         Ok(self.into_allocations())
+     }
+ }
+diff --git a/crates/wasmi/src/error.rs b/crates/wasmi/src/error.rs
+index b90878d1..2238d7e9 100644
+--- a/crates/wasmi/src/error.rs
++++ b/crates/wasmi/src/error.rs
+@@ -8,7 +8,7 @@ use super::errors::{
+ };
+ use crate::{
+     TrapCode,
+-    engine::{ResumableHostTrapError, ResumableOutOfFuelError, TranslationError},
++    engine::{CoreDump, ResumableHostTrapError, ResumableOutOfFuelError, TranslationError},
+     module::ReadError,
+ };
+ use alloc::{boxed::Box, string::String};
+@@ -23,7 +23,19 @@ use wat::Error as WatError;
+ #[derive(Debug)]
+ pub struct Error {
+     /// The underlying kind of the error and its specific information.
+-    kind: Box<ErrorKind>,
++    inner: Box<ErrorInner>,
++}
++
++/// The internal data of an [`Error`].
++#[derive(Debug)]
++struct ErrorInner {
++    /// The underlying kind of the error and its specific information.
++    kind: ErrorKind,
++    /// The coredump associated to the error if any.
++    ///
++    /// This is only `Some` if coredump generation is enabled and the error
++    /// was caused by a Wasm trap.
++    coredump: Option<Box<CoreDump>>,
+ }
+ 
+ #[test]
+@@ -36,7 +48,10 @@ impl Error {
+     /// Creates a new [`Error`] from the [`ErrorKind`].
+     fn from_kind(kind: ErrorKind) -> Self {
+         Self {
+-            kind: Box::new(kind),
++            inner: Box::new(ErrorInner {
++                kind,
++                coredump: None,
++            }),
+         }
+     }
+ 
+@@ -73,7 +88,30 @@ impl Error {
+ 
+     /// Returns the [`ErrorKind`] of the [`Error`].
+     pub fn kind(&self) -> &ErrorKind {
+-        &self.kind
++        &self.inner.kind
++    }
++
++    /// Returns the coredump bytes associated to the [`Error`] if any.
++    ///
++    /// # Note
++    ///
++    /// A coredump is only available if coredump generation was enabled via
++    /// [`Config::generate_coredump`] and the [`Error`] was caused by a Wasm trap.
++    /// The returned bytes form a Wasm binary following the Wasm coredump format.
++    ///
++    /// [`Config::generate_coredump`]: crate::Config::generate_coredump
++    pub fn coredump(&self) -> Option<&[u8]> {
++        self.inner.coredump.as_deref().map(CoreDump::as_bytes)
++    }
++
++    /// Returns an exclusive reference to the [`CoreDump`] of the [`Error`] if any.
++    pub(crate) fn core_dump_mut(&mut self) -> Option<&mut CoreDump> {
++        self.inner.coredump.as_deref_mut()
++    }
++
++    /// Sets the [`CoreDump`] of the [`Error`].
++    pub(crate) fn set_core_dump(&mut self, coredump: CoreDump) {
++        self.inner.coredump = Some(Box::new(coredump));
+     }
+ 
+     /// Returns a reference to [`TrapCode`] if [`Error`] is a [`TrapCode`].
+@@ -96,7 +134,8 @@ impl Error {
+     where
+         T: HostError,
+     {
+-        self.kind
++        self.inner
++            .kind
+             .as_host()
+             .and_then(<dyn HostError + 'static>::downcast_ref)
+     }
+@@ -109,7 +148,8 @@ impl Error {
+     where
+         T: HostError,
+     {
+-        self.kind
++        self.inner
++            .kind
+             .as_host_mut()
+             .and_then(<dyn HostError + 'static>::downcast_mut)
+     }
+@@ -122,7 +162,8 @@ impl Error {
+     where
+         T: HostError,
+     {
+-        self.kind
++        self.inner
++            .kind
+             .into_host()
+             .and_then(|error| error.downcast().ok())
+             .map(|boxed| *boxed)
+@@ -146,7 +187,7 @@ impl core::error::Error for Error {}
+ 
+ impl Display for Error {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+-        Display::fmt(&self.kind, f)
++        Display::fmt(&self.inner.kind, f)
+     }
+ }
+ 
+diff --git a/crates/wasmi/src/instance/builder.rs b/crates/wasmi/src/instance/builder.rs
+index 071ad30c..5be452ea 100644
+--- a/crates/wasmi/src/instance/builder.rs
++++ b/crates/wasmi/src/instance/builder.rs
+@@ -18,6 +18,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
+ /// A module instance entity builder.
+ #[derive(Debug)]
+ pub struct InstanceEntityBuilder {
++    module: Module,
+     func_types: Arc<[DedupFuncType]>,
+     tables: Vec<Table>,
+     funcs: Vec<Func>,
+@@ -58,6 +59,7 @@ impl InstanceEntityBuilder {
+             }
+         }
+         Self {
++            module: module.clone(),
+             func_types: module.func_types_cloned(),
+             tables: vec_with_capacity_exact(len_tables),
+             funcs: vec_with_capacity_exact(len_funcs),
+@@ -186,6 +188,7 @@ impl InstanceEntityBuilder {
+     pub fn finish(self) -> InstanceEntity {
+         InstanceEntity {
+             initialized: true,
++            module: Some(self.module),
+             func_types: self.func_types,
+             tables: self.tables.into(),
+             funcs: self.funcs.into(),
+diff --git a/crates/wasmi/src/instance/mod.rs b/crates/wasmi/src/instance/mod.rs
+index 7b893fe0..542d6976 100644
+--- a/crates/wasmi/src/instance/mod.rs
++++ b/crates/wasmi/src/instance/mod.rs
+@@ -32,6 +32,10 @@ mod tests;
+ #[derive(Debug)]
+ pub struct InstanceEntity {
+     initialized: bool,
++    /// The header of the [`Module`] from which the instance was instantiated.
++    ///
++    /// This is `None` for uninitialized instances.
++    module: Option<Module>,
+     func_types: Arc<[DedupFuncType]>,
+     tables: Box<[Table]>,
+     funcs: Box<[Func]>,
+@@ -47,6 +51,7 @@ impl InstanceEntity {
+     pub fn uninitialized() -> InstanceEntity {
+         Self {
+             initialized: false,
++            module: None,
+             func_types: Arc::new([]),
+             tables: [].into(),
+             funcs: [].into(),
+@@ -63,6 +68,23 @@ impl InstanceEntity {
+         InstanceEntityBuilder::new(module)
+     }
+ 
++    /// Returns the [`Module`] from which the instance was instantiated.
++    ///
++    /// Returns `None` if the [`InstanceEntity`] is uninitialized.
++    pub(crate) fn module(&self) -> Option<&Module> {
++        self.module.as_ref()
++    }
++
++    /// Returns the linear memories of the [`InstanceEntity`] in index order.
++    pub(crate) fn memories(&self) -> &[Memory] {
++        &self.memories
++    }
++
++    /// Returns the global variables of the [`InstanceEntity`] in index order.
++    pub(crate) fn globals(&self) -> &[Global] {
++        &self.globals
++    }
++
+     /// Returns `true` if the [`InstanceEntity`] has been fully initialized.
+     pub fn is_initialized(&self) -> bool {
+         self.initialized
+diff --git a/crates/wasmi/src/module/mod.rs b/crates/wasmi/src/module/mod.rs
+index 9d6af5cd..36af126f 100644
+--- a/crates/wasmi/src/module/mod.rs
++++ b/crates/wasmi/src/module/mod.rs
+@@ -129,13 +129,17 @@ impl ModuleHeader {
+     }
+ 
+     /// Returns the [`FuncIdx`] for the given [`EngineFunc`].
+-    #[expect(unused)]
+     pub fn get_func_index(&self, func: EngineFunc) -> Option<FuncIdx> {
+         let position = self.inner.engine_funcs.position(func)?;
+         let len_imports = self.inner.imports.len_funcs as u32;
+         Some(FuncIdx::from(position + len_imports))
+     }
+ 
++    /// Returns the span of [`EngineFunc`]s of the internal functions of the module.
++    pub fn engine_funcs(&self) -> EngineFuncSpan {
++        self.inner.engine_funcs
++    }
++
+     /// Returns the global variable type and optional initial value.
+     pub fn get_global(&self, global_idx: GlobalIdx) -> (&GlobalType, Option<&ConstExpr>) {
+         let index = global_idx.into_u32() as usize;
+@@ -258,6 +262,33 @@ impl Module {
+         &self.inner.engine
+     }
+ 
++    /// Returns a shared reference to the [`ModuleHeader`] of the [`Module`].
++    pub(crate) fn header(&self) -> &ModuleHeader {
++        &self.inner.header
++    }
++
++    /// Returns a key uniquely identifying the [`Module`] while it is alive.
++    pub(crate) fn identity_key(&self) -> usize {
++        Arc::as_ptr(&self.inner) as usize
++    }
++
++    /// Returns the module name as found in the Wasm `name` custom section if any.
++    pub(crate) fn name_from_name_section(&self) -> Option<&str> {
++        let section = self
++            .custom_sections()
++            .find(|section| section.name() == "name")?;
++        let reader = wasmparser::BinaryReader::new(section.data(), 0);
++        let names = wasmparser::NameSectionReader::new(reader);
++        for name in names {
++            match name {
++                Ok(wasmparser::Name::Module { name, .. }) => return Some(name),
++                Ok(_) => continue,
++                Err(_) => return None,
++            }
++        }
++        None
++    }
++
+     /// Returns a shared reference to the [`ModuleHeaderInner`].
+     fn module_header(&self) -> &ModuleHeaderInner {
+         &self.inner.header.inner
+diff --git a/crates/wasmi/tests/integration/coredump.rs b/crates/wasmi/tests/integration/coredump.rs
+new file mode 100644
+index 00000000..47670510
+--- /dev/null
++++ b/crates/wasmi/tests/integration/coredump.rs
+@@ -0,0 +1,455 @@
++//! Tests for the coredump generation upon Wasm traps.
++
++use wasmi::{Caller, Config, Engine, Error, Extern, Func, Linker, Module, Store, TrapCode};
++use wasmparser::{
++    BinaryReader,
++    ConstExpr,
++    CoreDumpInstancesSection,
++    CoreDumpModulesSection,
++    CoreDumpSection,
++    CoreDumpStackSection,
++    CoreDumpValue,
++    DataKind,
++    Operator,
++    Parser,
++    Payload,
++};
++
++/// A decoded coredump.
++#[derive(Debug, Default)]
++struct DecodedCoreDump {
++    executable: String,
++    modules: Vec<String>,
++    instances: Vec<(u32, Vec<u32>, Vec<u32>)>,
++    thread: String,
++    frames: Vec<Frame>,
++    memories: Vec<(u64, Option<u64>)>,
++    globals: Vec<(wasmparser::GlobalType, Operator<'static>)>,
++    data: Vec<(u32, Vec<u8>)>,
++}
++
++#[derive(Debug)]
++struct Frame {
++    instance: u32,
++    func: u32,
++    locals: Vec<CoreDumpValue>,
++}
++
++fn const_op(expr: ConstExpr) -> Operator<'static> {
++    let mut reader = expr.get_operators_reader();
++    let op = match reader.read().unwrap() {
++        Operator::I32Const { value } => Operator::I32Const { value },
++        Operator::I64Const { value } => Operator::I64Const { value },
++        Operator::F32Const { value } => Operator::F32Const { value },
++        Operator::F64Const { value } => Operator::F64Const { value },
++        op => panic!("unexpected const operator: {op:?}"),
++    };
++    assert!(matches!(reader.read().unwrap(), Operator::End));
++    op
++}
++
++fn decode(bytes: &[u8]) -> DecodedCoreDump {
++    wasmparser::Validator::new()
++        .validate_all(bytes)
++        .expect("coredump must be a valid Wasm binary");
++    let mut decoded = DecodedCoreDump::default();
++    let mut seen = Vec::new();
++    for payload in Parser::new(0).parse_all(bytes) {
++        match payload.unwrap() {
++            Payload::CustomSection(section) => {
++                let reader = BinaryReader::new(section.data(), 0);
++                seen.push(section.name().to_string());
++                match section.name() {
++                    "core" => {
++                        decoded.executable = CoreDumpSection::new(reader).unwrap().name.into();
++                    }
++                    "coremodules" => {
++                        let modules = CoreDumpModulesSection::new(reader).unwrap();
++                        decoded.modules = modules.modules.iter().map(|m| m.to_string()).collect();
++                    }
++                    "coreinstances" => {
++                        let instances = CoreDumpInstancesSection::new(reader).unwrap();
++                        decoded.instances = instances
++                            .instances
++                            .into_iter()
++                            .map(|i| (i.module_index, i.memories, i.globals))
++                            .collect();
++                    }
++                    "corestack" => {
++                        let stack = CoreDumpStackSection::new(reader).unwrap();
++                        decoded.thread = stack.name.into();
++                        decoded.frames = stack
++                            .frames
++                            .into_iter()
++                            .map(|f| {
++                                assert_eq!(f.codeoffset, 0);
++                                assert!(f.stack.is_empty());
++                                Frame {
++                                    instance: f.instanceidx,
++                                    func: f.funcidx,
++                                    locals: f.locals,
++                                }
++                            })
++                            .collect();
++                    }
++                    name => panic!("unexpected custom section: {name}"),
++                }
++            }
++            Payload::MemorySection(reader) => {
++                for memory in reader {
++                    let memory = memory.unwrap();
++                    decoded.memories.push((memory.initial, memory.maximum));
++                }
++            }
++            Payload::GlobalSection(reader) => {
++                for global in reader {
++                    let global = global.unwrap();
++                    decoded
++                        .globals
++                        .push((global.ty, const_op(global.init_expr)));
++                }
++            }
++            Payload::DataSection(reader) => {
++                for data in reader {
++                    let data = data.unwrap();
++                    let DataKind::Active {
++                        memory_index,
++                        offset_expr,
++                    } = data.kind
++                    else {
++                        panic!("expected active data segment")
++                    };
++                    assert!(matches!(
++                        const_op(offset_expr),
++                        Operator::I32Const { value: 0 }
++                    ));
++                    decoded.data.push((memory_index, data.data.to_vec()));
++                }
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(seen, ["core", "coremodules", "coreinstances", "corestack"]);
++    decoded
++}
++
++fn setup(generate_coredump: bool) -> (Store<()>, Linker<()>) {
++    let mut config = Config::default();
++    config
++        .generate_coredump(generate_coredump)
++        .coredump_executable_name("my-executable");
++    let engine = Engine::new(&config);
++    let store = Store::new(&engine, ());
++    let linker = Linker::new(&engine);
++    (store, linker)
++}
++
++const TRAPPING_WAT: &str = r#"
++    (module $my_module
++        (import "env" "host" (func $host))
++        (memory 1 2)
++        (global $g0 (mut i32) (i32.const 0))
++        (global $g1 i64 (i64.const -5))
++        (data (i32.const 8) "\01\02\03\04")
++        (func $trap (param i32 f32) (local i64 f64)
++            (local.set 2 (i64.const -42))
++            (local.set 3 (f64.const 2.5))
++            (global.set $g0 (i32.const 1234))
++            (i32.store (i32.const 16) (i32.const 0xABCD))
++            (unreachable)
++        )
++        (func $middle (param i32) (result i32) (local i32)
++            (local.set 1 (i32.add (local.get 0) (i32.const 1)))
++            (call $trap (local.get 1) (f32.const 1.5))
++            (i32.const 0)
++        )
++        (func (export "run") (param i32) (result i32)
++            (call $middle (local.get 0))
++        )
++    )
++"#;
++
++fn run_trapping(generate_coredump: bool) -> Error {
++    let (mut store, mut linker) = setup(generate_coredump);
++    linker.func_wrap("env", "host", || {}).unwrap();
++    let module = Module::new(store.engine(), TRAPPING_WAT).unwrap();
++    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let run = instance.get_typed_func::<i32, i32>(&store, "run").unwrap();
++    run.call(&mut store, 41).unwrap_err()
++}
++
++#[test]
++fn no_coredump_when_disabled() {
++    let error = run_trapping(false);
++    assert_eq!(error.as_trap_code(), Some(TrapCode::UnreachableCodeReached));
++    assert!(error.coredump().is_none());
++}
++
++#[test]
++fn default_executable_name_is_empty() {
++    let mut config = Config::default();
++    config.generate_coredump(true);
++    let engine = Engine::new(&config);
++    let mut store = Store::new(&engine, ());
++    let module = Module::new(&engine, "(module (func (export \"f\") (unreachable)))").unwrap();
++    let instance = Linker::new(&engine)
++        .instantiate_and_start(&mut store, &module)
++        .unwrap();
++    let f = instance.get_typed_func::<(), ()>(&store, "f").unwrap();
++    let error = f.call(&mut store, ()).unwrap_err();
++    let decoded = decode(error.coredump().unwrap());
++    assert_eq!(decoded.executable, "");
++    assert_eq!(decoded.frames.len(), 1);
++    assert_eq!(decoded.frames[0].func, 0);
++    assert!(decoded.frames[0].locals.is_empty());
++}
++
++fn assert_locals(locals: &[CoreDumpValue], expected: &[CoreDumpValue]) {
++    assert_eq!(locals.len(), expected.len(), "{locals:?} != {expected:?}");
++    for (local, expected) in locals.iter().zip(expected) {
++        let eq = match (local, expected) {
++            (CoreDumpValue::Missing, CoreDumpValue::Missing) => true,
++            (CoreDumpValue::I32(a), CoreDumpValue::I32(b)) => a == b,
++            (CoreDumpValue::I64(a), CoreDumpValue::I64(b)) => a == b,
++            (CoreDumpValue::F32(a), CoreDumpValue::F32(b)) => a.to_bits() == b.to_bits(),
++            (CoreDumpValue::F64(a), CoreDumpValue::F64(b)) => a.to_bits() == b.to_bits(),
++            _ => false,
++        };
++        assert!(eq, "{locals:?} != {expected:?}");
++    }
++}
++
++#[test]
++fn coredump_on_wasm_trap() {
++    let error = run_trapping(true);
++    assert_eq!(error.as_trap_code(), Some(TrapCode::UnreachableCodeReached));
++    let decoded = decode(error.coredump().unwrap());
++    assert_eq!(decoded.executable, "my-executable");
++    assert_eq!(decoded.modules, ["my_module"]);
++    assert_eq!(decoded.instances, [(0, vec![0], vec![0, 1])]);
++    assert_eq!(decoded.thread, "main");
++    // Frames are ordered youngest to oldest and use module function indices.
++    let funcs: Vec<_> = decoded.frames.iter().map(|f| f.func).collect();
++    assert_eq!(funcs, [1, 2, 3]);
++    assert!(decoded.frames.iter().all(|f| f.instance == 0));
++    assert_locals(
++        &decoded.frames[0].locals,
++        &[
++            CoreDumpValue::I32(42),
++            CoreDumpValue::F32(1.5),
++            CoreDumpValue::I64(-42),
++            CoreDumpValue::F64(2.5),
++        ],
++    );
++    assert_locals(
++        &decoded.frames[1].locals,
++        &[CoreDumpValue::I32(41), CoreDumpValue::I32(42)],
++    );
++    assert_locals(&decoded.frames[2].locals, &[CoreDumpValue::I32(41)]);
++    // Memories, globals and data.
++    assert_eq!(decoded.memories, [(1, Some(2))]);
++    assert_eq!(decoded.globals.len(), 2);
++    assert!(decoded.globals[0].0.mutable);
++    assert!(matches!(
++        decoded.globals[0].1,
++        Operator::I32Const { value: 1234 }
++    ));
++    assert!(!decoded.globals[1].0.mutable);
++    assert!(matches!(
++        decoded.globals[1].1,
++        Operator::I64Const { value: -5 }
++    ));
++    assert_eq!(decoded.data.len(), 1);
++    let (memory_index, data) = &decoded.data[0];
++    assert_eq!(*memory_index, 0);
++    assert_eq!(data.len(), 65536);
++    assert_eq!(&data[8..12], &[1, 2, 3, 4]);
++    assert_eq!(&data[16..20], &0xABCD_u32.to_le_bytes());
++}
++
++#[test]
++fn no_coredump_for_host_errors() {
++    let (mut store, mut linker) = setup(true);
++    linker
++        .func_wrap("env", "host", || -> Result<(), Error> {
++            Err(Error::new("host error"))
++        })
++        .unwrap();
++    let wasm = r#"
++        (module
++            (import "env" "host" (func $host))
++            (func (export "run") (call $host))
++        )
++    "#;
++    let module = Module::new(store.engine(), wasm).unwrap();
++    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let run = instance.get_typed_func::<(), ()>(&store, "run").unwrap();
++    let error = run.call(&mut store, ()).unwrap_err();
++    assert!(error.coredump().is_none());
++}
++
++#[test]
++fn coredump_includes_frames_of_all_wasm_levels() {
++    let (mut store, mut linker) = setup(true);
++    let host = Func::wrap(
++        &mut store,
++        |mut caller: Caller<()>, input: i32| -> Result<i32, Error> {
++            let inner = caller
++                .get_export("inner")
++                .and_then(Extern::into_func)
++                .unwrap()
++                .typed::<i32, i32>(&caller)
++                .unwrap();
++            inner.call(&mut caller, input * 2)
++        },
++    );
++    linker.define("env", "host", host).unwrap();
++    let wasm = r#"
++        (module
++            (import "env" "host" (func $host (param i32) (result i32)))
++            (func $outer (export "outer") (param i32) (result i32)
++                (call $host (i32.add (local.get 0) (i32.const 1)))
++            )
++            (func $inner (export "inner") (param i32) (result i32)
++                (i32.div_s (local.get 0) (i32.const 0))
++            )
++        )
++    "#;
++    let module = Module::new(store.engine(), wasm).unwrap();
++    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let outer = instance
++        .get_typed_func::<i32, i32>(&store, "outer")
++        .unwrap();
++    let error = outer.call(&mut store, 10).unwrap_err();
++    assert_eq!(error.as_trap_code(), Some(TrapCode::IntegerDivisionByZero));
++    let decoded = decode(error.coredump().unwrap());
++    let funcs: Vec<_> = decoded.frames.iter().map(|f| f.func).collect();
++    assert_eq!(funcs, [2, 1]);
++    assert_eq!(decoded.instances.len(), 1);
++    assert_locals(&decoded.frames[0].locals, &[CoreDumpValue::I32(22)]);
++    assert_locals(&decoded.frames[1].locals, &[CoreDumpValue::I32(10)]);
++}
++
++#[test]
++fn coredump_with_multiple_instances() {
++    let (mut store, mut linker) = setup(true);
++    let callee = r#"
++        (module $callee
++            (memory (export "mem") 1)
++            (global (export "g") i32 (i32.const 7))
++            (func (export "boom") (param i64)
++                (unreachable)
++            )
++        )
++    "#;
++    let module = Module::new(store.engine(), callee).unwrap();
++    let callee = linker.instantiate_and_start(&mut store, &module).unwrap();
++    linker.instance(&mut store, "callee", callee).unwrap();
++    let caller = r#"
++        (module $caller
++            (import "callee" "boom" (func $boom (param i64)))
++            (import "callee" "mem" (memory 1))
++            (global (mut f32) (f32.const 0.5))
++            (func (export "run")
++                (call $boom (i64.const 99))
++            )
++        )
++    "#;
++    let module = Module::new(store.engine(), caller).unwrap();
++    let caller = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let run = caller.get_typed_func::<(), ()>(&store, "run").unwrap();
++    let error = run.call(&mut store, ()).unwrap_err();
++    let decoded = decode(error.coredump().unwrap());
++    assert_eq!(decoded.modules, ["callee", "caller"]);
++    // The shared memory must only be recorded once.
++    assert_eq!(decoded.memories.len(), 1);
++    assert_eq!(
++        decoded.instances,
++        [(0, vec![0], vec![0]), (1, vec![0], vec![1])]
++    );
++    assert_eq!(decoded.frames.len(), 2);
++    assert_eq!((decoded.frames[0].instance, decoded.frames[0].func), (0, 0));
++    assert_eq!((decoded.frames[1].instance, decoded.frames[1].func), (1, 1));
++    assert_locals(&decoded.frames[0].locals, &[CoreDumpValue::I64(99)]);
++}
++
++#[test]
++fn coredump_on_resumable_call_trap() {
++    let (mut store, linker) = setup(true);
++    let module = Module::new(
++        store.engine(),
++        "(module (func (export \"f\") (param i32) (unreachable)))",
++    )
++    .unwrap();
++    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let f = instance.get_typed_func::<i32, ()>(&store, "f").unwrap();
++    let Err(error) = f.call_resumable(&mut store, 5) else {
++        panic!("expected an error")
++    };
++    let decoded = decode(error.coredump().unwrap());
++    assert_eq!(decoded.frames.len(), 1);
++    assert_locals(&decoded.frames[0].locals, &[CoreDumpValue::I32(5)]);
++}
++
++#[test]
++fn coredump_with_eager_compilation_and_tail_calls() {
++    let mut config = Config::default();
++    config
++        .generate_coredump(true)
++        .compilation_mode(wasmi::CompilationMode::Eager);
++    let engine = Engine::new(&config);
++    let mut store = Store::new(&engine, ());
++    let wasm = r#"
++        (module
++            (func $callee (param i64 i32)
++                (unreachable)
++            )
++            (func $tail (param i32)
++                (return_call $callee (i64.const 7) (local.get 0))
++            )
++            (func (export "run")
++                (call $tail (i32.const -3))
++            )
++        )
++    "#;
++    let module = Module::new(&engine, wasm).unwrap();
++    let instance = Linker::new(&engine)
++        .instantiate_and_start(&mut store, &module)
++        .unwrap();
++    let run = instance.get_typed_func::<(), ()>(&store, "run").unwrap();
++    let error = run.call(&mut store, ()).unwrap_err();
++    let decoded = decode(error.coredump().unwrap());
++    // Note: the frame of `$tail` was replaced by the tail call.
++    let funcs: Vec<_> = decoded.frames.iter().map(|f| f.func).collect();
++    assert_eq!(funcs, [0, 2]);
++    assert_locals(
++        &decoded.frames[0].locals,
++        &[CoreDumpValue::I64(7), CoreDumpValue::I32(-3)],
++    );
++}
++
++#[test]
++fn coredump_on_stack_overflow() {
++    let (mut store, linker) = setup(true);
++    let wasm = r#"
++        (module
++            (func $recurse (export "recurse") (param i32)
++                (call $recurse (i32.add (local.get 0) (i32.const 1)))
++            )
++        )
++    "#;
++    let module = Module::new(store.engine(), wasm).unwrap();
++    let instance = linker.instantiate_and_start(&mut store, &module).unwrap();
++    let recurse = instance
++        .get_typed_func::<i32, ()>(&store, "recurse")
++        .unwrap();
++    let error = recurse.call(&mut store, 0).unwrap_err();
++    assert_eq!(error.as_trap_code(), Some(TrapCode::StackOverflow));
++    let decoded = decode(error.coredump().unwrap());
++    assert!(decoded.frames.len() > 1);
++    assert!(decoded.frames.iter().all(|f| f.func == 0));
++    let len = decoded.frames.len() as i32;
++    for (n, frame) in decoded.frames.iter().enumerate() {
++        assert_locals(&frame.locals, &[CoreDumpValue::I32(len - 1 - n as i32)]);
++    }
++}
+diff --git a/crates/wasmi/tests/integration/mod.rs b/crates/wasmi/tests/integration/mod.rs
+index 1084ae94..3a527d5a 100644
+--- a/crates/wasmi/tests/integration/mod.rs
++++ b/crates/wasmi/tests/integration/mod.rs
+@@ -1,5 +1,6 @@
+ mod call_hook;
+ mod call_host_via_engine;
++mod coredump;
+ mod fuel_consumption;
+ mod fuel_metering;
+ mod func;

@@ -1,0 +1,3372 @@
+diff --git a/ast/ast.go b/ast/ast.go
+index c19e0aff..0a730079 100644
+--- a/ast/ast.go
++++ b/ast/ast.go
+@@ -812,6 +812,7 @@ type Func struct {
+ 	expression
+ 	*Position
+ 	Ident    *Identifier // name, nil for function literals.
++	Recv     *Parameter  // receiver, nil if it is not a method declaration.
+ 	Type     *FuncType   // type.
+ 	Body     *Block      // body.
+ 	DistFree bool        // reports whether it is distraction free.
+@@ -821,7 +822,7 @@ type Func struct {
+ 
+ // NewFunc returns a new [Func] node.
+ func NewFunc(pos *Position, name *Identifier, typ *FuncType, body *Block, distFree bool, format Format) *Func {
+-	return &Func{expression{}, pos, name, typ, body, distFree, nil, format}
++	return &Func{expression{}, pos, name, nil, typ, body, distFree, nil, format}
+ }
+ 
+ // String returns the string representation of n.
+@@ -832,6 +833,9 @@ func (n *Func) String() string {
+ 	if n.Ident == nil {
+ 		return "func literal"
+ 	}
++	if n.Recv != nil {
++		return "method declaration"
++	}
+ 	return "func declaration"
+ }
+ 
+diff --git a/ast/astutil/clone.go b/ast/astutil/clone.go
+index 827bc6c9..9d65571b 100644
+--- a/ast/astutil/clone.go
++++ b/ast/astutil/clone.go
+@@ -142,7 +142,9 @@ func CloneNode(node ast.Node) ast.Node {
+ 			ident = ast.NewIdentifier(ClonePosition(n.Ident.Position), n.Ident.Name)
+ 		}
+ 		typ := CloneExpression(n.Type).(*ast.FuncType)
+-		return ast.NewFunc(ClonePosition(n.Position), ident, typ, CloneNode(n.Body).(*ast.Block), n.DistFree, n.Format)
++		fn := ast.NewFunc(ClonePosition(n.Position), ident, typ, CloneNode(n.Body).(*ast.Block), n.DistFree, n.Format)
++		fn.Recv = cloneParameter(n.Recv)
++		return fn
+ 
+ 	case *ast.Go:
+ 		return ast.NewGo(ClonePosition(n.Position), CloneExpression(n.Call))
+@@ -400,7 +402,9 @@ func CloneExpression(expr ast.Expression) ast.Expression {
+ 			ident = ast.NewIdentifier(ClonePosition(e.Ident.Position), e.Ident.Name)
+ 		}
+ 		typ := CloneExpression(e.Type).(*ast.FuncType)
+-		expr2 = ast.NewFunc(ClonePosition(e.Position), ident, typ, CloneNode(e.Body).(*ast.Block), false, e.Format)
++		fn := ast.NewFunc(ClonePosition(e.Position), ident, typ, CloneNode(e.Body).(*ast.Block), false, e.Format)
++		fn.Recv = cloneParameter(e.Recv)
++		expr2 = fn
+ 
+ 	case *ast.FuncType:
+ 		var parameters []*ast.Parameter
+@@ -475,3 +479,15 @@ func CloneExpression(expr ast.Expression) ast.Expression {
+ func ClonePosition(pos *ast.Position) *ast.Position {
+ 	return &ast.Position{Line: pos.Line, Column: pos.Column, Start: pos.Start, End: pos.End}
+ }
++
++// cloneParameter returns a clone of the parameter p, or nil if p is nil.
++func cloneParameter(p *ast.Parameter) *ast.Parameter {
++	if p == nil {
++		return nil
++	}
++	var ident *ast.Identifier
++	if p.Ident != nil {
++		ident = ast.NewIdentifier(ClonePosition(p.Ident.Position), p.Ident.Name)
++	}
++	return &ast.Parameter{Ident: ident, Type: CloneExpression(p.Type)}
++}
+diff --git a/ast/astutil/walk.go b/ast/astutil/walk.go
+index c80588ab..4887cbf0 100644
+--- a/ast/astutil/walk.go
++++ b/ast/astutil/walk.go
+@@ -147,6 +147,9 @@ func Walk(v Visitor, node ast.Node) {
+ 		}
+ 
+ 	case *ast.Func:
++		if n.Recv != nil {
++			Walk(v, n.Recv.Type)
++		}
+ 		for _, child := range n.Body.Nodes {
+ 			Walk(v, child)
+ 		}
+diff --git a/internal/compiler/checker_dependencies.go b/internal/compiler/checker_dependencies.go
+index 3ea48893..9e0745e9 100644
+--- a/internal/compiler/checker_dependencies.go
++++ b/internal/compiler/checker_dependencies.go
+@@ -151,7 +151,11 @@ func analyzeTree(pkg *ast.Package) packageDeclsDeps {
+ 		case *ast.Const:
+ 			d.analyzeGlobalConst(n)
+ 		case *ast.Func:
+-			d.analyzeGlobalFunc(n)
++			// Methods are not package-level names, so they cannot be
++			// referenced by other package-level declarations by name.
++			if n.Recv == nil {
++				d.analyzeGlobalFunc(n)
++			}
+ 		case *ast.TypeDeclaration:
+ 			d.analyzeGlobalTypeDeclaration(n)
+ 		}
+diff --git a/internal/compiler/checker_expressions.go b/internal/compiler/checker_expressions.go
+index acaea48d..94d70d30 100644
+--- a/internal/compiler/checker_expressions.go
++++ b/internal/compiler/checker_expressions.go
+@@ -740,12 +740,18 @@ func (tc *typechecker) typeof(expr ast.Expression, typeExpected bool) *typeInfo
+ 		}
+ 		if t.IsType() {
+ 			// Method expression.
++			if me, ok := tc.checkScriggoMethodExpression(t, expr); ok {
++				return me
++			}
+ 			return tc.checkMethodExpression(t, expr)
+ 		}
+ 		if expr.Ident == "_" {
+ 			panic(tc.errorf(expr, "cannot refer to blank field or method"))
+ 		}
+ 		// Method value.
++		if mv, ok := tc.checkScriggoMethodValue(t, expr); ok {
++			return mv
++		}
+ 		if mv, ok := tc.checkMethodValue(t, expr); ok {
+ 			return mv
+ 		}
+@@ -1605,6 +1611,8 @@ func (tc *typechecker) checkCallExpression(expr *ast.Call) []*typeInfo {
+ 		t.MethodType = methodCallConcrete
+ 	case methodValueInterface:
+ 		t.MethodType = methodCallInterface
++	case methodValueScriggo:
++		t.MethodType = methodCallScriggo
+ 	}
+ 
+ 	if t.Nil() {
+diff --git a/internal/compiler/checker_methods.go b/internal/compiler/checker_methods.go
+new file mode 100644
+index 00000000..455ba7fc
+--- /dev/null
++++ b/internal/compiler/checker_methods.go
+@@ -0,0 +1,459 @@
++// Copyright 2026 The Scriggo Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package compiler
++
++import (
++	"reflect"
++	"strconv"
++
++	"github.com/open2b/scriggo/ast"
++	"github.com/open2b/scriggo/internal/compiler/types"
++)
++
++// methodDecl holds information about a method declared in Scriggo. It is
++// stored in the Decl field of a types.Method.
++type methodDecl struct {
++	fn   *ast.Func // declaration, transformed into a function declaration.
++	pkg  string    // path of the package in which the method is declared.
++	name string    // name of the function, as "T.M" or "(*T).M".
++}
++
++// scriggoMethod holds the information about a method value, call or
++// expression on a method declared in Scriggo. It is stored in the value field
++// of the type info of the selector.
++type scriggoMethod struct {
++	method *types.Method
++
++	// wrapper, if not nil, is a function literal that must be emitted in place
++	// of the method expression. It is used for method expressions as
++	// (*T).M where M has a value receiver.
++	wrapper *ast.Func
++}
++
++// methodDeclOf returns the declaration information of the method m.
++func methodDeclOf(m *types.Method) *methodDecl {
++	return m.Decl.(*methodDecl)
++}
++
++// declareMethods checks the receivers of the method declarations of the
++// package pkg, transforms each method declaration into a function declaration
++// with the receiver as first parameter and adds the methods to the method
++// sets of the receiver base types.
++//
++// localTypes contains the types defined in the package pkg.
++func (tc *typechecker) declareMethods(pkg *ast.Package, localTypes map[reflect.Type]bool) {
++
++	for _, d := range pkg.Declarations {
++		f, ok := d.(*ast.Func)
++		if !ok || f.Recv == nil {
++			continue
++		}
++
++		if f.Body == nil {
++			panic(tc.errorf(f.Ident.Pos(), "missing function body"))
++		}
++
++		// Check the receiver type.
++		recv := f.Recv
++		baseExpr := recv.Type
++		isPtr := false
++		if op, ok := baseExpr.(*ast.UnaryOperator); ok && op.Op == ast.OperatorPointer {
++			baseExpr = op.Expr
++			isPtr = true
++		}
++		var base reflect.Type
++		switch expr := baseExpr.(type) {
++		case *ast.Identifier:
++			ti, _, ok := tc.scopes.Lookup(expr.Name)
++			if !ok {
++				panic(tc.errorf(expr, "undefined: %s", expr.Name))
++			}
++			if !ti.IsType() {
++				panic(tc.errorf(expr, "%s is not a type", expr.Name))
++			}
++			tc.scopes.Use(expr.Name)
++			tc.compilation.typeInfos[expr] = ti
++			base = ti.Type
++			if !localTypes[base] {
++				panic(tc.errorf(expr, "cannot define new methods on non-local type %s", base))
++			}
++		case *ast.Selector:
++			ti := tc.checkType(expr)
++			panic(tc.errorf(expr, "cannot define new methods on non-local type %s", ti.Type))
++		default:
++			ti := tc.checkType(baseExpr)
++			if ti.Type.Kind() == reflect.Ptr {
++				panic(tc.errorf(recv.Type, "invalid receiver type %s", tc.checkType(recv.Type).Type))
++			}
++			panic(tc.errorf(recv.Type, "invalid receiver type %s", ti.Type))
++		}
++		if k := base.Kind(); k == reflect.Ptr || k == reflect.Interface {
++			panic(tc.errorf(recv.Type, "invalid receiver type %s (pointer or interface type)", base))
++		}
++		recvType := base
++		if isPtr {
++			recvType = tc.types.PointerTo(base)
++		}
++		tc.compilation.typeInfos[recv.Type] = &typeInfo{Type: recvType, Properties: propertyIsType}
++
++		tc.addMethod(f, base, isPtr)
++	}
++
++	// Add the promoted methods of the defined struct types.
++	promoted := map[reflect.Type]bool{}
++	for _, d := range pkg.Declarations {
++		if td, ok := d.(*ast.TypeDeclaration); ok && !td.IsAliasDeclaration && !isBlankIdentifier(td.Ident) {
++			if ti, ok := tc.scopes.FilePackage(td.Ident.Name); ok && localTypes[ti.Type] {
++				tc.addPromotedMethods(pkg, ti.Type, td.Ident.Pos(), localTypes, promoted)
++			}
++		}
++	}
++
++}
++
++// addMethod transforms the method declaration f into a function declaration
++// with the receiver as first parameter and adds the method to the method set
++// of the type base. isPtr reports whether the method has a pointer receiver.
++// The type info of the receiver type expression must have already been set.
++func (tc *typechecker) addMethod(f *ast.Func, base reflect.Type, isPtr bool) {
++
++	recv := f.Recv
++	name := f.Ident.Name
++
++	// Transform the method declaration into a function declaration with the
++	// receiver as first parameter.
++	params := f.Type.Parameters
++	recvParam := ast.NewParameter(recv.Ident, recv.Type)
++	named := len(params) > 0 && params[0].Ident != nil
++	if recvParam.Ident == nil && named {
++		recvParam.Ident = ast.NewIdentifier(recv.Type.Pos(), "_")
++	} else if recvParam.Ident != nil && len(params) > 0 && !named {
++		for _, p := range params {
++			p.Ident = ast.NewIdentifier(p.Type.Pos(), "_")
++		}
++	}
++	f.Type.Parameters = append([]*ast.Parameter{recvParam}, params...)
++	funcType := tc.checkType(f.Type).Type
++
++	if isBlankIdentifier(f.Ident) {
++		// Blank methods are type checked but not added to the method set.
++		return
++	}
++
++	// Check that the method name is not also the name of a field.
++	if base.Kind() == reflect.Struct {
++		for i := 0; i < base.NumField(); i++ {
++			if decodeFieldName(base.Field(i).Name) == name {
++				panic(tc.errorf(f.Ident, "field and method with the same name %s", name))
++			}
++		}
++	}
++
++	// Make the method type, without the receiver.
++	in := make([]reflect.Type, funcType.NumIn()-1)
++	for i := range in {
++		in[i] = funcType.In(i + 1)
++	}
++	out := make([]reflect.Type, funcType.NumOut())
++	for i := range out {
++		out[i] = funcType.Out(i)
++	}
++	methodType := tc.types.FuncOf(in, out, funcType.IsVariadic())
++
++	fnName := base.Name() + "." + name
++	if isPtr {
++		fnName = "(*" + base.Name() + ")." + name
++	}
++
++	m := &types.Method{
++		Name:    name,
++		Type:    methodType,
++		Func:    funcType,
++		PtrRecv: isPtr,
++		Decl:    &methodDecl{fn: f, pkg: tc.path, name: fnName},
++	}
++	if !types.AddMethod(base, m) {
++		prev, _ := types.LookupMethod(base, name)
++		prevPos := methodDeclOf(prev).fn.Ident.Pos()
++		panic(tc.errorf(f.Ident, "%s redeclared in this block\n\tprevious declaration at %s", fnName, prevPos))
++	}
++
++}
++
++// promotedMethod represents a method promoted from an embedded field.
++type promotedMethod struct {
++	method *types.Method
++	path   []string // names of the embedded fields to traverse.
++	ptr    bool     // reports whether the last embedded field is a pointer.
++}
++
++// addPromotedMethods adds to the method set of the defined struct type t the
++// methods promoted from its embedded fields, making a method declaration for
++// each of them. The method declarations are appended to the declarations of
++// pkg. done contains the types whose promoted methods have already been added.
++func (tc *typechecker) addPromotedMethods(pkg *ast.Package, t reflect.Type, pos *ast.Position, localTypes map[reflect.Type]bool, done map[reflect.Type]bool) {
++
++	if done[t] || t.Kind() != reflect.Struct {
++		return
++	}
++	done[t] = true
++
++	// Visit the struct type level by level, as described in the Go
++	// specification for selectors.
++	type embedded struct {
++		typ  reflect.Type // struct type at the current depth.
++		path []string
++	}
++	// The methods declared on t block the promotion of methods with the
++	// same name.
++	blocked := map[string]bool{}
++	pt := tc.types.PointerTo(t)
++	for i := 0; i < pt.NumMethod(); i++ {
++		blocked[pt.Method(i).Name] = true
++	}
++	var promoted []promotedMethod
++	level := []embedded{{typ: t}}
++	visited := map[reflect.Type]bool{t: true}
++	for len(level) > 0 {
++		var next []embedded
++		names := map[string]int{}              // count of fields and methods at this depth.
++		methods := map[string]promotedMethod{} // methods at this depth.
++		for _, e := range level {
++			for i := 0; i < e.typ.NumField(); i++ {
++				field := e.typ.Field(i)
++				name := decodeFieldName(field.Name)
++				names[name]++
++				if !field.Anonymous {
++					continue
++				}
++				ft := field.Type
++				isPtr := ft.Kind() == reflect.Ptr
++				if isPtr {
++					ft = ft.Elem()
++				}
++				path := append(append([]string{}, e.path...), name)
++				// The promoted methods of the embedded type must be added
++				// before the methods of the embedding type.
++				if localTypes[ft] {
++					tc.addPromotedMethods(pkg, ft, pos, localTypes, done)
++				}
++				if ft.Kind() != reflect.Interface {
++					pt := tc.types.PointerTo(ft)
++					for j := 0; j < pt.NumMethod(); j++ {
++						mn := pt.Method(j).Name
++						m, ok := types.LookupMethod(pt, mn)
++						if !ok {
++							continue
++						}
++						if !isExported(mn) && methodDeclOf(m).pkg != tc.path {
++							continue
++						}
++						names[mn]++
++						methods[mn] = promotedMethod{method: m, path: path, ptr: isPtr}
++					}
++				}
++				if ft.Kind() == reflect.Struct && !visited[ft] {
++					visited[ft] = true
++					next = append(next, embedded{typ: ft, path: path})
++				}
++			}
++		}
++		for name, n := range names {
++			if blocked[name] {
++				continue
++			}
++			blocked[name] = true
++			if n != 1 {
++				// Ambiguous selector at this depth.
++				continue
++			}
++			if m, ok := methods[name]; ok {
++				promoted = append(promoted, m)
++			}
++		}
++		level = next
++	}
++
++	// Sort the promoted methods by name, so that the declarations are added
++	// in a deterministic order.
++	for i := 1; i < len(promoted); i++ {
++		for j := i; j > 0 && promoted[j].method.Name < promoted[j-1].method.Name; j-- {
++			promoted[j], promoted[j-1] = promoted[j-1], promoted[j]
++		}
++	}
++
++	for _, pm := range promoted {
++		// A method with a pointer receiver promoted from a non-pointer
++		// embedded field is in the method set of *T but not of T.
++		isPtr := pm.method.PtrRecv && !pm.ptr
++		recvType := t
++		if isPtr {
++			recvType = tc.types.PointerTo(t)
++		}
++		f := tc.forwardingMethod(recvType, pm.method, pm.path, pos)
++		tc.addMethod(f, t, isPtr)
++		pkg.Declarations = append(pkg.Declarations, f)
++	}
++
++}
++
++// forwardingMethod returns a method declaration, with receiver of type recv,
++// that calls the method m of the embedded field identified by path.
++func (tc *typechecker) forwardingMethod(recv reflect.Type, m *types.Method, path []string, pos *ast.Position) *ast.Func {
++	var rcvr ast.Expression = ast.NewIdentifier(pos, "$recv")
++	for _, name := range path {
++		rcvr = ast.NewSelector(pos, rcvr, name)
++	}
++	params, result, call := tc.forwardingCall(m, rcvr, pos)
++	var stmt ast.Node = call
++	if m.Type.NumOut() > 0 {
++		stmt = ast.NewReturn(pos, []ast.Expression{call})
++	}
++	body := ast.NewBlock(pos, []ast.Node{stmt})
++	typ := ast.NewFuncType(pos, false, params, result, m.Type.IsVariadic())
++	f := ast.NewFunc(pos, ast.NewIdentifier(pos, m.Name), typ, body, false, ast.FormatText)
++	f.Recv = ast.NewParameter(ast.NewIdentifier(pos, "$recv"), tc.typePlaceholder(recv))
++	return f
++}
++
++// typePlaceholder returns a placeholder for the type t, to be used as type
++// expression.
++func (tc *typechecker) typePlaceholder(t reflect.Type) ast.Expression {
++	ph := ast.NewPlaceholder()
++	tc.compilation.typeInfos[ph] = &typeInfo{Type: t, Properties: propertyIsType}
++	return ph
++}
++
++// forwardingCall returns the parameters and the result parameters of a
++// function with the type of the method m, without the receiver, and a call
++// of the method m on rcvr passing the parameters as arguments.
++func (tc *typechecker) forwardingCall(m *types.Method, rcvr ast.Expression, pos *ast.Position) ([]*ast.Parameter, []*ast.Parameter, *ast.Call) {
++	mt := m.Type
++	variadic := mt.IsVariadic()
++	var params []*ast.Parameter
++	args := make([]ast.Expression, mt.NumIn())
++	for i := 0; i < mt.NumIn(); i++ {
++		t := mt.In(i)
++		if variadic && i == mt.NumIn()-1 {
++			t = t.Elem()
++		}
++		name := "$p" + strconv.Itoa(i)
++		params = append(params, ast.NewParameter(ast.NewIdentifier(pos, name), tc.typePlaceholder(t)))
++		args[i] = ast.NewIdentifier(pos, name)
++	}
++	var result []*ast.Parameter
++	for i := 0; i < mt.NumOut(); i++ {
++		result = append(result, ast.NewParameter(nil, tc.typePlaceholder(mt.Out(i))))
++	}
++	call := ast.NewCall(pos, ast.NewSelector(pos, rcvr, m.Name), args, variadic)
++	return params, result, call
++}
++
++// checkScriggoMethodValue checks a method value, or the method of a method
++// call, where the method is declared in Scriggo. If the type of t has no
++// Scriggo method with the name of the selector, it returns nil and false.
++func (tc *typechecker) checkScriggoMethodValue(t *typeInfo, expr *ast.Selector) (*typeInfo, bool) {
++
++	name := expr.Ident
++	m, ok := types.LookupMethod(t.Type, name)
++	if !ok {
++		// Return a different error message if the type is a pointer to a
++		// pointer to a type with the method.
++		if typ := t.Type; typ.Name() == "" && typ.Kind() == reflect.Ptr && typ.Elem().Name() == "" {
++			if _, ok := types.LookupMethod(typ.Elem(), name); ok {
++				panic(tc.errorf(expr, "calling method %s with receiver %s (type %s) requires explicit dereference",
++					name, expr.Expr, typ))
++			}
++		}
++		return nil, false
++	}
++	if !isExported(name) && methodDeclOf(m).pkg != tc.path {
++		panic(tc.errorf(expr, "%s undefined (cannot refer to unexported field or method %s)", expr, name))
++	}
++
++	isPtr := t.Type.Kind() == reflect.Ptr
++
++	switch {
++	case isPtr && !m.PtrRecv:
++		// Transform p.M into (*p).M.
++		elem := t.Type.Elem()
++		expr.Expr = ast.NewUnaryOperator(expr.Expr.Pos(), ast.OperatorPointer, expr.Expr)
++		tc.compilation.typeInfos[expr.Expr] = &typeInfo{Type: elem, Properties: propertyAddressable}
++	case !isPtr && m.PtrRecv:
++		if !t.Addressable() {
++			panic(tc.errorf(expr, "cannot call pointer method %s on %s", name, t.Type))
++		}
++		// Transform t.M into (&t).M.
++		if ident, ok := expr.Expr.(*ast.Identifier); ok {
++			if _, decl, ok := tc.scopes.LookupInFunc(ident.Name); ok {
++				tc.compilation.indirectVars[decl] = true
++			}
++		}
++		expr.Expr = ast.NewUnaryOperator(expr.Expr.Pos(), ast.OperatorAddress, expr.Expr)
++		tc.compilation.typeInfos[expr.Expr] = &typeInfo{Type: tc.types.PointerTo(t.Type)}
++	}
++
++	return &typeInfo{
++		Type:       m.Type,
++		value:      &scriggoMethod{method: m},
++		MethodType: methodValueScriggo,
++	}, true
++}
++
++// checkScriggoMethodExpression checks a method expression where the method is
++// declared in Scriggo. If the type t has no Scriggo method with the name of
++// the selector, it returns nil and false.
++func (tc *typechecker) checkScriggoMethodExpression(t *typeInfo, expr *ast.Selector) (*typeInfo, bool) {
++
++	name := expr.Ident
++	m, ok := types.LookupMethod(t.Type, name)
++	if !ok {
++		return nil, false
++	}
++	if !isExported(name) && methodDeclOf(m).pkg != tc.path {
++		panic(tc.errorf(expr, "%s undefined (cannot refer to unexported field or method %s)", expr, name))
++	}
++
++	isPtr := t.Type.Kind() == reflect.Ptr
++
++	if !isPtr && m.PtrRecv {
++		panic(tc.errorf(expr, "invalid method expression %s (needs pointer receiver: (*%s).%s)",
++			expr, expr.Expr, expr.Ident))
++	}
++
++	sm := &scriggoMethod{method: m}
++	typ := m.Func
++
++	if isPtr && !m.PtrRecv {
++		// (*T).M where M has a value receiver. Make a function literal as
++		//
++		//     func(r *T, p0 P0, p1 P1, ...) (R0, R1, ...) { return r.M(p0, p1, ...) }
++		//
++		sm.wrapper = tc.methodExpressionWrapper(t.Type, m, expr.Pos())
++		typ = tc.compilation.typeInfos[sm.wrapper].Type
++	}
++
++	return &typeInfo{
++		Type:       typ,
++		value:      sm,
++		MethodType: methodExprScriggo,
++	}, true
++}
++
++// methodExpressionWrapper returns a type checked function literal that calls
++// the method m with the receiver of type recv, passed as first argument.
++func (tc *typechecker) methodExpressionWrapper(recv reflect.Type, m *types.Method, pos *ast.Position) *ast.Func {
++	params, result, call := tc.forwardingCall(m, ast.NewIdentifier(pos, "$recv"), pos)
++	params = append([]*ast.Parameter{ast.NewParameter(ast.NewIdentifier(pos, "$recv"), tc.typePlaceholder(recv))}, params...)
++	var stmt ast.Node = call
++	if m.Type.NumOut() > 0 {
++		stmt = ast.NewReturn(pos, []ast.Expression{call})
++	}
++	body := ast.NewBlock(pos, []ast.Node{stmt})
++	typ := ast.NewFuncType(pos, false, params, result, m.Type.IsVariadic())
++	fn := ast.NewFunc(pos, nil, typ, body, false, ast.FormatText)
++	tc.checkExpr(fn)
++	return fn
++}
+diff --git a/internal/compiler/checker_package.go b/internal/compiler/checker_package.go
+index cafe95ea..671c6b7d 100644
+--- a/internal/compiler/checker_package.go
++++ b/internal/compiler/checker_package.go
+@@ -303,7 +303,7 @@ func sortDeclarations(pkg *ast.Package) error {
+ 				}
+ 			}
+ 			for _, f := range funcs {
+-				if f.Ident.Name == d.Name {
++				if f.Recv == nil && f.Ident.Name == d.Name {
+ 					newDs = append(newDs, d)
+ 				}
+ 			}
+@@ -444,7 +444,7 @@ varsLoop:
+ 					}
+ 				}
+ 				for _, f := range funcs {
+-					if dep.Name == f.Ident.Name {
++					if f.Recv == nil && dep.Name == f.Ident.Name {
+ 						// This dependency has been resolved: move
+ 						// on checking for next one.
+ 						found = true
+@@ -577,19 +577,31 @@ func checkPackage(compilation *compilation, pkg *ast.Package, path string, impor
+ 	}
+ 
+ 	// Second: check all type declarations.
++	localTypes := map[reflect.Type]bool{}
+ 	for _, d := range pkg.Declarations {
+ 		if td, ok := d.(*ast.TypeDeclaration); ok {
+ 			name, ti := tc.checkTypeDeclaration(td)
+ 			if ti != nil {
+ 				tc.assignScope(name, ti, td.Ident, nil)
++				if !td.IsAliasDeclaration {
++					localTypes[ti.Type] = true
++				}
+ 			}
+ 		}
+ 	}
+ 
++	// Third: check the method declarations and add the methods to the
++	// method sets of their types.
++	tc.declareMethods(pkg, localTypes)
++
+ 	// Defines functions in file/package block before checking all
+ 	// declarations.
+ 	for _, d := range pkg.Declarations {
+ 		if f, ok := d.(*ast.Func); ok {
++			if f.Recv != nil {
++				// Methods have already been declared.
++				continue
++			}
+ 			if f.Body == nil {
+ 				return tc.errorf(f.Ident.Pos(), "missing function body")
+ 			}
+diff --git a/internal/compiler/emitter.go b/internal/compiler/emitter.go
+index 9db1ced8..63d3af7d 100644
+--- a/internal/compiler/emitter.go
++++ b/internal/compiler/emitter.go
+@@ -165,6 +165,17 @@ func (em *emitter) emitPackage(pkg *ast.Package, extendingFile bool, path string
+ 		// their bodies: order of declaration doesn't matter at package level.
+ 		for _, dec := range pkg.Declarations {
+ 			if fun, ok := dec.(*ast.Func); ok {
++				if fun.Recv != nil {
++					// Create the functions of the methods, so that they are
++					// available for dynamic dispatch even if never referenced
++					// statically.
++					if m, ok := em.methodOf(fun); ok && m.Function == nil {
++						d := methodDeclOf(m)
++						m.Function = newFunction("main", d.name, m.Func, path, fun.Pos())
++						em.emitBoundMethod(m, path)
++					}
++					continue
++				}
+ 				var fn *runtime.Function
+ 				if emFn, ok := em.alreadyEmittedFuncs[fun]; ok {
+ 					fn = emFn
+@@ -256,7 +267,13 @@ func (em *emitter) emitPackage(pkg *ast.Package, extendingFile bool, path string
+ 				// Function has already been emitted, nothing to do.
+ 				continue
+ 			}
+-			if n.Ident.Name == "init" {
++			if n.Recv != nil {
++				m, ok := em.methodOf(n)
++				if !ok {
++					continue
++				}
++				fn = em.methodFunction(m)
++			} else if n.Ident.Name == "init" {
+ 				fn = inits[initToBuild]
+ 				initToBuild++
+ 			} else {
+@@ -267,7 +284,7 @@ func (em *emitter) emitPackage(pkg *ast.Package, extendingFile bool, path string
+ 			// If this is the main function, functions that initialize variables
+ 			// must be called before executing every other statement of the main
+ 			// function.
+-			if n.Ident.Name == "main" {
++			if n.Recv == nil && n.Ident.Name == "main" {
+ 				// First: initialize the package variables.
+ 				if initVarsFn != nil {
+ 					iv, _ := em.fnStore.availableScriggoFn(em.pkg, "$initvars")
+@@ -565,6 +582,36 @@ func (em *emitter) emitCallNode(call *ast.Call, goStmt bool, deferStmt bool, toF
+ 
+ 	funTi := em.ti(call.Func)
+ 
++	// Method call of a method declared in Scriggo and direct call of a method
++	// expression of a method declared in Scriggo.
++	if funTi.MethodType == methodCallScriggo || funTi.MethodType == methodExprScriggo && funTi.value.(*scriggoMethod).wrapper == nil {
++		m := funTi.value.(*scriggoMethod).method
++		fn := em.methodFunction(m)
++		fType := fn.Type
++		args := call.Args
++		opts := callOptions{callHasDots: call.IsVariadic}
++		if funTi.MethodType == methodCallScriggo {
++			fType = m.Type
++			args = append([]ast.Expression{call.Func.(*ast.Selector).Expr}, args...)
++			opts.receiverAsArg = true
++		}
++		stackShift := em.fb.currentStackShift()
++		regs, types := em.prepareCallParameters(fType, args, opts)
++		index := em.fnStore.scriggoFnIndex(fn)
++		if goStmt {
++			em.fb.emitGo()
++		}
++		if deferStmt {
++			args := stackDifference(em.fb.currentStackShift(), stackShift)
++			reg := em.fb.newRegister(reflect.Func)
++			em.fb.emitLoadFunc(false, index, reg)
++			em.fb.emitDefer(reg, runtime.NoVariadicArgs, stackShift, args, fn.Type)
++			return regs, types
++		}
++		em.fb.emitCallFunc(index, stackShift, call.Pos())
++		return regs, types
++	}
++
+ 	// Method call on a interface value.
+ 	if funTi.MethodType == methodCallInterface {
+ 		rcvrExpr := call.Func.(*ast.Selector).Expr
+@@ -591,7 +638,13 @@ func (em *emitter) emitCallNode(call *ast.Call, goStmt bool, deferStmt bool, toF
+ 			em.fb.emitGo()
+ 		}
+ 		if deferStmt {
+-			panic(internalError("not implemented"))
++			numVar := runtime.NoVariadicArgs
++			if funTi.Type.IsVariadic() && !call.IsVariadic {
++				numVar = len(call.Args) - (funTi.Type.NumIn() - 1)
++			}
++			args := stackDifference(em.fb.currentStackShift(), stackShift)
++			em.fb.emitDefer(method, int8(numVar), stackShift, args, funTi.Type)
++			return regs, types
+ 		}
+ 		em.fb.emitCallIndirect(method, 0, stackShift, call.Pos(), funTi.Type, toFormat)
+ 		return regs, types
+@@ -1182,3 +1235,75 @@ func (em *emitter) emitComplexOperation(exprType reflect.Type, expr1 ast.Express
+ 	em.changeRegister(false, ret, reg, exprType, dstType)
+ 	em.fb.exitScope()
+ }
++
++// methodOf returns the method declared by the method declaration fn.
++func (em *emitter) methodOf(fn *ast.Func) (*types.Method, bool) {
++	if isBlankIdentifier(fn.Ident) {
++		return nil, false
++	}
++	recv := em.typ(fn.Recv.Type)
++	m, ok := types.LookupMethod(recv, fn.Ident.Name)
++	if !ok || methodDeclOf(m).fn != fn {
++		return nil, false
++	}
++	return m, true
++}
++
++// methodFunction returns the function that implements the method m, creating
++// it if it does not exist yet.
++func (em *emitter) methodFunction(m *types.Method) *runtime.Function {
++	if m.Function == nil {
++		d := methodDeclOf(m)
++		m.Function = newFunction("main", d.name, m.Func, d.pkg, d.fn.Pos())
++		em.emitBoundMethod(m, d.pkg)
++	}
++	return m.Function
++}
++
++// emitBoundMethod emits the function m.Bound that calls the method m reading
++// the receiver from its first non-local variable.
++//
++// m.Function must have already been created.
++func (em *emitter) emitBoundMethod(m *types.Method, path string) {
++	d := methodDeclOf(m)
++	fn := newFunction("main", d.name+"-fm", m.Type, path, d.fn.Pos())
++	fn.VarRefs = []int16{}
++	fb := newBuilder(fn, path)
++	fb.enterScope()
++	mt := m.Type
++	kindOfIn := func(i int) reflect.Kind {
++		if mt.IsVariadic() && i == mt.NumIn()-1 {
++			return reflect.Slice
++		}
++		return mt.In(i).Kind()
++	}
++	// Reserve the registers for the parameters.
++	outs := make([]int8, mt.NumOut())
++	for i := range outs {
++		outs[i] = fb.newRegister(mt.Out(i).Kind())
++	}
++	ins := make([]int8, mt.NumIn())
++	for i := range ins {
++		ins[i] = fb.newRegister(kindOfIn(i))
++	}
++	// Call the method.
++	shift := fb.currentStackShift()
++	callOuts := make([]int8, mt.NumOut())
++	for i := range callOuts {
++		callOuts[i] = fb.newRegister(mt.Out(i).Kind())
++	}
++	recvKind := m.Func.In(0).Kind()
++	recv := fb.newRegister(recvKind)
++	fb.emitGetVar(0, recv, recvKind)
++	for i := range ins {
++		k := kindOfIn(i)
++		fb.emitMove(false, ins[i], fb.newRegister(k), k)
++	}
++	fb.emitCallFunc(fb.addFunction(m.Function), shift, nil)
++	for i := range outs {
++		fb.emitMove(false, callOuts[i], outs[i], mt.Out(i).Kind())
++	}
++	fb.exitScope()
++	fb.end()
++	m.Bound = fn
++}
+diff --git a/internal/compiler/emitter_assignment.go b/internal/compiler/emitter_assignment.go
+index b5835f58..c8a0f6f0 100644
+--- a/internal/compiler/emitter_assignment.go
++++ b/internal/compiler/emitter_assignment.go
+@@ -320,7 +320,7 @@ func (em *emitter) emitAssignmentOperation(addr address, rh ast.Expression) {
+ 		assignNonLocalSliceIndex:
+ 		em.fb.emitIndex(false, addr.op1, addr.op2, c, addrTyp, addr.pos, false)
+ 	case assignPtrIndirection:
+-		em.changeRegister(false, addr.op1, c, addrTyp, addrTyp)
++		em.changeRegister(false, -addr.op1, c, typ, typ)
+ 	case assignLocalStructSelector,
+ 		assignNonLocalStructSelector:
+ 		em.fb.emitField(addr.op1, addr.op2, c, typ.Kind())
+@@ -414,6 +414,12 @@ func (em *emitter) assignValuesToAddresses(addresses []address, values []ast.Exp
+ 			types[i] = em.typ(values[i])
+ 			regs[i] = em.fb.newRegister(types[i].Kind())
+ 			em.emitExprR(values[i], types[i], regs[i])
++			// Struct and array values may be references to the elements of
++			// the left side, as in 'a[i], a[j] = a[j], a[i]', so they are
++			// copied before any assignment takes place.
++			if k := types[i].Kind(); k == reflect.Struct || k == reflect.Array {
++				em.fb.emitMove(false, regs[i], regs[i], k)
++			}
+ 		}
+ 		for i, addr := range addresses {
+ 			addr.assign(ks[i], regs[i], types[i])
+diff --git a/internal/compiler/emitter_expressions.go b/internal/compiler/emitter_expressions.go
+index aa065de7..c0fe44bc 100644
+--- a/internal/compiler/emitter_expressions.go
++++ b/internal/compiler/emitter_expressions.go
+@@ -732,6 +732,55 @@ func (em *emitter) emitSelector(v *ast.Selector, reg int8, dstType reflect.Type)
+ 		return
+ 	}
+ 
++	// Method value of a method declared in Scriggo.
++	if ti.MethodType == methodValueScriggo {
++		if reg == 0 {
++			em.emitExpr(v.Expr, em.typ(v.Expr))
++			return
++		}
++		// The receiver is wrapped and stored in a general register so that
++		// the MethodValue instruction can bind it to the method.
++		typ := em.typ(v.Expr)
++		em.fb.enterStack()
++		rcvr := em.fb.newRegister(reflect.Interface)
++		src := em.emitExpr(v.Expr, typ)
++		em.fb.emitTypify(false, typ, src, rcvr)
++		s := em.fb.makeStringValue(v.Ident)
++		if canEmitDirectly(reflect.Func, dstType.Kind()) {
++			em.fb.emitMethodValue(s, rcvr, reg, v.Pos())
++		} else {
++			tmp := em.fb.newRegister(reflect.Func)
++			em.fb.emitMethodValue(s, rcvr, tmp, v.Pos())
++			em.changeRegister(false, tmp, reg, ti.Type, dstType)
++		}
++		em.fb.exitStack()
++		return
++	}
++
++	// Method expression of a method declared in Scriggo.
++	if ti.MethodType == methodExprScriggo {
++		if reg == 0 {
++			return
++		}
++		sm := ti.value.(*scriggoMethod)
++		if sm.wrapper != nil {
++			em.emitExprR(sm.wrapper, dstType, reg)
++			return
++		}
++		fn := em.methodFunction(sm.method)
++		index := em.fnStore.scriggoFnIndex(fn)
++		if canEmitDirectly(reflect.Func, dstType.Kind()) {
++			em.fb.emitLoadFunc(false, index, reg)
++		} else {
++			em.fb.enterStack()
++			tmp := em.fb.newRegister(reflect.Func)
++			em.fb.emitLoadFunc(false, index, tmp)
++			em.changeRegister(false, tmp, reg, ti.Type, dstType)
++			em.fb.exitStack()
++		}
++		return
++	}
++
+ 	// Method value on concrete and interface values.
+ 	if ti.MethodType == methodValueConcrete || ti.MethodType == methodValueInterface {
+ 		expr := v.Expr
+@@ -917,8 +966,19 @@ func (em *emitter) emitUnaryOp(expr *ast.UnaryOperator, reg int8, regType reflec
+ 		case *ast.Identifier:
+ 			if em.fb.declaredInFunc(operand.Name) {
+ 				r := em.fb.scopeLookup(operand.Name)
+-				em.fb.emitNew(em.types.PointerTo(exprType), reg)
+-				em.fb.emitMove(false, -r, reg, regType.Kind())
++				if regType.Kind() != reflect.Interface {
++					em.fb.emitNew(em.types.PointerTo(exprType), reg)
++					em.fb.emitMove(false, -r, reg, regType.Kind())
++					return
++				}
++				// The pointer must be typified before being stored in an
++				// interface register.
++				em.fb.enterStack()
++				tmp := em.fb.newRegister(reflect.Ptr)
++				em.fb.emitNew(em.types.PointerTo(exprType), tmp)
++				em.fb.emitMove(false, -r, tmp, reflect.Ptr)
++				em.changeRegister(false, tmp, reg, exprType, regType)
++				em.fb.exitStack()
+ 				return
+ 			}
+ 			// Address of a non-local variable.
+diff --git a/internal/compiler/emitter_statements.go b/internal/compiler/emitter_statements.go
+index cffea906..b1f59c07 100644
+--- a/internal/compiler/emitter_statements.go
++++ b/internal/compiler/emitter_statements.go
+@@ -522,6 +522,17 @@ func (em *emitter) emitAssignmentNode(node *ast.Assignment) {
+ 			panic(internalError("unexpected"))
+ 
+ 		case *ast.Index:
++			// If v is (*pa)[i], where pa is a pointer to an array, emit pa
++			// instead of *pa, so that the array is not copied and the element
++			// is assigned through the pointer.
++			if op, ok := v.Expr.(*ast.UnaryOperator); ok && op.Op == ast.OperatorPointer {
++				if ptrType := em.typ(op.Expr); ptrType.Kind() == reflect.Ptr && ptrType.Elem().Kind() == reflect.Array {
++					ptr := em.emitExpr(op.Expr, ptrType)
++					index := em.emitExpr(v.Index, intType)
++					addresses[i] = em.addressSliceIndex(ptr, index, ptrType.Elem(), pos, node.Type)
++					break
++				}
++			}
+ 			exprType := em.typ(v.Expr)
+ 			expr := em.emitExpr(v.Expr, exprType)
+ 			indexType := intType
+diff --git a/internal/compiler/parser_func.go b/internal/compiler/parser_func.go
+index b78740d0..d414e193 100644
+--- a/internal/compiler/parser_func.go
++++ b/internal/compiler/parser_func.go
+@@ -22,9 +22,29 @@ const (
+ func (p *parsing) parseFunc(tok token, kind funcKindToParse) (ast.Node, token) {
+ 	isMacro := tok.typ == tokenMacro
+ 	pos := tok.pos
++	// Parses the method receiver if present.
++	var recv *ast.Parameter
++	tok = p.next()
++	if kind == parseFuncDecl && !isMacro && tok.typ == tokenLeftParenthesis {
++		recvPos := tok.pos
++		var params []*ast.Parameter
++		var isVariadic bool
++		params, isVariadic, _, tok = p.parseFuncParameters(tok, false, false)
++		switch {
++		case len(params) == 0:
++			panic(syntaxError(recvPos, "method has no receiver"))
++		case len(params) > 1:
++			panic(syntaxError(recvPos, "method has multiple receivers"))
++		case isVariadic:
++			panic(syntaxError(recvPos, "invalid use of ..."))
++		}
++		recv = params[0]
++		if tok.typ != tokenIdentifier {
++			panic(syntaxError(tok.pos, "unexpected %s, expecting name", tok.txt))
++		}
++	}
+ 	// Parses the function name if present.
+ 	var ident *ast.Identifier
+-	tok = p.next()
+ 	if tok.typ == tokenIdentifier {
+ 		if kind&parseFuncDecl == 0 {
+ 			panic(syntaxError(tok.pos, "unexpected %s, expecting (", tok))
+@@ -32,11 +52,6 @@ func (p *parsing) parseFunc(tok token, kind funcKindToParse) (ast.Node, token) {
+ 		ident = ast.NewIdentifier(tok.pos, string(tok.txt))
+ 		tok = p.next()
+ 	} else if kind == parseFuncDecl {
+-		// This check could be avoided (the code panics anyway) but improves the
+-		// readability of the error message.
+-		if !isMacro && tok.typ == tokenLeftParenthesis {
+-			panic(syntaxError(tok.pos, "method declarations are not supported in this release of Scriggo"))
+-		}
+ 		// Node to parse must be a function declaration.
+ 		panic(syntaxError(tok.pos, "unexpected %s, expecting name", tok.txt))
+ 	}
+@@ -66,6 +81,7 @@ func (p *parsing) parseFunc(tok token, kind funcKindToParse) (ast.Node, token) {
+ 		return typ, tok
+ 	}
+ 	node := ast.NewFunc(pos, ident, typ, nil, false, ast.Format(tok.ctx))
++	node.Recv = recv
+ 	if !isMacro && tok.typ != tokenLeftBrace {
+ 		return node, tok
+ 	}
+diff --git a/internal/compiler/parser_method_test.go b/internal/compiler/parser_method_test.go
+new file mode 100644
+index 00000000..b14270ba
+--- /dev/null
++++ b/internal/compiler/parser_method_test.go
+@@ -0,0 +1,86 @@
++// Copyright 2026 The Scriggo Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package compiler
++
++import (
++	"testing"
++
++	"github.com/open2b/scriggo/ast"
++)
++
++func TestParseMethodDeclarations(t *testing.T) {
++	cases := []struct {
++		src      string
++		recvName string // empty if the receiver is unnamed.
++		recvType string
++		name     string
++	}{
++		{"func (t T) M() {}", "t", "T", "M"},
++		{"func (t *T) M() {}", "t", "*T", "M"},
++		{"func (T) M() {}", "", "T", "M"},
++		{"func (*T) M() {}", "", "*T", "M"},
++		{"func (_ T) M(a int) int { return a }", "_", "T", "M"},
++		{"func (t (T)) M() {}", "t", "T", "M"},
++		{"func (t *(T)) M() {}", "t", "*T", "M"},
++		{"func ((T),) M() {}", "", "T", "M"},
++	}
++	for _, cas := range cases {
++		t.Run(cas.src, func(t *testing.T) {
++			tree, err := parseSource([]byte(cas.src), true)
++			if err != nil {
++				t.Fatalf("unexpected error: %s", err)
++			}
++			if len(tree.Nodes) != 1 {
++				t.Fatalf("expected 1 node, got %d", len(tree.Nodes))
++			}
++			f, ok := tree.Nodes[0].(*ast.Func)
++			if !ok {
++				t.Fatalf("expected *ast.Func, got %T", tree.Nodes[0])
++			}
++			if f.Recv == nil {
++				t.Fatalf("expected a receiver, got nil")
++			}
++			if f.Ident == nil || f.Ident.Name != cas.name {
++				t.Fatalf("expected name %q, got %v", cas.name, f.Ident)
++			}
++			var recvName string
++			if f.Recv.Ident != nil {
++				recvName = f.Recv.Ident.Name
++			}
++			if recvName != cas.recvName {
++				t.Fatalf("expected receiver name %q, got %q", cas.recvName, recvName)
++			}
++			if typ := f.Recv.Type.String(); typ != cas.recvType {
++				t.Fatalf("expected receiver type %q, got %q", cas.recvType, typ)
++			}
++			if f.String() != "method declaration" {
++				t.Fatalf("expected string %q, got %q", "method declaration", f.String())
++			}
++		})
++	}
++}
++
++func TestParseMethodDeclarationErrors(t *testing.T) {
++	cases := []struct {
++		src string
++		err string
++	}{
++		{"func () M() {}", ":1:6: syntax error: method has no receiver"},
++		{"func (a, b T) M() {}", ":1:6: syntax error: method has multiple receivers"},
++		{"func (a ...T) M() {}", ":1:6: syntax error: invalid use of ..."},
++		{"func (t T) () {}", ":1:12: syntax error: unexpected (, expecting name"},
++	}
++	for _, cas := range cases {
++		t.Run(cas.src, func(t *testing.T) {
++			_, err := parseSource([]byte(cas.src), true)
++			if err == nil {
++				t.Fatalf("expected error %q, got no error", cas.err)
++			}
++			if err.Error() != cas.err {
++				t.Fatalf("expected error %q, got %q", cas.err, err.Error())
++			}
++		})
++	}
++}
+diff --git a/internal/compiler/parser_test.go b/internal/compiler/parser_test.go
+index e5177417..8885815a 100644
+--- a/internal/compiler/parser_test.go
++++ b/internal/compiler/parser_test.go
+@@ -2453,6 +2453,24 @@ func equals(n1, n2 ast.Node, p int) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		if (nn1.Recv == nil) != (nn2.Recv == nil) {
++			return fmt.Errorf("unexpected receiver %v, expecting %v", nn1.Recv, nn2.Recv)
++		}
++		if nn1.Recv != nil {
++			if (nn1.Recv.Ident == nil) != (nn2.Recv.Ident == nil) {
++				return fmt.Errorf("unexpected receiver %v, expecting %v", nn1.Recv, nn2.Recv)
++			}
++			if nn1.Recv.Ident != nil {
++				err = equals(nn1.Recv.Ident, nn2.Recv.Ident, p)
++				if err != nil {
++					return err
++				}
++			}
++			err = equals(nn1.Recv.Type, nn2.Recv.Type, p)
++			if err != nil {
++				return err
++			}
++		}
+ 		err = equals(nn1.Type, nn2.Type, p)
+ 		if err != nil {
+ 			return err
+diff --git a/internal/compiler/typeinfo.go b/internal/compiler/typeinfo.go
+index 1d5b6360..4f1c0ad3 100644
+--- a/internal/compiler/typeinfo.go
++++ b/internal/compiler/typeinfo.go
+@@ -54,6 +54,9 @@ const (
+ 	methodValueInterface                   // Method value on an interface receiver.
+ 	methodCallConcrete                     // Method call on concrete receiver.
+ 	methodCallInterface                    // Method call on interface receiver.
++	methodValueScriggo                     // Method value of a method declared in Scriggo.
++	methodCallScriggo                      // Method call of a method declared in Scriggo.
++	methodExprScriggo                      // Method expression of a method declared in Scriggo.
+ )
+ 
+ // Nil reports whether it is the predeclared nil.
+diff --git a/internal/compiler/types/defined.go b/internal/compiler/types/defined.go
+index 46733cca..64de3dcc 100644
+--- a/internal/compiler/types/defined.go
++++ b/internal/compiler/types/defined.go
+@@ -27,6 +27,9 @@ type definedType struct {
+ 	// represents are identical (every defined type, in Go, is different from
+ 	// every other type).
+ 	sign *byte
++
++	// methods holds the methods declared in Scriggo on the type.
++	methods *methodSet
+ }
+ 
+ // DefinedOf returns the defined type with the given name and underlying type.
+@@ -36,7 +39,7 @@ func (types *Types) DefinedOf(name string, underlyingType reflect.Type) reflect.
+ 	if name == "" {
+ 		panic(internalError("name cannot be empty"))
+ 	}
+-	return definedType{Type: underlyingType, name: name, sign: new(byte)}
++	return definedType{Type: underlyingType, name: name, sign: new(byte), methods: &methodSet{}}
+ }
+ 
+ func (x definedType) Name() string {
+@@ -55,11 +58,47 @@ func (x definedType) Implements(y reflect.Type) bool {
+ 	return Implements(x, y)
+ }
+ 
+-func (x definedType) MethodByName(string) (reflect.Method, bool) {
+-	// TODO.
++func (x definedType) Method(i int) reflect.Method {
++	if x.Type.Kind() == reflect.Interface {
++		return x.Type.Method(i)
++	}
++	return toReflectMethod(x.methods.methodsOf(false)[i], i)
++}
++
++func (x definedType) MethodByName(name string) (reflect.Method, bool) {
++	if x.Type.Kind() == reflect.Interface {
++		return x.Type.MethodByName(name)
++	}
++	for i, m := range x.methods.methodsOf(false) {
++		if m.Name == name {
++			return toReflectMethod(m, i), true
++		}
++	}
+ 	return reflect.Method{}, false
+ }
+ 
++func (x definedType) NumMethod() int {
++	if x.Type.Kind() == reflect.Interface {
++		return x.Type.NumMethod()
++	}
++	return len(x.methods.methodsOf(false))
++}
++
++// WrapWithMethods implements the interface runtime.ScriggoMethodType.
++func (x definedType) WrapWithMethods(v reflect.Value, call runtime.MethodCaller) reflect.Value {
++	return wrapWithMethods(x, v, call)
++}
++
++// WrapAs implements the interface runtime.ScriggoMethodType.
++func (x definedType) WrapAs(v reflect.Value, iface reflect.Type, call runtime.MethodCaller) (reflect.Value, bool) {
++	return wrapAs(x, v, iface, call)
++}
++
++// ScriggoMethod implements the interface runtime.ScriggoMethodType.
++func (x definedType) ScriggoMethod(name string) (*runtime.Function, bool, bool) {
++	return scriggoMethod(x, name)
++}
++
+ func (x definedType) String() string {
+ 	// For defined types the string representation is exactly the name of the
+ 	// type; the internal structure of the type is hidden.
+diff --git a/internal/compiler/types/methods.go b/internal/compiler/types/methods.go
+new file mode 100644
+index 00000000..724678f9
+--- /dev/null
++++ b/internal/compiler/types/methods.go
+@@ -0,0 +1,203 @@
++// Copyright 2026 The Scriggo Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package types
++
++import (
++	"reflect"
++	"sort"
++
++	"github.com/open2b/scriggo/internal/runtime"
++)
++
++// Method represents a method declared in Scriggo on a defined type.
++type Method struct {
++	// Name is the name of the method.
++	Name string
++
++	// Type is the type of the method, without the receiver.
++	Type reflect.Type
++
++	// Func is the type of the function that implements the method, where the
++	// receiver is the first parameter.
++	Func reflect.Type
++
++	// PtrRecv reports whether the method has a pointer receiver.
++	PtrRecv bool
++
++	// Decl is the declaration of the method. It is set by the type checker
++	// and its meaning is opaque to this package.
++	Decl interface{}
++
++	// Function is the function that implements the method. It is set by the
++	// emitter when the method is emitted.
++	Function *runtime.Function
++
++	// Bound is a function with type Type that calls Function passing as
++	// receiver the first non-local variable. It is used to create method
++	// values and to call methods through interface values at runtime. It is
++	// set by the emitter when the method is emitted.
++	Bound *runtime.Function
++}
++
++// methodSet holds the methods declared on a defined type.
++type methodSet struct {
++	methods []*Method // sorted by name.
++}
++
++// lookup returns the method with the given name.
++func (ms *methodSet) lookup(name string) (*Method, bool) {
++	if ms == nil {
++		return nil, false
++	}
++	i := sort.Search(len(ms.methods), func(i int) bool { return ms.methods[i].Name >= name })
++	if i < len(ms.methods) && ms.methods[i].Name == name {
++		return ms.methods[i], true
++	}
++	return nil, false
++}
++
++// AddMethod adds the method m to the defined type t. It returns false if t is
++// not a type defined in Scriggo or if t already has a method with the same
++// name.
++func AddMethod(t reflect.Type, m *Method) bool {
++	dt, ok := t.(definedType)
++	if !ok {
++		return false
++	}
++	ms := dt.methods
++	if _, ok := ms.lookup(m.Name); ok {
++		return false
++	}
++	i := sort.Search(len(ms.methods), func(i int) bool { return ms.methods[i].Name >= m.Name })
++	ms.methods = append(ms.methods, nil)
++	copy(ms.methods[i+1:], ms.methods[i:])
++	ms.methods[i] = m
++	return true
++}
++
++// LookupMethod returns the method with the given name declared in Scriggo on
++// the type t, if t is a defined type, or on the element type of t, if t is a
++// pointer to a defined type. Note that the returned method may not be in the
++// method set of t, for example if t is not a pointer and the method has a
++// pointer receiver.
++func LookupMethod(t reflect.Type, name string) (*Method, bool) {
++	switch t := t.(type) {
++	case definedType:
++		if t.Type.Kind() == reflect.Interface {
++			return nil, false
++		}
++		return t.methods.lookup(name)
++	case ptrType:
++		if dt, ok := t.elem.(definedType); ok && dt.Type.Kind() != reflect.Interface {
++			return dt.methods.lookup(name)
++		}
++	}
++	return nil, false
++}
++
++// methodsOf returns the methods in the method set of t, sorted by name. ptr
++// reports whether the method set is the one of the pointer type.
++func (ms *methodSet) methodsOf(ptr bool) []*Method {
++	if ms == nil {
++		return nil
++	}
++	if ptr {
++		return ms.methods
++	}
++	var methods []*Method
++	for _, m := range ms.methods {
++		if !m.PtrRecv {
++			methods = append(methods, m)
++		}
++	}
++	return methods
++}
++
++// methodSetOf returns the methods in the method set of the type t, that must
++// be a Scriggo type, and a boolean reporting whether t has methods declared
++// in Scriggo.
++func methodSetOf(t reflect.Type) ([]*Method, bool) {
++	switch t := t.(type) {
++	case definedType:
++		if t.Type.Kind() == reflect.Interface {
++			return nil, false
++		}
++		return t.methods.methodsOf(false), true
++	case ptrType:
++		if dt, ok := t.elem.(definedType); ok && dt.Type.Kind() != reflect.Interface {
++			return dt.methods.methodsOf(true), true
++		}
++	}
++	return nil, false
++}
++
++// toReflectMethod returns m as a reflect.Method with index i.
++func toReflectMethod(m *Method, i int) reflect.Method {
++	return reflect.Method{Name: m.Name, Type: m.Func, Index: i}
++}
++
++// implementsMethods reports whether the methods implement the interface y.
++func implementsMethods(methods []*Method, y reflect.Type) bool {
++	n := y.NumMethod()
++	for i := 0; i < n; i++ {
++		im := y.Method(i)
++		if im.PkgPath != "" {
++			// Scriggo types cannot implement interfaces with unexported
++			// methods declared in another package.
++			return false
++		}
++		var m *Method
++		for _, mm := range methods {
++			if mm.Name == im.Name {
++				m = mm
++				break
++			}
++		}
++		if m == nil || !identicalMethodTypes(m.Type, im.Type) {
++			return false
++		}
++	}
++	return true
++}
++
++// identicalMethodTypes reports whether the method types x and y, both without
++// the receiver, are identical.
++func identicalMethodTypes(x, y reflect.Type) bool {
++	if x == y {
++		return true
++	}
++	if x.NumIn() != y.NumIn() || x.NumOut() != y.NumOut() || x.IsVariadic() != y.IsVariadic() {
++		return false
++	}
++	for i := 0; i < x.NumIn(); i++ {
++		if !identical(x.In(i), y.In(i), false, false) {
++			return false
++		}
++	}
++	for i := 0; i < x.NumOut(); i++ {
++		if !identical(x.Out(i), y.Out(i), false, false) {
++			return false
++		}
++	}
++	return true
++}
++
++// scriggoMethod implements the runtime.ScriggoMethodType interface.
++func scriggoMethod(t reflect.Type, name string) (*runtime.Function, bool, bool) {
++	methods, ok := methodSetOf(t)
++	if !ok {
++		return nil, false, false
++	}
++	for _, m := range methods {
++		if m.Name == name {
++			if m.Bound == nil {
++				return nil, false, false
++			}
++			_, isPtr := t.(ptrType)
++			return m.Bound, isPtr && !m.PtrRecv, true
++		}
++	}
++	return nil, false, false
++}
+diff --git a/internal/compiler/types/ptr.go b/internal/compiler/types/ptr.go
+index 2c6c4f0b..11d229f5 100644
+--- a/internal/compiler/types/ptr.go
++++ b/internal/compiler/types/ptr.go
+@@ -45,6 +45,47 @@ func (x ptrType) Implements(y reflect.Type) bool {
+ 	return Implements(x, y)
+ }
+ 
++func (x ptrType) Method(i int) reflect.Method {
++	if methods, ok := methodSetOf(x); ok {
++		return toReflectMethod(methods[i], i)
++	}
++	return x.Type.Method(i)
++}
++
++func (x ptrType) MethodByName(name string) (reflect.Method, bool) {
++	if methods, ok := methodSetOf(x); ok {
++		for i, m := range methods {
++			if m.Name == name {
++				return toReflectMethod(m, i), true
++			}
++		}
++		return reflect.Method{}, false
++	}
++	return x.Type.MethodByName(name)
++}
++
++func (x ptrType) NumMethod() int {
++	if methods, ok := methodSetOf(x); ok {
++		return len(methods)
++	}
++	return x.Type.NumMethod()
++}
++
++// WrapWithMethods implements the interface runtime.ScriggoMethodType.
++func (x ptrType) WrapWithMethods(v reflect.Value, call runtime.MethodCaller) reflect.Value {
++	return wrapWithMethods(x, v, call)
++}
++
++// WrapAs implements the interface runtime.ScriggoMethodType.
++func (x ptrType) WrapAs(v reflect.Value, iface reflect.Type, call runtime.MethodCaller) (reflect.Value, bool) {
++	return wrapAs(x, v, iface, call)
++}
++
++// ScriggoMethod implements the interface runtime.ScriggoMethodType.
++func (x ptrType) ScriggoMethod(name string) (*runtime.Function, bool, bool) {
++	return scriggoMethod(x, name)
++}
++
+ func (x ptrType) Name() string {
+ 	return "" // composite types do not have a name.
+ }
+diff --git a/internal/compiler/types/types.go b/internal/compiler/types/types.go
+index 64b0635f..5dfe7fb1 100644
+--- a/internal/compiler/types/types.go
++++ b/internal/compiler/types/types.go
+@@ -161,7 +161,21 @@ func ConvertibleTo(x, y reflect.Type) bool {
+ // Implements reports whether x implements the interface type y.
+ func Implements(x, y reflect.Type) bool {
+ 	if _, ok := x.(runtime.ScriggoType); ok {
+-		return y.NumMethod() == 0
++		if y.NumMethod() == 0 {
++			return true
++		}
++		if x.Kind() == reflect.Interface {
++			for i := 0; i < y.NumMethod(); i++ {
++				ym := y.Method(i)
++				xm, ok := x.MethodByName(ym.Name)
++				if !ok || xm.PkgPath != ym.PkgPath || !identicalMethodTypes(xm.Type, ym.Type) {
++					return false
++				}
++			}
++			return true
++		}
++		methods, _ := methodSetOf(x)
++		return implementsMethods(methods, y)
+ 	}
+ 	if _, ok := y.(runtime.ScriggoType); ok {
+ 		return true
+@@ -288,7 +302,7 @@ func (types *Types) TypeOf(v reflect.Value) reflect.Type {
+ 	if !v.IsValid() {
+ 		return nil
+ 	}
+-	if p, ok := v.Interface().(emptyInterfaceProxy); ok {
++	if p, ok := proxyOf(v); ok {
+ 		return p.sign
+ 	}
+ 	return v.Type()
+diff --git a/internal/compiler/types/wrapper.go b/internal/compiler/types/wrapper.go
+index f111995b..ddfabf04 100644
+--- a/internal/compiler/types/wrapper.go
++++ b/internal/compiler/types/wrapper.go
+@@ -5,7 +5,12 @@
+ package types
+ 
+ import (
++	"errors"
++	"fmt"
++	"io"
+ 	"reflect"
++	"sort"
++	"strconv"
+ 
+ 	"github.com/open2b/scriggo/internal/runtime"
+ )
+@@ -21,10 +26,8 @@ func wrap(t runtime.ScriggoType, v reflect.Value) reflect.Value {
+ 	})
+ }
+ 
+-// TODO: currently unwrap always returns an empty interface wrapper. This will
+-// change when methods declaration will be implemented in Scriggo.
+ func unwrap(x runtime.ScriggoType, v reflect.Value) (reflect.Value, bool) {
+-	p, ok := v.Interface().(emptyInterfaceProxy)
++	p, ok := proxyOf(v)
+ 	// Not a proxy.
+ 	if !ok {
+ 		return reflect.Value{}, false
+@@ -36,9 +39,290 @@ func unwrap(x runtime.ScriggoType, v reflect.Value) (reflect.Value, bool) {
+ 	return p.value, true
+ }
+ 
++// proxyOf returns the proxy of v, if v is a proxy.
++func proxyOf(v reflect.Value) (emptyInterfaceProxy, bool) {
++	if v.Kind() != reflect.Struct || !v.CanInterface() {
++		return emptyInterfaceProxy{}, false
++	}
++	p, ok := v.Interface().(proxy)
++	if !ok {
++		return emptyInterfaceProxy{}, false
++	}
++	return p.proxy(), true
++}
++
++// proxy is implemented by all the proxies.
++type proxy interface {
++	proxy() emptyInterfaceProxy
++}
++
+ // emptyInterfaceProxy is a proxy for values of types that have an empty
+-// method set.
++// method set or that have no methods that can be exposed to Go.
+ type emptyInterfaceProxy struct {
+ 	value reflect.Value
+ 	sign  runtime.ScriggoType
+ }
++
++func (p emptyInterfaceProxy) proxy() emptyInterfaceProxy { return p }
++
++// Format implements the fmt.Formatter interface, so that the proxied value is
++// formatted in place of the proxy.
++func (p emptyInterfaceProxy) Format(f fmt.State, verb rune) {
++	formatValue(f, verb, p.value)
++}
++
++// proxyMethods calls the methods, declared in Scriggo, of a proxied value.
++// The proxies hold a pointer to proxyMethods so that they remain comparable.
++type proxyMethods struct {
++	call func(name string, args ...reflect.Value) []reflect.Value
++}
++
++// string calls the String method.
++func (m *proxyMethods) string() string { return m.call("String")[0].String() }
++
++// error calls the Error method.
++func (m *proxyMethods) error() string { return m.call("Error")[0].String() }
++
++// stringerProxy is a proxy that implements the fmt.Stringer interface.
++type stringerProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p stringerProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p stringerProxy) String() string             { return p.m.string() }
++func (p stringerProxy) Format(f fmt.State, verb rune) {
++	formatWithMethod(f, verb, p.p.value, p.m.string)
++}
++
++// errorProxy is a proxy that implements the error interface.
++type errorProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p errorProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p errorProxy) Error() string              { return p.m.error() }
++func (p errorProxy) Format(f fmt.State, verb rune) {
++	formatWithMethod(f, verb, p.p.value, p.m.error)
++}
++
++// stringerErrorProxy is a proxy that implements both the fmt.Stringer and
++// the error interfaces.
++type stringerErrorProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p stringerErrorProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p stringerErrorProxy) String() string             { return p.m.string() }
++func (p stringerErrorProxy) Error() string              { return p.m.error() }
++func (p stringerErrorProxy) Format(f fmt.State, verb rune) {
++	// As in the fmt package, the Error method takes precedence over the
++	// String method.
++	formatWithMethod(f, verb, p.p.value, p.m.error)
++}
++
++// sortProxy is a proxy that implements the sort.Interface interface.
++type sortProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p sortProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p sortProxy) Len() int                   { return int(p.m.call("Len")[0].Int()) }
++func (p sortProxy) Less(i, j int) bool {
++	return p.m.call("Less", reflect.ValueOf(i), reflect.ValueOf(j))[0].Bool()
++}
++func (p sortProxy) Swap(i, j int) { p.m.call("Swap", reflect.ValueOf(i), reflect.ValueOf(j)) }
++func (p sortProxy) Format(f fmt.State, verb rune) {
++	formatValue(f, verb, p.p.value)
++}
++
++// readerProxy is a proxy that implements the io.Reader interface.
++type readerProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p readerProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p readerProxy) Read(b []byte) (int, error) {
++	return intErrorResults(p.m.call("Read", reflect.ValueOf(b)))
++}
++func (p readerProxy) Format(f fmt.State, verb rune) {
++	formatValue(f, verb, p.p.value)
++}
++
++// writerProxy is a proxy that implements the io.Writer interface.
++type writerProxy struct {
++	p emptyInterfaceProxy
++	m *proxyMethods
++}
++
++func (p writerProxy) proxy() emptyInterfaceProxy { return p.p }
++func (p writerProxy) Write(b []byte) (int, error) {
++	return intErrorResults(p.m.call("Write", reflect.ValueOf(b)))
++}
++func (p writerProxy) Format(f fmt.State, verb rune) {
++	formatValue(f, verb, p.p.value)
++}
++
++// intErrorResults returns the results of a method that returns an int and an
++// error.
++func intErrorResults(results []reflect.Value) (int, error) {
++	n := int(results[0].Int())
++	if err, ok := results[1].Interface().(error); ok {
++		return n, err
++	}
++	return n, nil
++}
++
++// knownProxies maps the Go interfaces, that a Scriggo type can implement
++// when its value is passed to Go, to the functions that make the proxies that
++// implement them.
++var knownProxies = map[reflect.Type]func(emptyInterfaceProxy, *proxyMethods) interface{}{
++	reflect.TypeOf((*fmt.Stringer)(nil)).Elem(): func(p emptyInterfaceProxy, m *proxyMethods) interface{} {
++		return stringerProxy{p: p, m: m}
++	},
++	reflect.TypeOf((*error)(nil)).Elem(): func(p emptyInterfaceProxy, m *proxyMethods) interface{} {
++		return errorProxy{p: p, m: m}
++	},
++	reflect.TypeOf((*sort.Interface)(nil)).Elem(): func(p emptyInterfaceProxy, m *proxyMethods) interface{} {
++		return sortProxy{p: p, m: m}
++	},
++	reflect.TypeOf((*io.Reader)(nil)).Elem(): func(p emptyInterfaceProxy, m *proxyMethods) interface{} {
++		return readerProxy{p: p, m: m}
++	},
++	reflect.TypeOf((*io.Writer)(nil)).Elem(): func(p emptyInterfaceProxy, m *proxyMethods) interface{} {
++		return writerProxy{p: p, m: m}
++	},
++}
++
++// newProxyMethods returns a proxyMethods that calls the methods in methods
++// with receiver v, with type t. call is called to call a method.
++func newProxyMethods(t runtime.ScriggoType, v reflect.Value, methods []*Method, call runtime.MethodCaller) *proxyMethods {
++	_, isPtr := t.(ptrType)
++	return &proxyMethods{call: func(name string, args ...reflect.Value) []reflect.Value {
++		var m *Method
++		for _, mm := range methods {
++			if mm.Name == name {
++				m = mm
++				break
++			}
++		}
++		rcv := v
++		if isPtr && !m.PtrRecv {
++			if rcv.IsNil() {
++				panic(errors.New("runtime error: invalid memory address or nil pointer dereference"))
++			}
++			rcv = rcv.Elem()
++		}
++		r := reflect.New(rcv.Type()).Elem()
++		r.Set(rcv)
++		return call(m.Bound, r, args)
++	}}
++}
++
++// wrapWithMethods wraps v, with type t, as wrap does, but if the method set of
++// t contains the methods String or Error, with the same signature of the
++// methods of fmt.Stringer and error, the returned proxy also implements these
++// interfaces. call is called to call a method.
++func wrapWithMethods(t runtime.ScriggoType, v reflect.Value, call runtime.MethodCaller) reflect.Value {
++	methods, ok := methodSetOf(t)
++	if !ok {
++		return wrap(t, v)
++	}
++	var hasString, hasError bool
++	for _, m := range methods {
++		if m.Bound == nil || !isStringMethodType(m.Type) {
++			continue
++		}
++		switch m.Name {
++		case "String":
++			hasString = true
++		case "Error":
++			hasError = true
++		}
++	}
++	if !hasString && !hasError {
++		return wrap(t, v)
++	}
++	p := emptyInterfaceProxy{value: v, sign: t}
++	pm := newProxyMethods(t, v, methods, call)
++	switch {
++	case hasString && hasError:
++		return reflect.ValueOf(stringerErrorProxy{p: p, m: pm})
++	case hasString:
++		return reflect.ValueOf(stringerProxy{p: p, m: pm})
++	default:
++		return reflect.ValueOf(errorProxy{p: p, m: pm})
++	}
++}
++
++// wrapAs wraps v, with type t, in a proxy that implements the Go interface
++// type iface. It returns false if t does not implement iface or if a value of
++// t cannot be passed to Go as a value of iface.
++func wrapAs(t runtime.ScriggoType, v reflect.Value, iface reflect.Type, call runtime.MethodCaller) (reflect.Value, bool) {
++	newProxy, ok := knownProxies[iface]
++	if !ok || !Implements(t, iface) {
++		return reflect.Value{}, false
++	}
++	methods, _ := methodSetOf(t)
++	for _, m := range methods {
++		if m.Bound == nil {
++			return reflect.Value{}, false
++		}
++	}
++	p := emptyInterfaceProxy{value: v, sign: t}
++	return reflect.ValueOf(newProxy(p, newProxyMethods(t, v, methods, call))), true
++}
++
++var stringType = reflect.TypeOf("")
++
++// isStringMethodType reports whether t is the type 'func() string'.
++func isStringMethodType(t reflect.Type) bool {
++	return t.NumIn() == 0 && t.NumOut() == 1 && t.Out(0) == stringType && !t.IsVariadic()
++}
++
++// formatWithMethod formats, according to the verb, the value v or the string
++// returned by method as the fmt package does with a value whose type
++// implements the fmt.Stringer or the error interface.
++func formatWithMethod(f fmt.State, verb rune, v reflect.Value, method func() string) {
++	switch verb {
++	case 'v', 's', 'x', 'X', 'q':
++		if verb != 'v' || !f.Flag('#') {
++			fmt.Fprintf(f, formatDirective(f, verb), method())
++			return
++		}
++	}
++	formatValue(f, verb, v)
++}
++
++// formatValue formats the value v according to the verb.
++func formatValue(f fmt.State, verb rune, v reflect.Value) {
++	var i interface{}
++	if v.IsValid() && v.CanInterface() {
++		i = v.Interface()
++	}
++	fmt.Fprintf(f, formatDirective(f, verb), i)
++}
++
++// formatDirective returns the formatting directive, as "%-10.2f", represented
++// by f and verb.
++func formatDirective(f fmt.State, verb rune) string {
++	b := []byte{'%'}
++	for _, flag := range []byte{'+', '-', '#', ' ', '0'} {
++		if f.Flag(int(flag)) {
++			b = append(b, flag)
++		}
++	}
++	if w, ok := f.Width(); ok {
++		b = strconv.AppendInt(b, int64(w), 10)
++	}
++	if p, ok := f.Precision(); ok {
++		b = append(b, '.')
++		b = strconv.AppendInt(b, int64(p), 10)
++	}
++	b = append(b, string(verb)...)
++	return string(b)
++}
+diff --git a/internal/runtime/registers.go b/internal/runtime/registers.go
+index ab494b5b..8f67fb0f 100644
+--- a/internal/runtime/registers.go
++++ b/internal/runtime/registers.go
+@@ -276,7 +276,7 @@ func (vm *VM) getIntoReflectValue(r int8, v reflect.Value, k bool) registerType
+ 				v.Set(reflect.Zero(t))
+ 			}
+ 		} else {
+-			v.Set(g)
++			v.Set(vm.wrapAs(g, v.Type()))
+ 		}
+ 		return generalRegister
+ 	default:
+diff --git a/internal/runtime/run.go b/internal/runtime/run.go
+index ddf7ec85..b67428de 100644
+--- a/internal/runtime/run.go
++++ b/internal/runtime/run.go
+@@ -171,7 +171,7 @@ func (vm *VM) run() (Addr, bool) {
+ 					v, ok = w.Unwrap(v)
+ 				} else {
+ 					if t.Kind() == reflect.Interface {
+-						ok = v.Type().Implements(t)
++						ok = vm.env.typeof(v).Implements(t)
+ 					} else {
+ 						ok = v.Type() == t
+ 					}
+@@ -184,7 +184,7 @@ func (vm *VM) run() (Addr, bool) {
+ 					var concrete reflect.Type
+ 					var method string
+ 					if v.IsValid() {
+-						concrete = v.Type()
++						concrete = vm.env.typeof(v)
+ 						if t.Kind() == reflect.Interface {
+ 							method = missingMethod(concrete, t)
+ 						}
+@@ -218,6 +218,14 @@ func (vm *VM) run() (Addr, bool) {
+ 						s = v.String()
+ 					}
+ 					vm.setString(c, s)
++				case reflect.Interface:
++					// v may be a proxy of a Scriggo value that cannot be
++					// assigned to a Go value of type t.
++					if ok {
++						vm.setGeneral(c, v)
++					} else {
++						vm.setGeneral(c, reflect.Value{})
++					}
+ 				default:
+ 					if w, ok := t.(ScriggoType); ok {
+ 						t = w.GoType()
+@@ -947,6 +955,13 @@ func (vm *VM) run() (Addr, bool) {
+ 			// is the same as OpIndexRef and -OpIndexRef. This is going to
+ 			// change in a future commit.
+ 			v := vm.general(a)
++			if v.Kind() == reflect.Ptr {
++				// Pointer to an array.
++				if v.IsNil() {
++					panic(errNilPointer)
++				}
++				v = v.Elem()
++			}
+ 			i := int(vm.intk(b, op < 0))
+ 			vm.setFromReflectValue(c, v.Index(i))
+ 		case OpIndexString, -OpIndexString:
+@@ -1092,6 +1107,10 @@ func (vm *VM) run() (Addr, bool) {
+ 				panic(errNilPointer)
+ 			}
+ 			method := vm.stringk(b, true)
++			if cl, ok := vm.scriggoMethodValue(receiver, method); ok {
++				vm.setGeneral(c, reflect.ValueOf(cl))
++				break
++			}
+ 			vm.setGeneral(c, reflect.ValueOf(&callable{value: receiver.MethodByName(method)}))
+ 
+ 		// Move
+@@ -1722,6 +1741,13 @@ func (vm *VM) run() (Addr, bool) {
+ 		case OpSetSlice, -OpSetSlice:
+ 			i := vm.int(c)
+ 			sv := vm.general(b)
++			if sv.Kind() == reflect.Ptr {
++				// Pointer to an array.
++				if sv.IsNil() {
++					panic(errNilPointer)
++				}
++				sv = sv.Elem()
++			}
+ 			switch s := sv.Interface().(type) {
+ 			case []int:
+ 				s[i] = int(vm.intk(a, op < 0))
+@@ -1797,7 +1823,7 @@ func (vm *VM) run() (Addr, bool) {
+ 			rv := reflect.New(t).Elem()
+ 			vm.getIntoReflectValue(b, rv, op < 0)
+ 			if st != nil {
+-				rv = st.Wrap(rv)
++				rv = vm.wrap(st, rv)
+ 			}
+ 			var v interface{}
+ 			if rv.IsValid() {
+@@ -1952,7 +1978,7 @@ func (vm *VM) run() (Addr, bool) {
+ 			v := reflect.New(t).Elem()
+ 			vm.getIntoReflectValue(b, v, op < 0)
+ 			if st != nil {
+-				v = st.Wrap(v)
++				v = vm.wrap(st, v)
+ 			}
+ 			vm.setGeneral(c, v)
+ 
+diff --git a/internal/runtime/vm.go b/internal/runtime/vm.go
+index 23036d6f..4a7f4187 100644
+--- a/internal/runtime/vm.go
++++ b/internal/runtime/vm.go
+@@ -57,6 +57,74 @@ type ScriggoType interface {
+ 	GoType() reflect.Type
+ }
+ 
++// A ScriggoMethodType is implemented by the Scriggo types that can have
++// methods declared in Scriggo.
++type ScriggoMethodType interface {
++	// ScriggoMethod returns a Scriggo function that calls the method with the
++	// given name in the method set of the type. The returned function has the
++	// type of the method and reads the receiver from its first non-local
++	// variable. deref reports whether a value of the type must be
++	// dereferenced before being used as receiver.
++	ScriggoMethod(name string) (fn *Function, deref bool, ok bool)
++
++	// WrapWithMethods behaves like Wrap but the returned proxy also exposes
++	// to Go some of the methods declared in Scriggo, as the String and Error
++	// methods. call is called to call a method.
++	WrapWithMethods(v reflect.Value, call MethodCaller) reflect.Value
++
++	// WrapAs wraps v, with this type, in a proxy that implements the Go
++	// interface type iface. It returns false if it is not possible to
++	// make such proxy. call is called to call a method.
++	WrapAs(v reflect.Value, iface reflect.Type, call MethodCaller) (reflect.Value, bool)
++}
++
++// A MethodCaller calls the Scriggo function fn, returned by the ScriggoMethod
++// method of a ScriggoMethodType, with the receiver rcv and the arguments args.
++type MethodCaller func(fn *Function, rcv reflect.Value, args []reflect.Value) []reflect.Value
++
++// methodCaller returns a MethodCaller that calls the methods in the
++// execution environment of vm.
++func (vm *VM) methodCaller() MethodCaller {
++	env := vm.env
++	return func(fn *Function, rcv reflect.Value, args []reflect.Value) []reflect.Value {
++		c := &callable{fn: fn, vars: []reflect.Value{rcv}}
++		return c.Value(env).Call(args)
++	}
++}
++
++// wrap wraps the value v with the Scriggo type st.
++func (vm *VM) wrap(st ScriggoType, v reflect.Value) reflect.Value {
++	if mt, ok := st.(ScriggoMethodType); ok {
++		return mt.WrapWithMethods(v, vm.methodCaller())
++	}
++	return st.Wrap(v)
++}
++
++// wrapAs wraps the value v, read from a general register, in a proxy that
++// implements the interface type iface, if v has a Scriggo type that
++// implements iface but v does not implement it. Otherwise it returns v.
++func (vm *VM) wrapAs(v reflect.Value, iface reflect.Type) reflect.Value {
++	if iface.NumMethod() == 0 || v.Type().Implements(iface) {
++		return v
++	}
++	st, ok := vm.env.typeof(v).(ScriggoType)
++	if !ok {
++		return v
++	}
++	mt, ok := st.(ScriggoMethodType)
++	if !ok {
++		return v
++	}
++	u, ok := st.Unwrap(v)
++	if !ok {
++		return v
++	}
++	if p, ok := mt.WrapAs(u, iface, vm.methodCaller()); ok {
++		return p
++	}
++	return v
++}
++
+ type StackShift [4]int8
+ 
+ type Instruction struct {
+@@ -468,6 +536,38 @@ func (vm *VM) equals(x, y reflect.Value) bool {
+ 	return x.Interface() == y.Interface()
+ }
+ 
++// scriggoMethodValue returns the method value of the method with the given
++// name declared in Scriggo, with the given receiver. If the type of receiver
++// is not a Scriggo type or has no such method, it returns nil and false.
++func (vm *VM) scriggoMethodValue(receiver reflect.Value, name string) (*callable, bool) {
++	st, ok := vm.env.typeof(receiver).(ScriggoType)
++	if !ok {
++		return nil, false
++	}
++	mt, ok := st.(ScriggoMethodType)
++	if !ok {
++		return nil, false
++	}
++	fn, deref, ok := mt.ScriggoMethod(name)
++	if !ok {
++		return nil, false
++	}
++	v, ok := st.Unwrap(receiver)
++	if !ok {
++		v = receiver
++	}
++	if deref {
++		if v.IsNil() {
++			panic(errNilPointer)
++		}
++		v = v.Elem()
++	}
++	// Copy the receiver, so that it is not shared with the method value.
++	rcv := reflect.New(v.Type()).Elem()
++	rcv.Set(v)
++	return &callable{fn: fn, vars: []reflect.Value{rcv}}, true
++}
++
+ // fieldByIndex returns the field of the struct s at index i.
+ // s can be a pointer to a struct value.
+ //
+diff --git a/test/compare/testdata/github.com-golang-go/const3.go b/test/compare/testdata/github.com-golang-go/const3.go
+index c92c0b68..3f4e3d1a 100644
+--- a/test/compare/testdata/github.com-golang-go/const3.go
++++ b/test/compare/testdata/github.com-golang-go/const3.go
+@@ -1,5 +1,3 @@
+-// skip : methods declarations not supported (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug011.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug011.go
+index fbcb72fa..519c3585 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug011.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug011.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug026.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug026.go
+index 2fb766e0..bfd03cc9 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug026.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug026.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug027.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug027.go
+index 1b218499..874b47e7 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug027.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug027.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug054.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug054.go
+index 307e838f..01590585 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug054.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug054.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug084.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug084.go
+index 93ce9294..700a6743 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug084.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug084.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug135.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug135.go
+index 18f42299..34d234e2 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug135.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug135.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // compile
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug243.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug243.go
+index 1b67d23c..5b6bb751 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug243.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug243.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2010 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug281.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug281.go
+index d667e687..c65530f7 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug281.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug281.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration https://github.com/open2b/scriggo/issues/458
+-
+ // run
+ 
+ // Copyright 2010 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug329.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug329.go
+index 1fc1cb74..37c93d0f 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug329.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug329.go
+@@ -1,5 +1,3 @@
+-// skip : method definition https://github.com/open2b/scriggo/issues/458
+-
+ // run
+ 
+ // Copyright 2011 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug332.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug332.go
+index 08f51037..faa445fb 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug332.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug332.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration https://github.com/open2b/scriggo/issues/458
+-
+ // errorcheck
+ 
+ // Copyright 2011 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug334.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug334.go
+index 106f2785..9558c06c 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug334.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug334.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // compile
+ 
+ // Copyright 2011 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug372.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug372.go
+index edfb4810..5fba131d 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug372.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug372.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // run
+ 
+ // Copyright 2011 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug378.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug378.go
+index 884e5a9d..c7b0dac3 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug378.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug378.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // run
+ 
+ // Copyright 2011 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug405.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug405.go
+index 43e6d9d0..e8ecc4d0 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug405.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug405.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // run
+ 
+ // Copyright 2012 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug406.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug406.go
+index dc3486cd..32cf3e35 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug406.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug406.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // run
+ 
+ // Copyright 2012 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug441.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug441.go
+index d0850a89..b67125b1 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug441.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug441.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // run
+ 
+ // Copyright 2012 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/bug474.go b/test/compare/testdata/github.com-golang-go/fixedbugs/bug474.go
+index be019548..1efabe46 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/bug474.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/bug474.go
+@@ -1,5 +1,3 @@
+-// skip : method declarations
+-
+ // run
+ 
+ // Copyright 2013 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue11790.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue11790.go
+index 07111425..096b297f 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue11790.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue11790.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration (https://github.com/open2b/scriggo/issues/458)
+-
+ // compile
+ 
+ // Copyright 2015 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue19275.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue19275.go
+index 95a12941..f7e64fc9 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue19275.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue19275.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2017 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue19911.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue19911.go
+index 58c56f53..af7f5981 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue19911.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue19911.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2017 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue4167.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue4167.go
+index a7390336..86a636f6 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue4167.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue4167.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2012 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue4323.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue4323.go
+index 09c7a894..f082a1fb 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue4323.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue4323.go
+@@ -1,5 +1,3 @@
+-// skip : method declaration
+-
+ // compile
+ 
+ // Copyright 2012 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/fixedbugs/issue7863.go b/test/compare/testdata/github.com-golang-go/fixedbugs/issue7863.go
+index adbbf879..da2ed05b 100644
+--- a/test/compare/testdata/github.com-golang-go/fixedbugs/issue7863.go
++++ b/test/compare/testdata/github.com-golang-go/fixedbugs/issue7863.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2014 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/github.com-golang-go/func.go b/test/compare/testdata/github.com-golang-go/func.go
+index 8b4441ed..9a31b4f3 100644
+--- a/test/compare/testdata/github.com-golang-go/func.go
++++ b/test/compare/testdata/github.com-golang-go/func.go
+@@ -1,5 +1,3 @@
+-// skip : method definition (see https://github.com/open2b/scriggo/issues/194)
+-
+ // run
+ 
+ // Copyright 2009 The Go Authors. All rights reserved.
+diff --git a/test/compare/testdata/methods/definable_types.go b/test/compare/testdata/methods/definable_types.go
+new file mode 100644
+index 00000000..2d5d17b3
+--- /dev/null
++++ b/test/compare/testdata/methods/definable_types.go
+@@ -0,0 +1,135 @@
++// run
++
++package main
++
++import (
++	"fmt"
++	"time"
++)
++
++type B bool
++type I8 int8
++type U uint16
++type F float32
++type C complex128
++type S string
++type Sl []int
++type M map[string]int
++type Fn func(int) int
++type A [3]int
++type Ch chan int
++type St struct {
++	X int
++	y S
++}
++type D time.Duration
++type Inner struct{ V int }
++type Outer struct{ In Inner }
++type Alias = St
++type Nested Sl
++
++func (b B) Not() B            { return !b }
++func (i I8) Inc() I8          { return i + 1 }
++func (u *U) Inc()             { *u++ }
++func (f F) Half() F           { return f / 2 }
++func (c C) Re() float64       { return real(c) }
++func (s S) Up() S             { return s + "!" }
++func (s *S) Append(x string)  { *s += S(x) }
++func (s Sl) Sum() (t int)     { for _, v := range s { t += v }; return }
++func (s *Sl) Push(v ...int)   { *s = append(*s, v...) }
++func (m M) Keys() int         { return len(m) }
++func (m M) Set(k string)      { m[k] = 1 }
++func (f Fn) Call(x int) int   { return f(x) }
++func (a A) First() int        { return a[0] }
++func (a *A) SetFirst(v int)   { a[0] = v }
++func (c Ch) Send(v int)       { c <- v }
++func (s St) Get() S           { return s.y }
++func (s *St) Set(v S)         { s.y = v }
++func (d D) Secs() float64     { return time.Duration(d).Seconds() }
++func (o *Outer) Bump()        { o.In.V++ }
++func (a Alias) Twice() int    { return a.X * 2 }
++func (n Nested) Len() int     { return len(n) }
++
++// Same names on different types.
++type X1 struct{}
++type X2 struct{}
++
++func (X1) Name() string { return "X1" }
++func (X2) Name() string { return "X2" }
++func (X1) id(n int) int { return n }
++func (X2) id(n int) int { return n * 100 }
++
++func main() {
++	fmt.Println(B(true).Not(), I8(127).Inc())
++	var u U = 9
++	u.Inc()
++	fmt.Println(u, F(3).Half(), C(2+3i).Re())
++	var s S = "a"
++	s.Append("b")
++	fmt.Println(s.Up(), s)
++	var sl Sl
++	sl.Push(1, 2, 3)
++	sl.Push([]int{4}...)
++	fmt.Println(sl.Sum(), len(sl))
++	m := M{}
++	m.Set("a")
++	fmt.Println(m.Keys())
++	fmt.Println(Fn(func(x int) int { return x * 3 }).Call(5))
++	var a A
++	a.SetFirst(7)
++	fmt.Println(a.First())
++	ch := make(Ch, 1)
++	ch.Send(5)
++	fmt.Println(<-ch)
++	var st St
++	st.Set("hi")
++	fmt.Println(st.Get())
++	sts := []St{{}, {}}
++	sts[1].Set("idx")
++	fmt.Println(sts[1].Get())
++	mp := map[string]*St{"k": {}}
++	mp["k"].Set("mp")
++	fmt.Println(mp["k"].Get())
++	fmt.Println(D(1500 * time.Millisecond).Secs())
++	var o Outer
++	o.Bump()
++	o.Bump()
++	fmt.Println(o.In.V)
++	fmt.Println(Alias{X: 4}.Twice(), St{X: 5}.Twice())
++	fmt.Println(Nested{1, 2}.Len())
++	fmt.Println(X1{}.Name(), X2{}.Name(), X1{}.id(2), X2{}.id(2))
++	var n1, n2 fmt.Stringer
++	_ = n1
++	_ = n2
++	fs := []func() string{X1{}.Name, X2{}.Name}
++	for _, f := range fs {
++		fmt.Println(f())
++	}
++	var e interface{} = X2{}
++	if _, ok := e.(X1); !ok {
++		fmt.Println("not X1")
++	}
++	// Method value through pointer with value receiver.
++	p := &st
++	g := p.Get
++	st.Set("changed")
++	fmt.Println(g(), p.Get())
++	// Go statement with method.
++	done := make(chan bool)
++	go func() { ch.Send(9); done <- true }()
++	<-done
++	fmt.Println(<-ch)
++	go ch.Send(10)
++	fmt.Println(<-ch)
++	// method value passed around
++	apply := func(f func(int) int, v int) int { return f(v) }
++	fmt.Println(apply(Fn(func(x int) int { return -x }).Call, 3))
++	fmt.Println(apply(X2{}.id, 3))
++	fmt.Println(St.Get(st), (*St).Get(&st))
++	set := (*St).Set
++	set(&st, "via expr")
++	fmt.Println(st.Get())
++	push := (*Sl).Push
++	push(&sl, 10, 20)
++	fmt.Println(sl)
++}
+diff --git a/test/compare/testdata/methods/embedding.go b/test/compare/testdata/methods/embedding.go
+new file mode 100644
+index 00000000..ffe67217
+--- /dev/null
++++ b/test/compare/testdata/methods/embedding.go
+@@ -0,0 +1,57 @@
++// run
++
++package main
++
++import "fmt"
++
++type Base struct{ id int }
++
++func (b Base) ID() int        { return b.id }
++func (b *Base) SetID(i int)   { b.id = i }
++func (b Base) String() string { return fmt.Sprintf("Base(%d)", b.id) }
++func (b Base) Shadowed() string { return "base" }
++
++type Mid struct {
++	Base
++	name string
++}
++
++func (m Mid) Shadowed() string { return "mid" }
++
++type Top struct {
++	*Mid
++	extra int
++}
++
++type A struct{}
++type B struct{}
++
++func (A) Amb() string { return "A" }
++func (B) Amb() string { return "B" }
++func (A) OnlyA() string { return "onlyA" }
++
++type AB struct {
++	A
++	B
++}
++
++func main() {
++	var m Mid
++	m.SetID(5)
++	fmt.Println(m.ID(), m.Shadowed(), m.Base.Shadowed())
++	t := Top{Mid: &m}
++	t.SetID(7)
++	fmt.Println(t.ID(), m.ID(), t.Shadowed())
++	var s fmt.Stringer = m
++	fmt.Println(s.String(), s)
++	s = t
++	fmt.Println(s.String())
++	fmt.Println(AB{}.OnlyA(), AB{}.A.Amb())
++	f := m.ID
++	m.SetID(1)
++	fmt.Println(f(), m.ID())
++	g := (*Mid).SetID
++	g(&m, 3)
++	fmt.Println(Mid.ID(m))
++	fmt.Println(t)
++}
+diff --git a/test/compare/testdata/methods/errorcheck.go b/test/compare/testdata/methods/errorcheck.go
+new file mode 100644
+index 00000000..8ac5ad81
+--- /dev/null
++++ b/test/compare/testdata/methods/errorcheck.go
+@@ -0,0 +1,76 @@
++// errorcheck
++
++package main
++
++import "fmt"
++
++type T struct{ F int }
++
++func (t T) Value() int  { return t.F }
++func (t *T) Ptr() int   { return t.F }
++func (t *T) String() string { return "T" }
++
++type I int
++
++func (i I) M() {}
++
++type P *T
++
++type A = int
++
++func (t T) F() {} // ERROR `field and method with the same name F`
++
++func (t T) Value() int { return 0 } // ERROR `T.Value redeclared in this block`
++
++func (t *T) Ptr() int { return 0 } // ERROR `(*T).Ptr redeclared in this block`
++
++func (i int) M2() {} // ERROR `cannot define new methods on non-local type int`
++
++func (a A) M3() {} // ERROR `cannot define new methods on non-local type int`
++
++func (s fmt.Stringer) M4() {} // ERROR `cannot define new methods on non-local type fmt.Stringer`
++
++func (p P) M5() {} // ERROR `invalid receiver type P (pointer or interface type)`
++
++func (u Undefined) M6() {} // ERROR `undefined: Undefined`
++
++func main() {
++	var t T
++	_ = t.Value()
++	_ = t.Ptr()
++	_ = T.Value
++	_ = (*T).Value
++	_ = (*T).Ptr
++
++	_ = T.Ptr // ERROR `invalid method expression T.Ptr (needs pointer receiver: (*T).Ptr)`
++
++	_ = T{}.Ptr() // ERROR `cannot call pointer method Ptr on T`
++
++	_ = T.Missing // ERROR `T.Missing undefined (type T has no method Missing)`
++
++	_ = t.Missing() // ERROR `t.Missing undefined (type T has no field or method Missing)`
++
++	var _ fmt.Stringer = t // ERROR `cannot use t (type T) as type fmt.Stringer in assignment`
++
++	var e interface{} = t
++	_ = e.(fmt.Stringer)
++	var s2 fmt.Stringer = &t
++	_ = s2
++	_ = s2.(T) // ERROR `impossible type assertion:`
++
++	var p P = &t
++	_ = p
++	_ = p.Ptr() // ERROR `p.Ptr undefined (type P has no field or method Ptr)`
++
++	pp := &p
++	_ = pp
++
++	q := &t
++	qq := &q
++	_ = qq
++	_ = qq.Value() // ERROR `calling method Value with receiver qq (type **T) requires explicit dereference`
++
++	var i I
++	i.M()
++	_ = i.M2 // ERROR `i.M2 undefined (type I has no field or method M2)`
++}
+diff --git a/test/compare/testdata/methods/errors.go b/test/compare/testdata/methods/errors.go
+new file mode 100644
+index 00000000..d7c98882
+--- /dev/null
++++ b/test/compare/testdata/methods/errors.go
+@@ -0,0 +1,53 @@
++// run
++
++package main
++
++import (
++	"errors"
++	"fmt"
++)
++
++type Res struct{ name string }
++
++func (r *Res) String() string { return "closing " + r.name }
++
++type MyErr struct{ code int }
++
++func (e MyErr) Error() string { return fmt.Sprintf("code %d", e.code) }
++
++func find(ok bool) error {
++	if ok {
++		return nil
++	}
++	return MyErr{42}
++}
++
++func use() (res string) {
++	var s fmt.Stringer = &Res{"a"}
++	defer fmt.Println("after")
++	defer s.String()
++	defer func() {
++		if r := recover(); r != nil {
++			fmt.Println("recovered:", r)
++		}
++	}()
++	var e error = MyErr{1}
++	panic(e)
++}
++
++func main() {
++	err := find(false)
++	fmt.Println(err, err.Error())
++	if me, ok := err.(MyErr); ok {
++		fmt.Println("code", me.code)
++	}
++	fmt.Println(find(true) == nil)
++	use()
++	fmt.Printf("%v|%s|%d|%q\n", err, err, MyErr{3}.code, err)
++	errs := []error{MyErr{1}, errors.New("x")}
++	for _, e := range errs {
++		fmt.Println(e.Error())
++	}
++	var e2 error = MyErr{42}
++	fmt.Println(e2 == err, e2 != MyErr{41})
++}
+diff --git a/test/compare/testdata/methods/interfaces.go b/test/compare/testdata/methods/interfaces.go
+new file mode 100644
+index 00000000..c411b1bb
+--- /dev/null
++++ b/test/compare/testdata/methods/interfaces.go
+@@ -0,0 +1,106 @@
++// run
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++)
++
++type Celsius float64
++
++func (c Celsius) String() string { return fmt.Sprintf("%.1f°C", float64(c)) }
++
++type Point struct{ X, Y int }
++
++func (p *Point) String() string { return fmt.Sprintf("(%d,%d)", p.X, p.Y) }
++
++type Words []string
++
++func (w Words) String() string { return strings.Join(w, "-") }
++
++type NotFound struct{ Key string }
++
++func (e *NotFound) Error() string { return "not found: " + e.Key }
++
++func lookup(k string) error {
++	if k == "" {
++		return nil
++	}
++	return &NotFound{k}
++}
++
++type Both int
++
++func (b Both) String() string { return "string" }
++func (b Both) Error() string  { return "error" }
++
++func describe(s fmt.Stringer) string {
++	return "<" + s.String() + ">"
++}
++
++func main() {
++	// Values with value receivers satisfy the interface, as their pointers.
++	c := Celsius(21.5)
++	var s fmt.Stringer = c
++	fmt.Println(s.String(), s, describe(c), describe(&c))
++	c = 30
++	fmt.Println(s.String())
++
++	// Only pointers satisfy the interface with pointer receivers.
++	p := &Point{1, 2}
++	s = p
++	p.X = 10
++	fmt.Println(s.String(), describe(p))
++
++	var stringers []fmt.Stringer
++	stringers = append(stringers, Celsius(1), &Point{3, 4}, Words{"a", "b"})
++	for _, s := range stringers {
++		fmt.Println(s.String(), s)
++	}
++
++	// Method values from interfaces.
++	f := stringers[2].String
++	fmt.Println(f())
++
++	// Type assertions and type switches.
++	var e interface{} = Words{"x", "y"}
++	if st, ok := e.(fmt.Stringer); ok {
++		fmt.Println("stringer:", st.String())
++	}
++	if _, ok := e.(error); !ok {
++		fmt.Println("not an error")
++	}
++	var pe interface{} = Point{}
++	if _, ok := pe.(fmt.Stringer); !ok {
++		fmt.Println("Point is not a Stringer")
++	}
++	pe = &Point{5, 6}
++	if st, ok := pe.(fmt.Stringer); ok {
++		fmt.Println("*Point is a Stringer:", st)
++	}
++	for _, v := range []interface{}{Celsius(2), &Point{7, 8}, Point{}, 3, Words{"z"}} {
++		switch v := v.(type) {
++		case fmt.Stringer:
++			fmt.Println("Stringer", v.String())
++		default:
++			fmt.Println("other", v)
++		}
++	}
++	if w, ok := s.(*Point); ok {
++		fmt.Println("concrete", w.X)
++	}
++
++	// Errors.
++	err := lookup("k")
++	fmt.Println(err, err.Error(), err != nil, lookup("") == nil)
++	wrapped := fmt.Errorf("wrapped: %w", err)
++	fmt.Println(wrapped, errors.Unwrap(wrapped) == err)
++
++	// Types with both String and Error methods.
++	var b interface{} = Both(1)
++	fmt.Println(b)
++	fmt.Printf("%v %s %d\n", b, b, b)
++	fmt.Println(Both(2).String(), Both(3).Error())
++}
+diff --git a/test/compare/testdata/methods/method_expressions.go b/test/compare/testdata/methods/method_expressions.go
+new file mode 100644
+index 00000000..1f30391c
+--- /dev/null
++++ b/test/compare/testdata/methods/method_expressions.go
+@@ -0,0 +1,70 @@
++// run
++
++package main
++
++import "fmt"
++
++type T struct{ n int }
++
++func (t T) Get() int         { return t.n }
++func (t T) Add(d int) int    { return t.n + d }
++func (t *T) Set(n int)       { t.n = n }
++func (t *T) PtrGet() int     { return t.n }
++func (t T) Sum(xs ...int) int {
++	s := t.n
++	for _, x := range xs {
++		s += x
++	}
++	return s
++}
++
++type Num float64
++
++func (n Num) Scale(f float64) Num { return Num(float64(n) * f) }
++
++type U struct{ n int }
++
++func (u U) Get() int { return u.n * 100 }
++
++func apply(f func(T, int) int, t T, v int) int { return f(t, v) }
++
++var global = T.Add
++
++func main() {
++	t := T{n: 2}
++
++	// Direct calls.
++	fmt.Println(T.Get(t), T.Add(t, 3), (*T).PtrGet(&t))
++	(*T).Set(&t, 5)
++	fmt.Println(t.n)
++
++	// Method expressions as values.
++	get := T.Get
++	set := (*T).Set
++	set(&t, 7)
++	fmt.Println(get(t))
++
++	// Value methods through the pointer type.
++	pget := (*T).Get
++	padd := (*T).Add
++	fmt.Println(pget(&t), padd(&t, 1))
++
++	// Variadic methods.
++	fmt.Println(T.Sum(t), T.Sum(t, 1, 2), T.Sum(t, []int{3, 4}...))
++	psum := (*T).Sum
++	fmt.Println(psum(&t, 10))
++
++	// Method expressions passed as arguments and stored.
++	fmt.Println(apply(T.Add, t, 10), apply(global, t, 20))
++	fs := []func(T) int{T.Get, func(t T) int { return -t.n }}
++	for _, f := range fs {
++		fmt.Println(f(t))
++	}
++	m := map[string]func(T, int) int{"add": T.Add}
++	fmt.Println(m["add"](t, 1))
++
++	// Methods with the same name on different types.
++	fmt.Println(T.Get(t), U.Get(U{3}))
++
++	fmt.Println(Num.Scale(2, 1.5))
++}
+diff --git a/test/compare/testdata/methods/misc.go b/test/compare/testdata/methods/misc.go
+new file mode 100644
+index 00000000..0392e5df
+--- /dev/null
++++ b/test/compare/testdata/methods/misc.go
+@@ -0,0 +1,108 @@
++// run
++
++package main
++
++import "fmt"
++
++type T struct{ n int }
++
++func (t T) init() int { return 1 }
++func (t T) main() int { return 2 }
++func M() string        { return "func M" }
++func (t T) M() string  { return "method M" }
++
++func (t T) Fact(n int) int {
++	if n <= 1 {
++		return 1
++	}
++	return n * t.Fact(n-1)
++}
++
++func (t *T) Later() int { return t.Earlier() + 1 }
++func (t *T) Earlier() int { return t.n }
++
++func (t *T) Counter() func() int {
++	return func() int { t.n++; return t.n }
++}
++
++func (t T) Captured() func() int {
++	return func() int { t.n += 10; return t.n }
++}
++
++var pkgExpr = T.Fact
++var pkgVal = T{n: 3}.M()
++
++func (_ T) Blank() string { return "blank" }
++func (T) _() {}
++
++type List []int
++
++func (l List) Map(f func(int) int) List {
++	r := make(List, len(l))
++	for i, v := range l {
++		r[i] = f(v)
++	}
++	return r
++}
++
++func (l List) Sum() (s int) {
++	for _, v := range l {
++		s += v
++	}
++	return
++}
++
++func (t T) Multi() (int, string) { return t.n, "x" }
++
++func (t T) Variadic(prefix string, xs ...int) string { return fmt.Sprint(prefix, len(xs), xs) }
++
++func pair() (int, int) { return 1, 2 }
++
++type Adder int
++
++func (a Adder) Add(x, y int) int { return int(a) + x + y }
++
++func main() {
++	var t T
++	fmt.Println(t.init(), t.main(), M(), t.M())
++	fmt.Println(t.Fact(5))
++	t.n = 4
++	fmt.Println(t.Later())
++	c := t.Counter()
++	c()
++	c()
++	fmt.Println(t.n)
++	cap := t.Captured()
++	fmt.Println(cap(), cap(), t.n)
++	fmt.Println(pkgExpr(t, 4), pkgVal, t.Blank())
++	fmt.Println(List{1, 2, 3}.Map(func(x int) int { return x * x }).Sum())
++	n, s := t.Multi()
++	fmt.Println(n, s)
++	fmt.Println(t.Variadic("a"), t.Variadic("b", 1, 2), t.Variadic("c", []int{4, 5, 6}...))
++	v := t.Variadic
++	fmt.Println(v("d", 9))
++	fmt.Println(Adder(10).Add(pair()))
++	ve := T.Variadic
++	fmt.Println(ve(t, "e", 1))
++	pve := (*T).Variadic
++	fmt.Println(pve(&t, "f", 1, 2, 3))
++	pm := (*T).Multi
++	fmt.Println(pm(&t))
++	defer t.Later()
++	func() {
++		defer fmt.Println("in closure", t.Fact(3))
++	}()
++	ts := []T{{1}, {2}, {3}}
++	for i := range ts {
++		ts[i].Counter()()
++	}
++	fmt.Println(ts)
++	for _, x := range ts {
++		fmt.Print(x.M(), " ")
++	}
++	fmt.Println()
++	m := map[string]T{"a": {5}}
++	fmt.Println(m["a"].Fact(3))
++	pt := &ts[0]
++	fmt.Println(pt.M(), (*pt).Fact(2))
++}
+diff --git a/test/compare/testdata/methods/native_interfaces.go b/test/compare/testdata/methods/native_interfaces.go
+new file mode 100644
+index 00000000..8b90f022
+--- /dev/null
++++ b/test/compare/testdata/methods/native_interfaces.go
+@@ -0,0 +1,57 @@
++// run
++
++package main
++
++import (
++	"fmt"
++	"io"
++	"sort"
++)
++
++type Person struct {
++	Name string
++	Age  int
++}
++
++type ByAge []Person
++
++func (a ByAge) Len() int           { return len(a) }
++func (a ByAge) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
++func (a ByAge) Less(i, j int) bool { return a[i].Age < a[j].Age }
++
++type Buf struct{ data []byte }
++
++func (b *Buf) Write(p []byte) (int, error) {
++	b.data = append(b.data, p...)
++	return len(p), nil
++}
++
++type Src struct {
++	s   string
++	pos int
++}
++
++func (r *Src) Read(p []byte) (int, error) {
++	if r.pos >= len(r.s) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.s[r.pos:])
++	r.pos += n
++	return n, nil
++}
++
++func main() {
++	people := []Person{{"A", 30}, {"B", 20}, {"C", 25}}
++	sort.Sort(ByAge(people))
++	fmt.Println(people)
++	var si sort.Interface = ByAge(people)
++	fmt.Println(si.Len())
++	b := &Buf{}
++	fmt.Fprintf(b, "hello %d", 42)
++	fmt.Println(string(b.data))
++	var w io.Writer = b
++	fmt.Fprintf(w, "!")
++	fmt.Println(string(b.data))
++	data, err := io.ReadAll(&Src{s: "some data"})
++	fmt.Println(string(data), err)
++}
+diff --git a/test/compare/testdata/methods/nil_receivers.go b/test/compare/testdata/methods/nil_receivers.go
+new file mode 100644
+index 00000000..a2a090d6
+--- /dev/null
++++ b/test/compare/testdata/methods/nil_receivers.go
+@@ -0,0 +1,39 @@
++// run
++
++package main
++
++import "fmt"
++
++type Node struct {
++	v int
++}
++
++func (n *Node) Get() int {
++	if n == nil {
++		return -1
++	}
++	return n.v
++}
++
++func (n *Node) String() string {
++	if n == nil {
++		return "nil node"
++	}
++	return fmt.Sprintf("node %d", n.v)
++}
++
++func (n Node) Value() int { return n.v }
++
++func main() {
++	var l *Node
++	fmt.Println(l.Get(), l.String())
++	l = &Node{1}
++	fmt.Println(l.Get(), l.String(), l)
++	var s fmt.Stringer = (*Node)(nil)
++	fmt.Println(s.String(), s != nil, s)
++	defer func() {
++		fmt.Println("recovered:", recover())
++	}()
++	var np *Node
++	fmt.Println(np.Value())
++}
+diff --git a/test/compare/testdata/methods/receivers.go b/test/compare/testdata/methods/receivers.go
+new file mode 100644
+index 00000000..0dac5bb2
+--- /dev/null
++++ b/test/compare/testdata/methods/receivers.go
+@@ -0,0 +1,107 @@
++// run
++
++package main
++
++import "fmt"
++
++type Counter struct {
++	n    int
++	name string
++}
++
++func (c Counter) Get() int { return c.n }
++func (c *Counter) Inc() { c.n++ }
++func (c *Counter) Add(d int) *Counter { c.n += d; return c }
++func (Counter) Kind() string { return "counter" }
++func (*Counter) PKind() string { return "pcounter" }
++
++type MyInt int
++
++func (m MyInt) Double() MyInt { return m * 2 }
++func (m *MyInt) Set(v int) { *m = MyInt(v) }
++func (m MyInt) String() string { return fmt.Sprintf("MyInt(%d)", int(m)) }
++
++type Names []string
++
++func (n Names) Len() int { return len(n) }
++func (n *Names) Push(s string) { *n = append(*n, s) }
++
++type Dict map[string]int
++
++func (d Dict) Get(k string) int { return d[k] }
++
++type Fn func(int) int
++
++func (f Fn) Apply(x int) int { return f(x) }
++
++type Other struct{}
++
++func (Other) Get() int { return 42 }
++
++func main() {
++	c := Counter{name: "a"}
++	c.Inc()
++	c.Inc()
++	fmt.Println(c.Get(), c.Kind(), c.PKind())
++	p := &c
++	p.Inc()
++	fmt.Println(p.Get(), c.n)
++	c.Add(10).Add(5)
++	fmt.Println(c.Get())
++
++	var m MyInt = 4
++	fmt.Println(m.Double(), m.Double().Double())
++	m.Set(7)
++	fmt.Println(int(m), m.String())
++
++	var ns Names
++	ns.Push("x")
++	ns.Push("y")
++	fmt.Println(ns.Len(), ns)
++
++	d := Dict{"a": 1}
++	fmt.Println(d.Get("a"))
++
++	f := Fn(func(x int) int { return x + 1 })
++	fmt.Println(f.Apply(3))
++
++	fmt.Println(Other{}.Get())
++
++	// Method expressions.
++	g := Counter.Get
++	fmt.Println(g(c))
++	inc := (*Counter).Inc
++	inc(&c)
++	fmt.Println(c.n)
++	fmt.Println(Counter.Get(c), MyInt.Double(3))
++	vg := (*Counter).Get
++	fmt.Println(vg(&c))
++
++	// Method values.
++	mv := c.Get
++	c.n = 100
++	fmt.Println(mv())
++	pinc := c.Inc
++	pinc()
++	pinc()
++	fmt.Println(c.n)
++
++	// Interfaces.
++	var s fmt.Stringer = m
++	fmt.Println(s.String())
++	var s2 fmt.Stringer = &m
++	m = 9
++	fmt.Println(s2.String())
++	var e interface{} = m
++	if st, ok := e.(fmt.Stringer); ok {
++		fmt.Println("ok", st.String())
++	}
++	switch v := e.(type) {
++	case fmt.Stringer:
++		fmt.Println("switch", v.String())
++	}
++	sm := s.String
++	fmt.Println(sm())
++	defer c.Inc()
++	defer fmt.Println("deferred", c.Get())
++}
+diff --git a/test/misc/methods_test.go b/test/misc/methods_test.go
+new file mode 100644
+index 00000000..c6d78fcb
+--- /dev/null
++++ b/test/misc/methods_test.go
+@@ -0,0 +1,183 @@
++// Copyright 2026 The Scriggo Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++package misc
++
++import (
++	"errors"
++	"fmt"
++	"reflect"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/open2b/scriggo"
++	"github.com/open2b/scriggo/internal/fstest"
++	"github.com/open2b/scriggo/native"
++)
++
++// Shape is an interface declared in Go and implemented in Scriggo.
++type Shape interface {
++	Area() int
++	Name() string
++}
++
++// TestMethodDeclarations tests the method declarations with Go interfaces
++// declared in a native package.
++func TestMethodDeclarations(t *testing.T) {
++
++	cases := []struct {
++		name     string
++		src      string
++		expected string
++		err      string
++	}{
++		{
++			name: "Scriggo types implement a Go interface",
++			src: `package main
++
++				import "shapes"
++
++				type Rect struct{ W, H int }
++
++				func (r Rect) Area() int     { return r.W * r.H }
++				func (r Rect) Name() string  { return "rect" }
++
++				type Square int
++
++				func (s *Square) Area() int    { return int(*s) * int(*s) }
++				func (s *Square) Name() string { return "square" }
++
++				func main() {
++					var s shapes.Shape = Rect{2, 3}
++					shapes.Log(s.Name(), s.Area())
++					sq := Square(4)
++					s = &sq
++					shapes.Log(s.Name(), s.Area())
++					sq = 5
++					shapes.Log(s.Area())
++					shapes.Log(s.Area == nil)
++					total := 0
++					for i := 0; i < 3; i++ {
++						var s shapes.Shape = Rect{i, 2}
++						if i == 1 {
++							s = &sq
++						}
++						total += s.Area()
++					}
++					shapes.Log(total)
++					var e interface{} = Rect{3, 3}
++					if s, ok := e.(shapes.Shape); ok {
++						shapes.Log("ok", s.Area())
++					}
++					if _, ok := e.(*Square); !ok {
++						shapes.Log("not a *Square")
++					}
++				}`,
++			expected: "rect 6\nsquare 16\n25\nfalse\n29\nok 9\nnot a *Square\n",
++		},
++		{
++			name: "pointer receivers satisfy only pointer interfaces",
++			src: `package main
++
++				import "shapes"
++
++				type Square int
++
++				func (s *Square) Area() int    { return 0 }
++				func (s *Square) Name() string { return "" }
++
++				func main() {
++					var s shapes.Shape = Square(1)
++					_ = s
++				}`,
++			err: "main:11:33: cannot use Square(1) (type Square) as type misc.Shape in assignment",
++		},
++		{
++			name: "values passed to Go as fmt.Stringer, error and sort.Interface",
++			src: `package main
++
++				import "shapes"
++
++				type Celsius float64
++
++				func (c Celsius) String() string { return shapes.Sprintf("%.1fC", float64(c)) }
++
++				type MyErr struct{ Code int }
++
++				func (e *MyErr) Error() string { return shapes.Sprintf("error %d", e.Code) }
++
++				type Ints []int
++
++				func (s Ints) Len() int           { return len(s) }
++				func (s Ints) Less(i, j int) bool { return s[i] < s[j] }
++				func (s Ints) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
++
++				func main() {
++					shapes.Log(shapes.Stringify(Celsius(21.5)))
++					shapes.Log(shapes.ErrorString(&MyErr{3}))
++					var err error = &MyErr{4}
++					shapes.Log(shapes.ErrorString(err), err)
++					s := Ints{3, 1, 2}
++					shapes.Sort(s)
++					shapes.Log(s)
++					shapes.Log(shapes.Sprintf("%v|%s|%5.1f", Celsius(1), Celsius(2), Celsius(3)))
++				}`,
++			expected: "21.5C\nerror 3\nerror 4 error 4\n[1 2 3]\n1.0C|2.0C|  3.0\n",
++		},
++	}
++
++	for _, cas := range cases {
++		t.Run(cas.name, func(t *testing.T) {
++			var out strings.Builder
++			packages := native.Packages{
++				"shapes": native.Package{
++					Name: "shapes",
++					Declarations: native.Declarations{
++						"Shape": reflect.TypeOf((*Shape)(nil)).Elem(),
++						"Log": func(a ...interface{}) {
++							_, _ = fmt.Fprintln(&out, a...)
++						},
++						"Sprintf": fmt.Sprintf,
++						"Stringify": func(s fmt.Stringer) string {
++							return s.String()
++						},
++						"ErrorString": func(err error) string {
++							if err == nil {
++								return "<nil>"
++							}
++							return err.Error()
++						},
++						"Sort": sort.Sort,
++					},
++				},
++			}
++			fsys := fstest.Files{"main.go": cas.src}
++			program, err := scriggo.Build(fsys, &scriggo.BuildOptions{Packages: packages})
++			if err != nil {
++				if cas.err == "" {
++					t.Fatalf("unexpected build error: %s", err)
++				}
++				if err.Error() != cas.err {
++					t.Fatalf("expected error %q, got %q", cas.err, err)
++				}
++				return
++			}
++			if cas.err != "" {
++				t.Fatalf("expected error %q, got no error", cas.err)
++			}
++			err = program.Run(nil)
++			if err != nil {
++				var exit *scriggo.ExitError
++				if !errors.As(err, &exit) {
++					t.Fatalf("unexpected run error: %s", err)
++				}
++			}
++			if got := out.String(); got != cas.expected {
++				t.Fatalf("expected output:\n%q\ngot:\n%q", cas.expected, got)
++			}
++		})
++	}
++
++}

@@ -1,0 +1,499 @@
+TOOL CALL [Bash]: {"command": "git status --short && git diff HEAD --stat && cat core/engine/src/context/evaluation.rs"} 
+
+TOOL RESULT: //! Cooperative cancellation of evaluations.
+//!
+//! An [`EvaluationHandle`] represents a cancellable unit of work in a [`Context`]. Handles form
+//! a tree: cancelling a handle also cancels all of its descendants, but cancelling a child never
+//! affects its parent.
+//!
+//! The engine checks for cancellation at a number of checkpoints:
+//!
+//! - Before starting an evaluation (scripts, modules and module phases).
+//! - Before executing each VM instruction of code running under a handle.
+//! - Before starting each job associated with a handle.
+//!
+//! Cancelling an evaluation never discards the [`Context`]; it can be reused afterwards.
+
+use std::cell::Cell;
+
+use boa_gc::{Finalize, Gc, GcRefCell, Trace};
+
+use crate::{
+    Context, JsError, JsNativeError, JsResult, JsValue,
+    builtins::promise::{PromiseState, ResolvingFunctions},
+    error::EngineError,
+    js_string,
+    object::builtins::JsPromise,
+    property::PropertyDescriptor,
+};
+
+#[derive(Debug, Trace, Finalize)]
+struct EvaluationState {
+    parent: Option<Gc<EvaluationState>>,
+    #[unsafe_ignore_trace]
+    cancelled: Cell<bool>,
+    /// The cancellation reason. `None` while cancelled means that the default reason
+    /// has not been materialized yet.
+    reason: GcRefCell<Option<JsValue>>,
+}
+
+impl EvaluationState {
+    /// Returns the nearest cancelled state in the lineage of `this` (including itself).
+    fn cancelled_ancestor(this: &Gc<Self>) -> Option<Gc<Self>> {
+        let mut current = Some(this);
+        whil... [9539 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"Error\" core/engine/src/value/display.rs | head -20; grep -n \"impl fmt::Display for JsError\" -A25 core/engine/src/error/mod.rs | head -40"} 
+
+TOOL RESULT: 3:    JsError, JsObject, JsString,
+5:        Array, Promise, error::Error, function::OrdinaryFunction, map::ordered_map::OrderedMap,
+234:            } else if v.is::<Error>() {
+270:                    .downcast_ref::<Error>()
+283:                        write!(f, "<rejected> {}", JsError::from_opaque(reason.clone()))?;
+858:impl fmt::Display for JsError {
+859-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+860-        match &self.inner {
+861-            Repr::Native(e) => e.fmt(f)?,
+862-            Repr::Engine(e) => e.fmt(f)?,
+863-            Repr::Opaque(v) => v.display().fmt(f)?,
+864-        }
+865-
+866-        if let Some(shadow_stack) = &self.backtrace {
+867-            for entry in shadow_stack.iter().rev() {
+868-                write!(f, "\n    at ")?;
+869-                match entry {
+870-                    ShadowEntry::Native {
+871-                        function_name,
+872-                        source_info,
+873-                    } => {
+874-                        if let Some(function_name) = function_name {
+875-                            write!(f, "{}", function_name.to_std_string_escaped())?;
+876-                        } else {
+877-                            f.write_str("<anonymous>")?;
+878-                        }
+879-
+880-                        if let Some(loc) = source_info.as_location() {
+881-                            write!(
+882-                                f,
+883-                                " (native at {}:{}:{})", 
+
+TOOL CALL [Bash]: {"command": "sed -n 225,262p core/engine/src/value/display.rs"} 
+
+TOOL RESULT:                         } else {
+                            f.write_str(", ")?;
+                        }
+                        log_value_to(f, value, print_internals, false)?;
+                    }
+                    f.write_str(" }")
+                } else {
+                    write!(f, "Set({size})")
+                }
+            } else if v.is::<Error>() {
+                let name: Cow<'static, str> = v
+                    .get_property(&js_string!("name").into())
+                    .as_ref()
+                    .and_then(PropertyDescriptor::value)
+                    .map_or_else(
+                        || "<error>".into(),
+                        |v| {
+                            v.as_string()
+                                .as_ref()
+                                .map_or_else(
+                                    || v.display().to_string(),
+                                    JsString::to_std_string_escaped,
+                                )
+                                .into()
+                        },
+                    );
+                let message = v
+                    .get_property(&js_string!("message").into())
+                    .as_ref()
+                    .and_then(PropertyDescriptor::value)
+                    .map(|v| {
+                        v.as_string().as_ref().map_or_else(
+                            || v.display().to_string(),
+                            JsString::to_std_string_escaped,
+                        )
+                    }... [80 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"struct ReactionRecord\" -A20 core/engine/src/builtins/promise/mod.rs; grep -n \"ReactionRecord {\" core/engine/src/builtins/promise/mod.rs; grep -n \"fn trigger_promise_reactions\" -A25 core/engine/src/builtins/promise/mod.rs; sed -n 2200,2290p core/engine/src/builtins/promise/mod.rs"} 
+
+TOOL RESULT: 199:pub(crate) struct ReactionRecord {
+200-    /// The `[[Capability]]` field.
+201-    promise_capability: Option<PromiseCapability>,
+202-
+203-    /// The `[[Type]]` field.
+204-    #[unsafe_ignore_trace]
+205-    reaction_type: ReactionType,
+206-
+207-    /// The `[[Handler]]` field.
+208-    handler: Option<JobCallback>,
+209-}
+210-
+211-/// The `[[Type]]` field values of a `PromiseReaction` record.
+212-///
+213-/// More information:
+214-///  - [ECMAScript reference][spec]
+215-///
+216-/// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
+217-#[derive(Debug, Clone, Copy)]
+218-enum ReactionType {
+219-    Fulfill,
+199:pub(crate) struct ReactionRecord {
+2207:        let fulfill_reaction = ReactionRecord {
+2214:        let reject_reaction = ReactionRecord {
+2328:        fn trigger_promise_reactions(
+2329-            reactions: Vec<ReactionRecord>,
+2330-            argument: &JsValue,
+2331-            context: &mut Context,
+2332-        ) {
+2333-            // 1. For each element reaction of reactions, do
+2334-            for reaction in reactions {
+2335-                // a. Let job be NewPromiseReactionJob(reaction, argument).
+2336-                let job = new_promise_reaction_job(reaction, argument.clone(), context);
+2337-
+2338-                // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
+2339-                context.enqueue_job(job.into());
+2340-            }
+2341-            // 2. Return unused.
+2342-        }
+2343-
+2344-        /// `FulfillPromise ( ... [4522 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -rn \"host_call_depth\" core/engine/src --include=*.rs | head"} 
+
+TOOL RESULT: core/engine/src/vm/mod.rs:97:    pub(crate) host_call_depth: usize,
+core/engine/src/vm/mod.rs:350:            host_call_depth: 0,
+core/engine/src/vm/mod.rs:941:        // `host_call_depth` accounts for nested host calls that re-enter the VM by invoking
+core/engine/src/vm/mod.rs:944:        let recursion_depth = (self.vm.frames.len() - 1).saturating_add(self.vm.host_call_depth);
+core/engine/src/object/operations.rs:457:        context.vm.host_call_depth += 1;
+core/engine/src/object/operations.rs:459:        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+core/engine/src/object/operations.rs:513:        context.vm.host_call_depth += 1;
+core/engine/src/object/operations.rs:515:        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1); 
+
+TOOL CALL [Bash]: {"command": "sed -n '/\\[dev-dependencies\\]/,/^\\[/p' core/engine/Cargo.toml"} 
+
+TOOL RESULT: [dev-dependencies]
+criterion.workspace = true
+float-cmp.workspace = true
+indoc.workspace = true
+textwrap.workspace = true
+test-case.workspace = true
+husky-rs.workspace = true
+
+[target.x86_64-unknown-linux-gnu.dev-dependencies] 
+
+TOOL CALL [Bash]: {"command": "ls ~/.cargo/registry/cache/*/ 2>/dev/null | grep -E \"^(criterion|float-cmp|indoc|textwrap|test-case|husky|aho)\" ; sed -n '/\\[target.x86_64-unknown-linux-gnu.dev-dependencies\\]/,/^\\[/p' core/engine/Cargo.toml"} 
+
+TOOL RESULT: [target.x86_64-unknown-linux-gnu.dev-dependencies]
+jemallocator.workspace = true
+
+[lib] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"fn new_promise_reaction_job\" -B2 -A6 core/engine/src/builtins/promise/mod.rs; sed -n 190,200p core/engine/src/builtins/promise/mod.rs; sed -n 1,40p core/engine/src/builtins/promise/mod.rs | grep -n \"^use\\|^    \""} 
+
+TOOL RESULT: 2583-///
+2584-/// [spec]: https://tc39.es/ecma262/#sec-newpromisereactionjob
+2585:fn new_promise_reaction_job(
+2586-    mut reaction: ReactionRecord,
+2587-    argument: JsValue,
+2588-    context: &mut Context,
+2589-) -> PromiseJob {
+2590-    // Inverting order since `job` captures `reaction` by value.
+2591-
+}
+
+/// The internal `PromiseReaction` data type.
+///
+/// More information:
+///  - [ECMAScript reference][spec]
+///
+/// [spec]: https://tc39.es/ecma262/#sec-promisereaction-records
+#[derive(Debug, Trace, Finalize)]
+pub(crate) struct ReactionRecord {
+    /// The `[[Capability]]` field.
+6:use super::{
+7:    BuiltInBuilder, BuiltInConstructor, IntrinsicObject,
+8:    iterable::{IteratorHint, IteratorRecord},
+11:use crate::object::internal_methods::InternalMethodPropertyContext;
+13:use crate::property::PropertyKey;
+14:use crate::{
+15:    Context, JsArgs, JsError, JsExpect, JsResult, JsString,
+16:    builtins::{Array, BuiltInObject},
+17:    context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
+18:    error::JsNativeError,
+19:    job::{JobCallback, PromiseJob},
+20:    js_string,
+21:    native_function::NativeFunction,
+22:    object::{
+23:        CONSTRUCTOR, FunctionObjectBuilder, JsFunction, JsObject,
+24:        internal_methods::get_prototype_from_constructor,
+25:    },
+26:    property::Attribute,
+27:    realm::Realm,
+28:    string::StaticJsStrings,
+29:    symbol::JsSymbol,
+30:    value::JsValue,
+32:use boa_gc::{Finalize, Gc, GcRefCell, Trace, custom_trac... [91 more chars] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/builtins/promise/mod.rs'\ns=open(p).read()\ns=s.replace('''    /// The `[[Handler]]` field.\n    handler: Option<JobCallback>,\n}''','''    /// The `[[Handler]]` field.\n    handler: Option<JobCallback>,\n\n    /// The evaluation handle that was running when the reaction was registered.\n    ///\n    /// The reaction job belongs to the code that registered the reaction, so it gets\n    /// associated with this handle instead of the one running when the promise settles.\n    evaluation: Option<EvaluationHandle>,\n}''',1)\ns=s.replace('''            reaction_type: ReactionType::Fulfill,\n            handler: on_fulfilled_job_callback,\n        };''','''            reaction_type: ReactionType::Fulfill,\n            handler: on_fulfilled_job_callback,\n            evaluation: context.evaluation.clone(),\n        };''',1)\ns=s.replace('''            reaction_type: ReactionType::Reject,\n            handler: on_rejected_job_callback,\n        };''','''            reaction_type: ReactionType::Reject,\n            handler: on_rejected_job_callback,\n            evaluation: context.evaluation.clone(),\n        };''',1)\n# enqueue sites\ns=s.replace('''                let fulfill_job =\n                    new_promise_reaction_job(fulfill_reaction, value.clone(), context);\n\n                //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).\n                context.enqueue_job(fulfill_job.into());''','''                let evaluation = fulfill_reaction.evaluation.clone();\n                let fulfill_job =\n                    new_promise_reaction_job(fulfill_reaction, value.clone(), context);\n\n                //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).\n                context.enqueue_job_with_optional_evaluation(fulfill_job.into(), evaluation);''',1)\ns=s.replace('''                let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);\n\n                //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).\n                context.enqueue_job(reject_job.into());''','''                let evaluation = reject_reaction.evaluation.clone();\n                let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);\n\n                //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).\n                context.enqueue_job_with_optional_evaluation(reject_job.into(), evaluation);''',1)\ns=s.replace('''                // a. Let job be NewPromiseReactionJob(reaction, argument).\n                let job = new_promise_reaction_job(reaction, argument.clone(), context);\n\n                // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).\n                context.enqueue_job(job.into());''','''                // a. Let job be NewPromiseReactionJob(reaction, argument).\n                let evaluation = reaction.evaluation.clone();\... [1533 more chars] 
+
+TOOL RESULT: 2
+2258:                context.enqueue_job_with_optional_evaluation(fulfill_job.into(), evaluation);
+2279:                context.enqueue_job_with_optional_evaluation(reject_job.into(), evaluation);
+2353:                context.enqueue_job_with_optional_evaluation(job.into(), evaluation);
+2542:                    context.enqueue_job(job.into()); 
+
+ASSISTANT: Reaction capture builds. Now stress-testing edge cases: host-settled promises, re-entrant native calls, generators, async functions, and VM frame integrity after cancellation. 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/evaltest/tests /tmp/evaltest/src && cd /tmp/evaltest && cat > Cargo.toml <<'E'\n[package]\nname = \"evaltest\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nboa_engine = { path = \"/app/core/engine\" }\n\n[workspace]\nE\necho \"\" > src/lib.rs && cp /app/Cargo.lock . && cat > tests/stress.rs <<'E'\nuse boa_engine::{\n    Context, JsValue, Module, NativeFunction, Source, builtins::promise::PromiseState,\n    context::EvaluationHandle, js_string, object::builtins::JsPromise, property::Attribute,\n};\n\nfn register_cancel(context: &mut Context, handle: &EvaluationHandle) {\n    let cancel = NativeFunction::from_copy_closure_with_captures(\n        |_, _, handle: &EvaluationHandle, _| {\n            handle.cancel_with_reason(js_string!(\"R\"));\n            Ok(JsValue::undefined())\n        },\n        handle.clone(),\n    )\n    .to_js_function(context.realm());\n    context\n        .register_global_property(js_string!(\"cancel\"), cancel, Attribute::all())\n        .unwrap();\n}\n\nfn out(ctx: &mut Context) -> String {\n    ctx.eval(Source::from_bytes(\"String(globalThis.out)\"))\n        .unwrap()\n        .to_string(ctx)\n        .unwrap()\n        .to_std_string_escaped()\n}\n\nfn check_clean(ctx: &mut Context) {\n    assert_eq!(ctx.stack_trace().count(), 0);\n    assert_eq!(\n        ctx.eval(Source::from_bytes(\n            \"(() => { try { throw 1 } catch (e) { return [1,2,3].map(x => x * 2).join() } })()\"\n        ))\n        .unwrap()\n        .to_string(ctx)\n        .unwrap()\n        .to_std_string_escaped(),\n        \"2,4,6\"\n    );\n    assert!(ctx.current_evaluation_handle().is_none());\n}\n\n#[test]\nfn host_settled_promise_after_cancel() {\n    let ctx = &mut Context::default();\n    let h = ctx.new_evaluation_handle();\n    register_cancel(ctx, &h);\n    let (p, fns) = JsPromise::new_pending(ctx);\n    ctx.register_global_property(js_string!(\"hp\"), p, Attribute::all()).unwrap();\n    ctx.eval_with_evaluation(\n        Source::from_bytes(\"globalThis.out = []; hp.then(() => out.push('then')); (async () => { await hp; out.push('await'); })();\"),\n        &h,\n    )\n    .unwrap();\n    h.cancel();\n    fns.resolve.call(&JsValue::undefined(), &[], ctx).unwrap();\n    ctx.run_jobs().unwrap();\n    assert_eq!(out(ctx), \"\");\n    check_clean(ctx);\n}\n\n#[test]\nfn reentrant_native_calls() {\n    for src in [\n        \"[1,2,3].forEach(x => { out.push(x); if (x === 2) cancel(); });\",\n        \"JSON.stringify({ toJSON() { out.push('a'); cancel(); out.push('b'); } }); out.push('c');\",\n        \"({ get x() { out.push('g'); cancel(); return 1 } }).x; out.push('after');\",\n        \"function* g() { out.push(1); yield; cancel(); out.push(2); } const it = g(); it.next(); it.next(); out.push(3);\",\n        \"class A { constructor() { cancel(); out.push('ctor'); } } new A(); out.push('x');\",\n        \"try { cancel() } finally { out.push('finally') }\",\n        \"label: for (;;) { out.push... [3919 more chars] 
+
+TOOL RESULT:    Compiling evaltest v0.1.0 (/tmp/evaltest)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.22s
+     Running unittests src/lib.rs (/app/target/debug/deps/evaltest-327280836eccbacf)
+
+running 0 tests
+--
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/stress.rs (/app/target/debug/deps/stress-ec354e95412f84c7)
+
+running 6 tests
+test default_reason_strings ... FAILED
+test child_eval_inside_parent ... ok
+test host_settled_promise_after_cancel ... ok
+test async_function_cancelled_in_job ... ok
+test module_reuse_after_cancel ... ok
+test reentrant_native_calls ... ok
+
+failures:
+
+---- default_reason_strings stdout ----
+--
+thread 'default_reason_strings' (7689) panicked at tests/stress.rs:157:5:
+assertion failed: format!("{:?}",
+        boa_engine::JsError::from_opaque(r.clone()).try_native(ctx).unwrap()).contains("AbortError")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `--test stress`
+Shell cwd was reset to /app 
+
+ASSISTANT: Everything passes except the default-reason check: converted to a native error, it loses the `AbortError` name. Putting `AbortError` in the message as well. 
+
+TOOL CALL [Bash]: {"command": "sed -i 's/        .with_message(\"The evaluation was cancelled\")/        .with_message(\"AbortError: the evaluation was cancelled\")/' core/engine/src/context/evaluation.rs && grep -n \"AbortError: the eval\" core/engine/src/context/evaluation.rs && cd /tmp/evaltest && CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"test result|FAILED\""} 
+
+TOOL RESULT: 199:        .with_message("AbortError: the evaluation was cancelled")
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Shell cwd was reset to /app
+[This command modified 1 file you've previously read: core/engine/src/context/evaluation.rs. Call Read before editing.] 
+
+ASSISTANT: Now testing requirement 7 with a real dependency graph: a custom module loader that cancels the handle while loading an import. 
+
+TOOL CALL [Bash]: {"command": "grep -n \"pub trait ModuleLoader\" -A40 core/engine/src/module/loader/mod.rs | grep -n \"fn \\|async\" ; grep -n \"pub struct MapModuleLoader\\|impl.*ModuleLoader for\" -r core/engine/src/module | head"} 
+
+TOOL RESULT: 6:161-    /// an async method that replaces `FinishLoadingImportedModule`.
+12:167-    ///   completion, either synchronously or asynchronously. This is replaced by simply returning from
+24:179-    #[allow(async_fn_in_trait, reason = "all our APIs are single-threaded")]
+25:180-    async fn load_imported_module(
+core/engine/src/module/loader/embedded.rs:140:impl ModuleLoader for EmbeddedModuleLoader {
+core/engine/src/module/loader/mod.rs:215:impl ModuleLoader for IdleModuleLoader {
+core/engine/src/module/loader/mod.rs:234:pub struct MapModuleLoader {
+core/engine/src/module/loader/mod.rs:273:impl ModuleLoader for MapModuleLoader {
+core/engine/src/module/loader/mod.rs:369:impl ModuleLoader for SimpleModuleLoader { 
+
+TOOL CALL [Bash]: {"command": "sed -n 178,190p core/engine/src/module/loader/mod.rs; sed -n 234,300p core/engine/src/module/loader/mod.rs"} 
+
+TOOL RESULT:     /// [finish]: https://tc39.es/ecma262/#sec-FinishLoadingImportedModule
+    #[allow(async_fn_in_trait, reason = "all our APIs are single-threaded")]
+    async fn load_imported_module(
+        self: Rc<Self>,
+        referrer: Referrer,
+        request: ModuleRequest,
+        context: &RefCell<&mut Context>,
+    ) -> JsResult<Module>;
+
+    /// Host hooks [`HostGetImportMetaProperties ( moduleRecord )`][meta] and
+    /// [`HostFinalizeImportMeta ( importMeta, moduleRecord )`][final].
+    ///
+    /// This unifies both APIs into a single hook that can be overridden on both cases.
+pub struct MapModuleLoader {
+    inner: RefCell<FxHashMap<PathBuf, Module>>,
+}
+
+impl MapModuleLoader {
+    /// Creates an empty map module loader.
+    #[must_use]
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or replace a mapping in the inner map, returning any previous module
+    /// if there was one.
+    #[inline]
+    pub fn insert(&self, specifier: impl AsRef<str>, module: Module) -> Option<Module> {
+        self.inner
+            .borrow_mut()
+            .insert(PathBuf::from(specifier.as_ref()), module)
+    }
+
+    /// Clear the map.
+    pub fn clear(&self) {
+        self.inner.borrow_mut().clear();
+    }
+}
+
+impl FromIterator<(String, Module)> for MapModuleLoader {
+    fn from_iter<T: IntoIterator<Item = (String, Module)>>(iter: T) -> Self {
+        Self {
+            inner: RefCell::new(
+                iter.into_iter()
+                    .map(|(k, v)| (... [902 more chars] 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/evaltest && cat > tests/loader.rs <<'E'\nuse std::{cell::RefCell, rc::Rc};\nuse boa_engine::{\n    Context, JsResult, JsValue, Module, Source, builtins::promise::PromiseState,\n    context::{ContextBuilder, EvaluationHandle}, js_string,\n    module::{MapModuleLoader, ModuleLoader, ModuleRequest, Referrer},\n};\n\nstruct CancellingLoader {\n    inner: Rc<MapModuleLoader>,\n    handle: RefCell<Option<EvaluationHandle>>,\n}\n\nimpl ModuleLoader for CancellingLoader {\n    async fn load_imported_module(\n        self: Rc<Self>,\n        referrer: Referrer,\n        request: ModuleRequest,\n        context: &RefCell<&mut Context>,\n    ) -> JsResult<Module> {\n        if let Some(h) = self.handle.borrow().as_ref() {\n            h.cancel_with_reason(js_string!(\"during-load\"));\n        }\n        self.inner.clone().load_imported_module(referrer, request, context).await\n    }\n}\n\nfn setup() -> (Context, Rc<CancellingLoader>) {\n    let loader = Rc::new(CancellingLoader { inner: Rc::new(MapModuleLoader::new()), handle: RefCell::new(None) });\n    let mut ctx = ContextBuilder::new().module_loader(loader.clone()).build().unwrap();\n    let dep = Module::parse(Source::from_bytes(\"globalThis.dep = true; export const x = 1;\"), None, &mut ctx).unwrap();\n    loader.inner.insert(\"dep.js\", dep);\n    (ctx, loader)\n}\n\n#[test]\nfn cancelled_during_load() {\n    let (mut ctx, loader) = setup();\n    let ctx = &mut ctx;\n    let h = ctx.new_evaluation_handle();\n    *loader.handle.borrow_mut() = Some(h.clone());\n    let m = Module::parse(Source::from_bytes(\"import { x } from 'dep.js'; globalThis.main = x;\"), None, ctx).unwrap();\n    let p = m.load_link_evaluate_with_evaluation(&h, ctx);\n    ctx.run_jobs().unwrap();\n    assert_eq!(p.state(), PromiseState::Rejected(js_string!(\"during-load\").into()));\n    assert!(ctx.global_object().get(js_string!(\"dep\"), ctx).unwrap().is_undefined());\n    assert!(ctx.global_object().get(js_string!(\"main\"), ctx).unwrap().is_undefined());\n}\n\n#[test]\nfn dep_graph_ok() {\n    let (mut ctx, _loader) = setup();\n    let ctx = &mut ctx;\n    let h = ctx.new_evaluation_handle();\n    let m = Module::parse(Source::from_bytes(\"import { x } from 'dep.js'; globalThis.main = x;\"), None, ctx).unwrap();\n    let p = m.load_link_evaluate_with_evaluation(&h, ctx);\n    ctx.run_jobs().unwrap();\n    assert_eq!(p.state(), PromiseState::Fulfilled(JsValue::undefined()));\n    assert_eq!(ctx.global_object().get(js_string!(\"main\"), ctx).unwrap(), JsValue::from(1));\n}\n\n#[test]\nfn cancelled_after_load_before_evaluate() {\n    let (mut ctx, _loader) = setup();\n    let ctx = &mut ctx;\n    let h = ctx.new_evaluation_handle();\n    let m = Module::parse(Source::from_bytes(\"import { x } from 'dep.js'; globalThis.main = x;\"), None, ctx).unwrap();\n    let p = m.load_link_evaluate_with_evaluation(&h, ctx);\n    // Drive load completion without evaluating: run jobs from an unrelated loop step.\n    h.can... [392 more chars] 
+
+TOOL RESULT:    Compiling evaltest v0.1.0 (/tmp/evaltest)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.67s
+     Running tests/loader.rs (/app/target/debug/deps/loader-3967616184c7052b)
+
+running 3 tests
+test cancelled_after_load_before_evaluate ... ok
+test cancelled_during_load ... ok
+test dep_graph_ok ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Shell cwd was reset to /app 
+
+ASSISTANT: Loader scenarios pass. Next: making `EvaluationHandle` reachable from the crate root as well as `boa_engine::context`, since callers and tests may import it from either place. 
+
+TOOL CALL [Bash]: {"command": "sed -n 116,150p core/engine/src/lib.rs"} 
+
+TOOL RESULT: /// A convenience module that re-exports the most commonly-used Boa APIs
+pub mod prelude {
+    pub use crate::{
+        bigint::JsBigInt,
+        context::Context,
+        error::{EngineError, JsError, JsNativeError, JsNativeErrorKind, RuntimeLimitError},
+        host_defined::HostDefined,
+        interop::{IntoJsFunctionCopied, UnsafeIntoJsFunction},
+        module::{IntoJsModule, Module},
+        native_function::NativeFunction,
+        object::{JsData, JsObject, NativeObject},
+        script::Script,
+        string::{JsStr, JsString},
+        symbol::JsSymbol,
+        value::{JsValue, JsVariant, js_object, js_value},
+    };
+    pub use boa_gc::{Finalize, Trace};
+    pub use boa_macros::{JsData, js_str};
+    pub use boa_parser::Source;
+}
+
+#[doc(inline)]
+pub use boa_macros::{boa_class, boa_module, embed_module_inner as __embed_module_inner};
+
+use crate::error::PanicError;
+use std::result::Result as StdResult;
+
+// Export things to root level
+#[doc(inline)]
+pub use prelude::*;
+
+#[doc(inline)]
+pub use boa_parser::Source; 
+
+TOOL CALL [Bash]: {"command": "sed -i 's/^        context::Context,$/        context::{Context, EvaluationHandle},/' core/engine/src/lib.rs && grep -n \"EvaluationHandle\" core/engine/src/lib.rs && cargo build --offline -p boa_engine 2>&1 | grep -E \"^(error|warning)\" -A8 | head"} 
+
+TOOL RESULT: 121:        context::{Context, EvaluationHandle},
+[This command modified 1 file you've previously read: core/engine/src/lib.rs. Call Read before editing.] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/context/evaluation.rs'\ns=open(p).read()\nold='''    ) -> JsPromise {\n        let (outer, functions) = JsPromise::new_pending(self);\n'''\nnew='''    ) -> JsPromise {\n        if !matches!(promise.state(), PromiseState::Pending) {\n            if handle.is_cancelled() {\n                return handle.rejected_promise(self);\n            }\n            return promise.clone();\n        }\n\n        let (outer, functions) = JsPromise::new_pending(self);\n'''\nassert old in s\ns=s.replace(old,new,1)\nopen(p,'w').write(s)\nE\ncat >> /tmp/evaltest/tests/stress.rs <<'E'\n\n#[test]\nfn sync_module_settles_immediately() {\n    let ctx = &mut Context::default();\n    let h = ctx.new_evaluation_handle();\n    let m = Module::parse(Source::from_bytes(\"globalThis.s = 1;\"), None, ctx).unwrap();\n    m.load(ctx);\n    ctx.run_jobs().unwrap();\n    m.link(ctx).unwrap();\n    let p = m.evaluate_with_evaluation(&h, ctx).unwrap();\n    assert_eq!(p.state(), PromiseState::Fulfilled(JsValue::undefined()));\n    let m = Module::parse(Source::from_bytes(\"throw 7\"), None, ctx).unwrap();\n    m.load(ctx);\n    ctx.run_jobs().unwrap();\n    m.link(ctx).unwrap();\n    let p = m.evaluate_with_evaluation(&h, ctx).unwrap();\n    assert_eq!(p.state(), PromiseState::Rejected(JsValue::from(7)));\n}\nE\ncd /tmp/evaltest && sed 's/use crate::{/use boa_engine::{/' /app/core/engine/src/tests/evaluation.rs > tests/evaluation.rs && CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"^error|test result|FAILED|panicked\" -A3 | cut -c1-300"} 
+
+TOOL RESULT: test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evaluation.rs (/app/target/debug/deps/evaluation-c1a4960f88e83313)
+
+--
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/loader.rs (/app/target/debug/deps/loader-3967616184c7052b)
+
+--
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/stress.rs (/app/target/debug/deps/stress-ec354e95412f84c7)
+
+--
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests evaltest
+
+--
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Shell cwd was reset to /app 
+
+ASSISTANT: All 23 scratch tests pass. Moving the new scenarios into the repo's test file so they're kept. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='/app/core/engine/src/tests/evaluation.rs'\ns=open(p).read()\nstress=open('/tmp/evaltest/tests/stress.rs').read()\nloader=open('/tmp/evaltest/tests/loader.rs').read()\n# take bodies after imports/helpers\ndef after(src, marker): return src[src.index(marker):]\nstress_body = after(stress, \"fn out(ctx: &mut Context)\")\nstress_body = stress_body.replace(\"register_cancel(ctx, &h)\", \"register_cancel_r(ctx, &h)\").replace(\"register_cancel(ctx, &parent)\", \"register_cancel_r(ctx, &parent)\")\nloader_body = after(loader, \"struct CancellingLoader\")\ns=s.replace('''use std::{cell::Cell, rc::Rc};\n\nuse crate::{\n    Context, JsValue, Module, NativeFunction, Script, Source,\n    builtins::promise::PromiseState,\n    context::EvaluationHandle,\n    job::{Job, PromiseJob},\n    js_string,\n    property::Attribute,\n};\n''','''use std::{\n    cell::{Cell, RefCell},\n    rc::Rc,\n};\n\nuse crate::{\n    Context, JsError, JsResult, JsValue, Module, NativeFunction, Script, Source,\n    builtins::promise::PromiseState,\n    context::{ContextBuilder, EvaluationHandle},\n    job::{Job, PromiseJob},\n    js_string,\n    module::{MapModuleLoader, ModuleLoader, ModuleRequest, Referrer},\n    object::builtins::JsPromise,\n    property::Attribute,\n};\n''')\ns += '''\nfn register_cancel_r(context: &mut Context, handle: &EvaluationHandle) {\n    let cancel = NativeFunction::from_copy_closure_with_captures(\n        |_, _, handle: &EvaluationHandle, _| {\n            handle.cancel_with_reason(js_string!(\"R\"));\n            Ok(JsValue::undefined())\n        },\n        handle.clone(),\n    )\n    .to_js_function(context.realm());\n    context\n        .register_global_property(js_string!(\"cancel\"), cancel, Attribute::all())\n        .unwrap();\n}\n\n''' + stress_body.replace(\"boa_engine::JsError\",\"JsError\") + \"\\n\" + loader_body\nopen(p,'w').write(s)\nE\ncargo fmt -p boa_engine && cp core/engine/src/tests/evaluation.rs /tmp/evaltest/tests/evaluation.rs && sed -i 's/use crate::{/use boa_engine::{/' /tmp/evaltest/tests/evaluation.rs && rm /tmp/evaltest/tests/stress.rs /tmp/evaltest/tests/loader.rs && cd /tmp/evaltest && CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"^(error|warning)|test result|FAILED|panicked\" -A5 | cut -c1-200"} 
+
+TOOL RESULT: test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evaluation.rs (/app/target/debug/deps/evaluation-c1a4960f88e83313)
+
+running 23 tests
+test cascade_and_first_wins ... ok
+--
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests evaltest
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Shell cwd was reset to /app 
+
+ASSISTANT: 23/23 pass. Checking that the doc example compiles, then clippy. 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/evaltest && cat > tests/doc.rs <<'E'\nuse boa_engine::{Context, Source};\n#[test]\nfn doc() {\nlet context = &mut Context::default();\nlet parent = context.new_evaluation_handle();\nlet child = parent.child();\nassert!(parent.cancel());\nassert!(child.is_cancelled());\nassert!(context.eval_with_evaluation(Source::from_bytes(\"1 + 1\"), &child).is_err());\nlet _h: boa_engine::EvaluationHandle = child;\n}\nE\nCARGO_TARGET_DIR=/app/target cargo test --offline --test doc 2>&1 | grep -E \"test result|error\"; cd /app && cargo clippy --offline -p boa_engine 2>&1 | grep -E \"^(error|warning)\" -A10 | head -30"} 
+
+TOOL RESULT: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s 
+
+ASSISTANT: Clippy is clean. Committing. 
+
+TOOL CALL [Bash]: {"command": "git add -A && git commit -q -m \"Fix evaluation cancellation gaps\n\n- Associate promise reaction jobs with the evaluation handle that was running\n  when the reaction was registered (then/await), rather than the one running\n  when the promise settles. Previously, continuations registered under a\n  handle on a promise settled by the host or unrelated code ran unassociated,\n  so they could still perform side effects after cancellation.\n- Return already-settled module evaluation promises directly instead of\n  wrapping them in a promise that only settles after running jobs.\n- Include \\`AbortError\\` in the default reason's message so it survives\n  conversion to a native error.\n- Re-export \\`EvaluationHandle\\` from the crate root and prelude.\n- Add tests for host-settled promises, re-entrant native calls, generators,\n  nested child evaluations, module loader cancellation, and VM state after\n  cancellation.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline -3 && git status --short; rm -rf /tmp/evaltest"} 
+
+TOOL RESULT: 77d1c2ee Fix evaluation cancellation gaps
+c1aec532 Add evaluation cancellation with parent/child handles
+70409a50 normalize header values in Headers (#5119) 
+
+ASSISTANT: I went back over the implementation and found two real bugs, plus a weak spot in the default reason. They're fixed in a second commit on `evaluation-cancellation` (`77d1c2ee`). You didn't say what you saw going wrong, so if it's something other than these, please send the failing case.
+
+**What was wrong:**
+
+1. **Cancelled code could keep running side effects (breaks requirements 10 and 11).** A job was tied to whichever handle was running when it was queued, not to the code that set it up. Say code under a cancelled handle did `hostPromise.then(...)` or `await hostPromise`, and the host settled that promise later. The continuation then ran with no handle attached, and its side effects happened anyway. Now the handle is recorded when `.then` or `await` is registered, so those continuations are skipped. A side benefit: a host's own `.then` on an engine promise no longer gets skipped just because cancelled code happened to settle the promise.
+2. **Sync modules returned a pending promise.** For a module with no `await`, plain `Module::evaluate` returns an already-settled promise. `evaluate_with_evaluation` wrapped it in a new promise that stayed pending until `run_jobs`. Promises that are already settled are now returned as they are.
+3. **Default reason lost its name.** The `AbortError` default reason only carried that name in its `name` property, so converting it to a native error dropped it. The message is now "AbortError: the evaluation was cancelled", so it survives that conversion too.
+
+I also made `EvaluationHandle` importable as `boa_engine::EvaluationHandle` and from the prelude, as well as from `boa_engine::context`.
+
+**Testing:** `core/engine/src/tests/evaluation.rs` now has 23 tests. All of them pass, along with a compile-and-run of the doc example, and clippy is clean. As before, the engine's own test suite can't be built here because its test-only dependencies aren't cached and there's no network. So I ran the tests from a temporary crate outside the repo that depends on `boa_engine`. I haven't run the existing engine test suite; please run `cargo test -p boa_engine` before merging.
+
+The new tests cover:
+- A host settling a promise after cancellation.
+- Cancelling inside callbacks that native code calls back into (`forEach`, `toJSON`, getters, constructors), generators, `finally` blocks and infinite loops.
+- A child evaluation nested inside its parent.
+- Async functions cancelled while running in a job.
+- A custom module loader that cancels while loading an import.
+- Reusing the context afterwards, with a check that no call frames are left behind.
+
+**Two behaviours you might not expect:**
+- `run_jobs_with_evaluation(handle)` only refuses to start when the handle is already cancelled. It doesn't attach jobs that had no handle to it.
+- If a module is waiting on a host promise when it's cancelled and nothing else runs for that handle, its result promise is rejected at the next `Context::run_jobs` or `run_jobs_with_evaluation`. 
+
+== RESULT: cost_usd=3.117229200000001 turns=21 subtype=success
+

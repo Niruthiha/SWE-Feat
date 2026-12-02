@@ -1,0 +1,916 @@
+diff --git a/docs/config_file.md b/docs/config_file.md
+index 5afd652..540e09c 100644
+--- a/docs/config_file.md
++++ b/docs/config_file.md
+@@ -97,7 +97,7 @@ Chrome, Chrome Canary, Chromium, Firefox, IE, Opera, PhantomJS, Safari, Safari T
+     phantomjs_launch_script:     [String]  path of custom phantomjs launch script
+     proxies                      [Object]  path to options including `onlyContentTypes` and https://github.com/nodejitsu/node-http-proxy#options
+     reporter:                    [String]  name of the reporter to be used in ci mode ("tap" (default), "xunit", "dot", "teamcity") or an object implementing https://github.com/testem/testem/blob/master/docs/custom_reporter.md
+-    report_file:                 [String]  file to write test results to (stdout)
++    report_file:                 [String]  file to write test results to (stdout), supports the <launcher>, <date> and <timestamp> template variables (see below)
+     route or routes:             [Object]  overrides for assets paths
+     socket_heartbeat_timeout     [Number]  heartbeat timeout on browser socket in seconds (defaults to `browser_disconnect_timeout` if `browser_disconnect_timeout` is provided. Else, 5s)
+     src_files:                   [Array]   string or array list of files or file patterns to use
+@@ -109,14 +109,26 @@ Chrome, Chrome Canary, Chromium, Firefox, IE, Opera, PhantomJS, Safari, Safari T
+     stdout_stream                [Stream]  the stdout stream to use (defaults to `process.stdout`)
+     tap_failed_tests_only        [Boolean] log only failed tests (`not ok`) in TAP reporting
+     tap_quiet_logs               [Boolean] whether to suppress non-failing console logs (_not_ pass/fail info) in TAP reporting
++    tap_show_launcher_summary    [Boolean] append per-launcher pass/fail/skip counts to the TAP summary (false)
+     timeout:                     [Number]  timeout for a browser
+     unsafe_file_serving:         [Boolean] allow serving directories that are not in your CWD (false)
+     url:                         [String]  url server runs at (http://{host}:{port}/)
+     user_data_dir:               [String]  directory to initialize the browser user data directories (default a temporary directory)
+     watch_files:                 [Array]   string or array list of files or file patterns to watch changes of (defaults to `src_files`)
+     xunit_exclude_stack:         [Boolean] whether to exclude stack traces in xunit reporter
++    xunit_include_launcher_properties [Boolean] add a <properties> element with per-launcher results to the xunit output (false)
+     xunit_intermediate_output    [Boolean] print tap output for the xunit reporter (false)
+ 
++### Report file templates:
++
++`report_file` may contain the following template variables:
++
++    <launcher>                   the launcher name, made filesystem-safe (each of /\:*?"<>|() and each run of whitespace becomes `_`)
++    <date>                       the date the run started (YYYY-MM-DD)
++    <timestamp>                  the time the run started (YYYY-MM-DD_HH-MM-SS)
++
++When `<launcher>` is used, a separate file is written per launcher, holding only that launcher's results, while stdout still gets the combined results. For example `"report_file": "reports/<launcher>-<date>.xml"` writes `reports/Chrome-2024-01-05.xml`, `reports/Firefox-2024-01-05.xml`, ...
++
+ ### HTTPS:
+ 
+ Testem allows the test page to be served via HTTPS. To enable HTTPS either the pfx or the cert and key options need to be specificed. More details around HTTPS in Node can be found here: https://nodejs.org/dist/latest-v4.x/docs/api/https.html#https_https_createserver_options_requestlistener
+diff --git a/lib/app.js b/lib/app.js
+index ac1bd62..0c415a8 100644
+--- a/lib/app.js
++++ b/lib/app.js
+@@ -64,6 +64,8 @@ module.exports = class App extends EventEmitter {
+   start(cb) {
+     log.info('Starting ' + this.config.appMode);
+ 
++    this.validateReportFile();
++
+     return Bluebird.using(SignalListeners.with(), signalListeners => {
+       signalListeners.on('signal', err => this.exit(err));
+ 
+@@ -106,6 +108,16 @@ module.exports = class App extends EventEmitter {
+     }).asCallback(this.cleanExit);
+   }
+ 
++  validateReportFile() {
++    if (!this.reportFileName || typeof this.config.validateReportFile !== 'function') {
++      return;
++    }
++
++    let validation = this.config.validateReportFile();
++    validation.errors.forEach(error => log.error(error));
++    validation.warnings.forEach(warning => log.warn(warning));
++  }
++
+   waitForTests() {
+     log.info('Waiting for tests.');
+ 
+diff --git a/lib/config.js b/lib/config.js
+index f36a0d0..cbf0527 100644
+--- a/lib/config.js
++++ b/lib/config.js
+@@ -25,6 +25,7 @@ const Chars = require('./utils/chars');
+ const pad = require('./utils/strutils').pad;
+ const isa = require('./utils/isa');
+ const fileExists = require('./utils/fileutils').fileExists;
++const ReportFile = require('./utils/report-file');
+ const _ = require('lodash');
+ 
+ const knownBrowsers = require('./utils/known-browsers');
+@@ -472,6 +473,62 @@ class Config {
+     return options;
+   }
+ 
++  hasLauncherTemplate() {
++    return ReportFile.hasLauncherTemplate(this.get('report_file'));
++  }
++
++  hasDateTemplate() {
++    return ReportFile.hasDateTemplate(this.get('report_file'));
++  }
++
++  hasTimestampTemplate() {
++    return ReportFile.hasTimestampTemplate(this.get('report_file'));
++  }
++
++  hasAnyReportTemplate() {
++    return this.hasLauncherTemplate() || this.hasDateTemplate() || this.hasTimestampTemplate();
++  }
++
++  validateReportFile() {
++    let reportFile = this.get('report_file');
++    let result = { valid: true, errors: [], warnings: [] };
++
++    if (!reportFile) {
++      return result;
++    }
++
++    if (typeof reportFile !== 'string') {
++      result.errors.push('`report_file` must be a string');
++      result.valid = false;
++      return result;
++    }
++
++    let templatePattern = /<([^<>]*)>/g;
++    let match;
++    while ((match = templatePattern.exec(reportFile)) !== null) {
++      if (ReportFile.TEMPLATES.indexOf(match[1]) === -1) {
++        result.errors.push('Unknown template variable `' + match[0] + '` in `report_file`, supported variables are: ' +
++          ReportFile.TEMPLATES.map(name => '<' + name + '>').join(', '));
++      }
++    }
++
++    if (this.hasLauncherTemplate() && !path.extname(ReportFile.expandPath(reportFile, { launcher: 'launcher' }))) {
++      result.warnings.push('`report_file` uses <launcher> but has no file extension, consider adding one (e.g. `.xml` or `.tap`)');
++    }
++
++    result.valid = result.errors.length === 0;
++    return result;
++  }
++
++  getExpandedReportFile(launcher) {
++    let reportFile = this.get('report_file');
++    if (!reportFile) {
++      return null;
++    }
++
++    return ReportFile.expandPath(reportFile, { launcher });
++  }
++
+   getTemplateData(cb) {
+     let ret = {};
+     let options = this.getAllOptions();
+diff --git a/lib/launcher.js b/lib/launcher.js
+index d4bbd7f..927a4c6 100644
+--- a/lib/launcher.js
++++ b/lib/launcher.js
+@@ -7,11 +7,12 @@ const Bluebird = require('bluebird');
+ 
+ const template = require('./utils/strutils').template;
+ const ProcessCtl = require('./process-ctl');
++const ReportFile = require('./utils/report-file');
+ 
+ // setup graceful cleanup: removes the created directories when an uncaught exception occurs.
+ tmp.setGracefulCleanup();
+ 
+-module.exports = class Launcher {
++class Launcher {
+   constructor(name, settings, config) {
+     this.name = name;
+     this.config = config;
+@@ -145,4 +146,14 @@ module.exports = class Launcher {
+ 
+     return this.browserTmpDirectory.name;
+   }
+-};
++
++  getSanitizedName() {
++    return Launcher.sanitizeLauncherName(this.name);
++  }
++
++  static sanitizeLauncherName(name) {
++    return ReportFile.sanitizeLauncherName(name);
++  }
++}
++
++module.exports = Launcher;
+diff --git a/lib/reporters/tap_reporter.js b/lib/reporters/tap_reporter.js
+index 95faf43..a959275 100644
+--- a/lib/reporters/tap_reporter.js
++++ b/lib/reporters/tap_reporter.js
+@@ -9,6 +9,7 @@ module.exports = class TapReporter {
+     this.quietLogs = !!config.get('tap_quiet_logs');
+     this.failsOnly = !!config.get('tap_failed_tests_only');
+     this.strictSpecCompliance = !!config.get('tap_strict_spec_compliance');
++    this.showLauncherSummary = !!config.get('tap_show_launcher_summary');
+     this.stoppedOnError = null;
+     this.id = 1;
+     this.total = 0;
+@@ -18,6 +19,7 @@ module.exports = class TapReporter {
+     this.results = [];
+     this.errors = [];
+     this.logs = [];
++    this.launcherStats = {};
+     this.logProcessor = config.get('tap_log_processor');
+   }
+ 
+@@ -29,17 +31,44 @@ module.exports = class TapReporter {
+     this.display(prefix, data);
+     this.total++;
+ 
++    let stats = this.launcherStats[prefix];
++    if (!stats) {
++      stats = this.launcherStats[prefix] = { total: 0, pass: 0, skip: 0, todo: 0 };
++    }
++    stats.total++;
++
+     if (data.skipped) {
+       this.skipped++;
++      stats.skip++;
+     } else if (data.passed && !data.todo) {
+       this.pass++;
++      stats.pass++;
+     } else if (!data.passed && data.todo) {
+       this.todo++;
++      stats.todo++;
+     }
+   }
+ 
+   summaryDisplay() {
+-    return displayutils.summaryDisplay.call(this);
++    let summary = displayutils.summaryDisplay.call(this);
++
++    if (this.showLauncherSummary) {
++      summary += '\n' + this.launcherSummaryDisplay();
++    }
++
++    return summary;
++  }
++
++  launcherSummaryDisplay() {
++    let lines = ['', '# Per-launcher summary'];
++
++    Object.keys(this.launcherStats).forEach(launcher => {
++      let stats = this.launcherStats[launcher];
++      let fail = stats.total - stats.pass - stats.skip - stats.todo;
++      lines.push(`# ${launcher}: ${stats.total} tests, ${stats.pass} pass, ${fail} fail, ${stats.skip} skip`);
++    });
++
++    return lines.join('\n');
+   }
+ 
+   /*
+diff --git a/lib/reporters/xunit_reporter.js b/lib/reporters/xunit_reporter.js
+index 4757877..e42a506 100644
+--- a/lib/reporters/xunit_reporter.js
++++ b/lib/reporters/xunit_reporter.js
+@@ -7,6 +7,8 @@ module.exports = class XUnitReporter {
+   constructor(silent, out, config) {
+     this.out = out || process.stdout;
+     this.excludeStackTraces = config.get('xunit_exclude_stack');
++    this.includeLauncherProperties = !!config.get('xunit_include_launcher_properties');
++    this.launcherName = null;
+     this.silent = silent;
+     this.stoppedOnError = null;
+     this.id = 1;
+@@ -15,6 +17,7 @@ module.exports = class XUnitReporter {
+     this.skipped = 0;
+     this.todo = 0;
+     this.results = [];
++    this.launcherStats = {};
+     this.startTime = new Date();
+     this.endTime = null;
+   }
+@@ -27,15 +30,41 @@ module.exports = class XUnitReporter {
+     this.display();
+     this.total++;
+ 
++    var stats = this.launcherStats[prefix];
++    if (!stats) {
++      stats = this.launcherStats[prefix] = { total: 0, pass: 0, skipped: 0, todo: 0 };
++    }
++    stats.total++;
++
+     if (data.skipped) {
+       this.skipped++;
++      stats.skipped++;
+     } else if (data.passed && !data.todo) {
+       this.pass++;
++      stats.pass++;
+     } else if (!data.passed && data.todo) {
+       this.todo++;
++      stats.todo++;
+     }
+   }
+ 
++  setLauncherName(name) {
++    this.launcherName = name;
++  }
++
++  getLauncherStats() {
++    var result = {};
++    Object.keys(this.launcherStats).forEach(launcher => {
++      var stats = this.launcherStats[launcher];
++      result[launcher] = {
++        total: stats.total,
++        pass: stats.pass,
++        fail: stats.total - stats.pass - stats.skipped - stats.todo
++      };
++    });
++    return result;
++  }
++
+   finish() {
+     if (this.silent) {
+       return;
+@@ -57,6 +86,10 @@ module.exports = class XUnitReporter {
+     rootNode.setAttribute('timestamp', new Date().toString());
+     rootNode.setAttribute('time', `${this.duration() }`);
+ 
++    if (this.includeLauncherProperties) {
++      rootNode.appendChild(this.getLauncherPropertiesNode(doc));
++    }
++
+     for (var i = 0, len = this.results.length; i < len; i++) {
+       var testcaseNode = this.getTestResultNode(doc, this.results[i]);
+       rootNode.appendChild(testcaseNode);
+@@ -64,6 +97,32 @@ module.exports = class XUnitReporter {
+     return doc.documentElement.toString();
+   }
+ 
++  getLauncherPropertiesNode(document) {
++    var propertiesNode = document.createElement('properties');
++    var launcherStats = this.getLauncherStats();
++    var launchers = Object.keys(launcherStats);
++
++    function addProperty(name, value) {
++      var propertyNode = document.createElement('property');
++      propertyNode.setAttribute('name', name);
++      propertyNode.setAttribute('value', `${value}`);
++      propertiesNode.appendChild(propertyNode);
++    }
++
++    var launcher = this.launcherName || (launchers.length === 1 ? launchers[0] : null);
++    if (launcher) {
++      addProperty('launcher', launcher);
++    }
++    addProperty('launchers', launchers.join(','));
++
++    launchers.forEach(name => {
++      addProperty(`${name}_pass`, launcherStats[name].pass);
++      addProperty(`${name}_fail`, launcherStats[name].fail);
++    });
++
++    return propertiesNode;
++  }
++
+   display() {
+     // As the output is XML, the XUnitReporter can only write its results after all
+     // tests have finished.
+diff --git a/lib/utils/report-file.js b/lib/utils/report-file.js
+index ebae1dc..b6ce7e4 100644
+--- a/lib/utils/report-file.js
++++ b/lib/utils/report-file.js
+@@ -1,20 +1,43 @@
+ 
+-
+ const fs = require('fs');
+ const path = require('path');
+ const mkdirp = require('mkdirp');
+ const PassThrough = require('stream').PassThrough;
+ const Bluebird = require('bluebird');
+ 
+-module.exports = class ReportFile {
+-  constructor(reportFile) {
+-    this.file = reportFile;
++const LAUNCHER_TEMPLATE = '<launcher>';
++const DATE_TEMPLATE = '<date>';
++const TIMESTAMP_TEMPLATE = '<timestamp>';
++
++function pad(number) {
++  return number < 10 ? '0' + number : String(number);
++}
++
++function formatDate(date) {
++  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate());
++}
++
++function formatTimestamp(date) {
++  return formatDate(date) + '_' + pad(date.getHours()) + '-' + pad(date.getMinutes()) + '-' + pad(date.getSeconds());
++}
++
++function includes(filePath, template) {
++  return typeof filePath === 'string' && filePath.indexOf(template) !== -1;
++}
++
++class ReportFile {
++  constructor(reportFile, options) {
++    options = options || {};
++
++    this.originalFile = reportFile;
++    this.launcher = options.launcher;
++    this.file = ReportFile.expandPath(reportFile, options);
+ 
+     this.outputStream = new PassThrough();
+ 
+-    mkdirp.sync(path.dirname(path.resolve(reportFile)));
++    mkdirp.sync(path.dirname(path.resolve(this.file)));
+ 
+-    this.outputStream = fs.createWriteStream(reportFile, { flags: 'w+' });
++    this.outputStream = fs.createWriteStream(this.file, { flags: 'w+' });
+ 
+     let alreadyEnded = false;
+     function finish(data) {
+@@ -33,9 +56,66 @@ module.exports = class ReportFile {
+     });
+   }
+ 
++  getFilePath() {
++    return this.file;
++  }
++
+   close() {
+     this.outputStream.end();
+ 
+     return this.closePromise;
+   }
+-};
++
++  /*
++   * Expands the <launcher>, <date> and <timestamp> template variables of a
++   * report file path. <launcher> is only expanded when a launcher is given,
++   * the current date is used when no date is given.
++   */
++  static expandPath(filePath, options) {
++    if (typeof filePath !== 'string') {
++      return filePath;
++    }
++
++    options = options || {};
++    let date = options.date ? new Date(options.date) : new Date();
++    let expanded = filePath;
++
++    if (options.launcher !== undefined) {
++      expanded = expanded.split(LAUNCHER_TEMPLATE).join(ReportFile.sanitizeLauncherName(options.launcher));
++    }
++
++    return expanded
++      .split(DATE_TEMPLATE).join(formatDate(date))
++      .split(TIMESTAMP_TEMPLATE).join(formatTimestamp(date));
++  }
++
++  static hasLauncherTemplate(filePath) {
++    return includes(filePath, LAUNCHER_TEMPLATE);
++  }
++
++  static hasDateTemplate(filePath) {
++    return includes(filePath, DATE_TEMPLATE);
++  }
++
++  static hasTimestampTemplate(filePath) {
++    return includes(filePath, TIMESTAMP_TEMPLATE);
++  }
++
++  /*
++   * Makes a launcher name safe for use in a file name: each of /\:*?"<>|()
++   * becomes an underscore, and each run of whitespace becomes one underscore.
++   */
++  static sanitizeLauncherName(name) {
++    if (name === null || name === undefined) {
++      return 'unknown';
++    }
++
++    return String(name)
++      .replace(/[/\\:*?"<>|()]/g, '_')
++      .replace(/\s+/g, '_');
++  }
++}
++
++ReportFile.TEMPLATES = ['launcher', 'date', 'timestamp'];
++
++module.exports = ReportFile;
+diff --git a/lib/utils/reporter.js b/lib/utils/reporter.js
+index 3636fed..bf7e2e5 100644
+--- a/lib/utils/reporter.js
++++ b/lib/utils/reporter.js
+@@ -31,20 +31,53 @@ function setupReporter(name, out, config, app) {
+ }
+ 
+ 
++const INTERNAL_LAUNCHER = 'testem';
++
++function fileReporterName(config) {
++  if (config.appMode === 'dev') {
++    let devModeFileReporter = config.get('dev_mode_file_reporter');
++    if (!devModeFileReporter) {
++      log.warn('You configured a `report_file`, you may want to configure the `dev_mode_file_reporter` as well. Using the `tap` logger now.');
++      devModeFileReporter = 'tap';
++    }
++    return devModeFileReporter;
++  }
++
++  return config.get('reporter');
++}
++
+ class Reporter {
+   constructor(app, stdout, path) {
+     this.total = 0;
+     this.passed = 0;
+     this.skipped = 0;
+     this.todo = 0;
++    this.finished = false;
+ 
+-    if (path) {
+-      this.reportFile = new ReportFile(path);
+-    }
++    this.app = app;
++    this.config = app.config;
++    this.reportPath = path;
++    // all files of a run share one date so <date>/<timestamp> expand consistently
++    this.reportDate = new Date();
++    this.launcherReports = {};
++    this.perLauncher = !!path && ReportFile.hasLauncherTemplate(path);
+ 
+     let config = app.config;
++    let xunitIntermediate = path && config.get('xunit_intermediate_output') && config.get('reporter') === 'xunit';
++
++    if (this.perLauncher) {
++      // results are written to stdout combined and partitioned per launcher
++      // into files, which are created lazily when a launcher first reports
++      this.fileReporterName = xunitIntermediate ? config.get('reporter') : fileReporterName(config);
++      this.reporters = [setupReporter(xunitIntermediate ? 'tap' : config.get('reporter'), stdout, config, app)];
++      return;
++    }
+ 
+-    if (path && config.get('xunit_intermediate_output') && config.get('reporter') === 'xunit') {
++    if (path) {
++      this.reportFile = new ReportFile(path, { date: this.reportDate });
++    }
++
++    if (xunitIntermediate) {
+       this.reporters = [
+         setupReporter('tap', stdout, config, app),
+         setupReporter(config.get('reporter'), this.reportFile.outputStream, config, app)
+@@ -53,24 +86,90 @@ class Reporter {
+       this.reporters = [setupReporter(config.get('reporter'), stdout, config, app)];
+ 
+       if (path) {
+-        if (config.appMode === 'dev') {
+-          let devModeFileReporter = config.get('dev_mode_file_reporter');
+-          if (!devModeFileReporter) {
+-            log.warn('You configured a `report_file`, you may want to configure the `dev_mode_file_reporter` as well. Using the `tap` logger now.');
+-            devModeFileReporter = 'tap';
+-          }
+-          this.reporters.push(setupReporter(devModeFileReporter, this.reportFile.outputStream, config, app));
+-        } else {
+-          this.reporters.push(setupReporter(config.get('reporter'), this.reportFile.outputStream, config, app));
+-        }
++        this.reporters.push(setupReporter(fileReporterName(config), this.reportFile.outputStream, config, app));
++      }
++    }
++  }
++
++  /*
++   * Returns the file report ({ reportFile, reporter }) for the given launcher,
++   * creating it on first use. Returns undefined for results that don't belong
++   * to a real launcher (e.g. the internal "testem" launcher).
++   */
++  launcherReport(launcher) {
++    if (!this.perLauncher || launcher === null || launcher === undefined || launcher === INTERNAL_LAUNCHER) {
++      return;
++    }
++
++    let report = this.launcherReports[launcher];
++    if (!report) {
++      let reportFile = new ReportFile(this.reportPath, { launcher, date: this.reportDate });
++      let reporter = setupReporter(this.fileReporterName, reportFile.outputStream, this.config, this.app);
++      if (reporter.setLauncherName) {
++        reporter.setLauncherName(launcher);
+       }
++
++      report = this.launcherReports[launcher] = { reportFile, reporter };
++    }
++
++    return report;
++  }
++
++  launcherReporters() {
++    return Object.keys(this.launcherReports).map(launcher => this.launcherReports[launcher].reporter);
++  }
++
++  getReportFiles() {
++    if (this.reportFile) {
++      return [this.reportFile];
++    }
++
++    return Object.keys(this.launcherReports).map(launcher => this.launcherReports[launcher].reportFile);
++  }
++
++  forward(launcher, fn, args) {
++    let reporters = this.reporters.slice();
++    let report = this.launcherReport(launcher);
++    if (report) {
++      reporters.push(report.reporter);
+     }
++
++    reporters.forEach(reporter => {
++      if (reporter[fn]) {
++        reporter[fn].apply(reporter, args);
++      }
++    });
+   }
+ 
+   testStarted(name, data) {
+-    this.reporters.forEach(reporter => {
+-      if (reporter.testStarted) {
+-        reporter.testStarted(name, data);
++    this.forward(name, 'testStarted', [name, data]);
++  }
++
++  onStart(name, data) {
++    this.forward(name, 'onStart', [name, data]);
++  }
++
++  onEnd(name, data) {
++    this.forward(name, 'onEnd', [name, data]);
++  }
++
++  reportMetadata(tag, metadata) {
++    this.reporters.concat(this.launcherReporters()).forEach(reporter => {
++      if (reporter.reportMetadata) {
++        reporter.reportMetadata(tag, metadata);
++      }
++    });
++  }
++
++  finish() {
++    if (this.finished) {
++      return;
++    }
++    this.finished = true;
++
++    this.reporters.concat(this.launcherReporters()).forEach(reporter => {
++      if (reporter.finish) {
++        reporter.finish();
+       }
+     });
+   }
+@@ -78,6 +177,10 @@ class Reporter {
+   close() {
+     this.finish();
+ 
++    if (this.perLauncher) {
++      return Bluebird.all(this.getReportFiles().map(reportFile => reportFile.close()));
++    }
++
+     if (this.reportFile) {
+       return this.reportFile.close();
+     }
+@@ -101,9 +204,7 @@ class Reporter {
+       this.todo++;
+     }
+ 
+-    this.reporters.forEach(reporter => {
+-      reporter.report(name, result);
+-    });
++    this.forward(name, 'report', [name, result]);
+   }
+ }
+ 
+@@ -125,23 +226,4 @@ Reporter.with = (app, stdout, path) => Bluebird.try(() => new Reporter(app, stdo
+   return reporter.close();
+ });
+ 
+-function forwardToReporters(fn) {
+-  return function() {
+-    let args = new Array(arguments.length);
+-    for (let i = 0; i < args.length; ++i) {
+-      args[i] = arguments[i];
+-    }
+-
+-    this.reporters.forEach(reporter => {
+-      if (reporter[fn]) {
+-        reporter[fn].apply(reporter, args);
+-      }
+-    });
+-  };
+-}
+-
+-['finish', 'onStart', 'onEnd', 'reportMetadata'].forEach(fn => {
+-  Reporter.prototype[fn] = forwardToReporters(fn);
+-});
+-
+ module.exports = Reporter;
+diff --git a/tests/utils/report-templates_tests.js b/tests/utils/report-templates_tests.js
+new file mode 100644
+index 0000000..041bab2
+--- /dev/null
++++ b/tests/utils/report-templates_tests.js
+@@ -0,0 +1,224 @@
++const Bluebird = require('bluebird');
++const expect = require('chai').expect;
++const fs = require('fs');
++const path = require('path');
++const tmp = require('tmp');
++const PassThrough = require('stream').PassThrough;
++
++const ReportFile = require('../../lib/utils/report-file');
++const Reporter = require('../../lib/utils/reporter');
++const Launcher = require('../../lib/launcher');
++const Config = require('../../lib/config');
++const TapReporter = require('../../lib/reporters/tap_reporter');
++const XUnitReporter = require('../../lib/reporters/xunit_reporter');
++
++function fakeConfig(options) {
++  return {
++    get(key) {
++      return options[key];
++    }
++  };
++}
++
++describe('report file templates', function() {
++  const date = new Date(2024, 0, 5, 7, 8, 9);
++  let dir;
++
++  beforeEach(function() {
++    dir = tmp.dirSync({ unsafeCleanup: true });
++  });
++
++  afterEach(function() {
++    dir.removeCallback();
++  });
++
++  describe('ReportFile', function() {
++    it('expands date, timestamp and launcher templates', function() {
++      expect(ReportFile.expandPath('r-<launcher>-<date>-<timestamp>.xml', { launcher: 'Headless Chrome', date }))
++        .to.equal('r-Headless_Chrome-2024-01-05-2024-01-05_07-08-09.xml');
++    });
++
++    it('leaves <launcher> untouched when no launcher is given', function() {
++      expect(ReportFile.expandPath('r-<launcher>.xml', { date })).to.equal('r-<launcher>.xml');
++    });
++
++    it('uses the current date when none is given', function() {
++      expect(ReportFile.expandPath('<date>')).to.match(/^\d{4}-\d{2}-\d{2}$/);
++    });
++
++    it('detects templates', function() {
++      expect(ReportFile.hasLauncherTemplate('a-<launcher>.xml')).to.be.true();
++      expect(ReportFile.hasLauncherTemplate('a.xml')).to.be.false();
++      expect(ReportFile.hasLauncherTemplate(undefined)).to.be.false();
++      expect(ReportFile.hasDateTemplate('a-<date>.xml')).to.be.true();
++      expect(ReportFile.hasTimestampTemplate('a-<timestamp>.xml')).to.be.true();
++    });
++
++    it('sanitizes launcher names', function() {
++      expect(ReportFile.sanitizeLauncherName('a/b\\c:d*e?f"g<h>i|j(k)')).to.equal('a_b_c_d_e_f_g_h_i_j_k_');
++      expect(ReportFile.sanitizeLauncherName('Chrome   82 \t x')).to.equal('Chrome_82_x');
++      expect(ReportFile.sanitizeLauncherName(null)).to.equal('unknown');
++      expect(ReportFile.sanitizeLauncherName(undefined)).to.equal('unknown');
++    });
++
++    it('creates the expanded file including parent directories', function() {
++      let reportFile = new ReportFile(path.join(dir.name, 'nested/<launcher>/out-<date>.tap'), { launcher: 'Firefox', date });
++      expect(reportFile.getFilePath()).to.equal(path.join(dir.name, 'nested/Firefox/out-2024-01-05.tap'));
++
++      return reportFile.close().then(() => {
++        expect(fs.existsSync(reportFile.getFilePath())).to.be.true();
++      });
++    });
++  });
++
++  describe('Launcher', function() {
++    it('provides a sanitized name', function() {
++      let launcher = new Launcher('Chrome (Headless)', {}, fakeConfig({}));
++      expect(launcher.getSanitizedName()).to.equal('Chrome__Headless_');
++      expect(Launcher.sanitizeLauncherName(null)).to.equal('unknown');
++    });
++  });
++
++  describe('Config', function() {
++    function config(reportFile) {
++      let c = new Config('ci', {});
++      c.set('report_file', reportFile);
++      return c;
++    }
++
++    it('detects templates', function() {
++      let c = config('out-<launcher>-<date>.xml');
++      expect(c.hasLauncherTemplate()).to.be.true();
++      expect(c.hasDateTemplate()).to.be.true();
++      expect(c.hasTimestampTemplate()).to.be.false();
++      expect(c.hasAnyReportTemplate()).to.be.true();
++      expect(config('out.xml').hasAnyReportTemplate()).to.be.false();
++      expect(config(undefined).hasAnyReportTemplate()).to.be.false();
++    });
++
++    it('validates templates', function() {
++      expect(config('out-<launcher>.xml').validateReportFile()).to.deep.equal({ valid: true, errors: [], warnings: [] });
++
++      let unknown = config('out-<foo>.xml').validateReportFile();
++      expect(unknown.valid).to.be.false();
++      expect(unknown.errors).to.have.length(1);
++
++      let noExtension = config('out/<launcher>').validateReportFile();
++      expect(noExtension.valid).to.be.true();
++      expect(noExtension.warnings).to.have.length(1);
++    });
++
++    it('expands the report file', function() {
++      expect(config(undefined).getExpandedReportFile('Chrome')).to.be.null();
++      expect(config('out-<launcher>.xml').getExpandedReportFile('Chrome 1')).to.equal('out-Chrome_1.xml');
++    });
++  });
++
++  describe('Reporter', function() {
++    function mockApp(options) {
++      return { config: fakeConfig(Object.assign({ reporter: 'tap' }, options)) };
++    }
++
++    it('writes a file per launcher and combined results to stdout', function() {
++      let stdout = new PassThrough();
++      let reportPath = path.join(dir.name, 'out-<launcher>.tap');
++      let reporter = new Reporter(mockApp(), stdout, reportPath);
++
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.report('Firefox', { name: 'b', passed: false });
++      reporter.report('testem', { name: 'hook', passed: true });
++      reporter.report(null, { name: 'error', passed: false });
++
++      return Bluebird.resolve(reporter.close()).then(() => {
++        reporter.finish();
++
++        let files = fs.readdirSync(dir.name).sort();
++        expect(files).to.deep.equal(['out-Chrome.tap', 'out-Firefox.tap']);
++
++        let chrome = fs.readFileSync(path.join(dir.name, 'out-Chrome.tap'), 'utf8');
++        expect(chrome).to.match(/ok 1 Chrome/);
++        expect(chrome).to.match(/# tests 1/);
++        expect(chrome).not.to.match(/Firefox/);
++
++        let output = stdout.read().toString();
++        expect(output).to.match(/# tests 4/);
++        expect(output.match(/# tests/g)).to.have.length(1);
++      });
++    });
++
++    it('sets the launcher name on xunit file reporters', function() {
++      let reportPath = path.join(dir.name, 'out-<launcher>.xml');
++      let reporter = new Reporter(mockApp({ reporter: 'xunit', xunit_include_launcher_properties: true }), new PassThrough(), reportPath);
++
++      reporter.report('Chrome', { name: 'a', passed: true });
++
++      return Bluebird.resolve(reporter.close()).then(() => {
++        let xml = fs.readFileSync(path.join(dir.name, 'out-Chrome.xml'), 'utf8');
++        expect(xml).to.contain('<property name="launcher" value="Chrome"/>');
++      });
++    });
++  });
++
++  describe('TapReporter', function() {
++    it('shows a per-launcher summary when enabled', function() {
++      let stream = new PassThrough();
++      let reporter = new TapReporter(false, stream, fakeConfig({ tap_show_launcher_summary: true }));
++
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.report('Chrome', { name: 'b', passed: false });
++      reporter.report('Firefox', { name: 'c', skipped: true });
++      reporter.finish();
++
++      let output = stream.read().toString();
++      expect(output).to.contain('Per-launcher summary');
++      expect(output).to.contain('Chrome: 2 tests, 1 pass, 1 fail, 0 skip');
++      expect(output).to.contain('Firefox: 1 tests, 0 pass, 0 fail, 1 skip');
++    });
++
++    it('does not show a per-launcher summary by default', function() {
++      let stream = new PassThrough();
++      let reporter = new TapReporter(false, stream, fakeConfig({}));
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.finish();
++
++      expect(stream.read().toString()).not.to.contain('Per-launcher summary');
++    });
++  });
++
++  describe('XUnitReporter', function() {
++    it('tracks per-launcher stats', function() {
++      let reporter = new XUnitReporter(false, new PassThrough(), fakeConfig({}));
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.report('Chrome', { name: 'b', passed: false });
++      reporter.report('Firefox', { name: 'c', passed: true });
++
++      expect(reporter.getLauncherStats()).to.deep.equal({
++        Chrome: { total: 2, pass: 1, fail: 1 },
++        Firefox: { total: 1, pass: 1, fail: 0 }
++      });
++    });
++
++    it('includes launcher properties when enabled', function() {
++      let stream = new PassThrough();
++      let reporter = new XUnitReporter(false, stream, fakeConfig({ xunit_include_launcher_properties: true }));
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.report('Firefox', { name: 'b', passed: false });
++      reporter.finish();
++
++      let output = stream.read().toString();
++      expect(output).to.contain('<property name="launchers" value="Chrome,Firefox"/>');
++      expect(output).to.contain('<property name="Chrome_pass" value="1"/>');
++      expect(output).to.contain('<property name="Firefox_fail" value="1"/>');
++      expect(output).not.to.contain('name="launcher"');
++    });
++
++    it('omits launcher properties by default', function() {
++      let stream = new PassThrough();
++      let reporter = new XUnitReporter(false, stream, fakeConfig({}));
++      reporter.report('Chrome', { name: 'a', passed: true });
++      reporter.finish();
++
++      expect(stream.read().toString()).not.to.contain('<properties');
++    });
++  });
++});

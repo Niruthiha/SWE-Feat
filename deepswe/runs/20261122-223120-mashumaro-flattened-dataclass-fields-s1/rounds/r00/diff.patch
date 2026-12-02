@@ -1,0 +1,1173 @@
+diff --git a/README.md b/README.md
+index f474de6..c5e2494 100644
+--- a/README.md
++++ b/README.md
+@@ -55,6 +55,7 @@ Table of contents
+         * [`deserialize` option](#deserialize-option)
+         * [`serialization_strategy` option](#serialization_strategy-option)
+         * [`alias` option](#alias-option)
++        * [`flatten` option](#flatten-option)
+     * [Config options](#config-options)
+         * [`debug` config option](#debug-config-option)
+         * [`code_generation_options` config option](#code_generation_options-config-option)
+@@ -1263,6 +1264,71 @@ class DataClass(DataClassDictMixin):
+ x = DataClass.from_dict({"FieldA": 1, "#invalid": 2})  # DataClass(a=1, b=2)
+ ```
+ 
++#### `flatten` option
++
++This option merges the keys of a nested dataclass field into the parent dict
++instead of putting them under a separate key:
++
++```python
++from dataclasses import dataclass, field
++from typing import Optional
++from mashumaro import DataClassDictMixin, field_options
++
++@dataclass
++class Address:
++    city: str
++    street: str
++
++@dataclass
++class Person(DataClassDictMixin):
++    name: str
++    address: Address = field(metadata=field_options(flatten=True))
++    home: Address = field(
++        metadata=field_options(flatten=True, flatten_prefix=True)
++    )
++    work: Optional[Address] = field(
++        default=None,
++        metadata=field_options(
++            flatten=True,
++            flatten_rename={"city": "work_town", "street": "work_street"},
++        ),
++    )
++
++person = Person("Alice", Address("Paris", "Rue"), Address("Rome", "Via"))
++person.to_dict()
++# {'name': 'Alice', 'city': 'Paris', 'street': 'Rue',
++#  'home_city': 'Rome', 'home_street': 'Via'}
++Person.from_dict(person.to_dict()) == person  # True
++```
++
++The keys can be adjusted with one of the following mutually exclusive options:
++
++* `flatten_prefix` — a string to prepend to every key of the flattened
++  field, or `True` to use the field name followed by an underscore
++  (`"home_"` in the example above)
++* `flatten_rename` — a mapping of the nested dataclass keys to the new keys;
++  keys that are not listed are left as is
++
++The nested dataclass is serialized and deserialized with its own config, so
++its aliases, `omit_none` and other options keep working. If a flattened
++field is `Optional`, `None` produces no keys on serialization, and the field
++becomes `None` (or its default value) when none of its keys are present on
++deserialization. Flattened keys are taken into account by
++[`forbid_extra_keys`](#forbid_extra_keys-config-option).
++
++The flattened fields are validated when the class is created, and
++`InvalidFlattenField` is raised if:
++
++* the field type is not a dataclass (or an optional dataclass)
++* any of the resulting keys collides with a key of another field, including
++  [aliases](#field-aliases) of any kind
++* `flatten_rename` has keys that don't exist in the nested dataclass or
++  maps several keys to the same new key
++* `flatten_prefix` and `flatten_rename` are used together or without
++  `flatten=True`
++* the field also has an alias or the `serialize`, `deserialize` or
++  `serialization_strategy` options
++
+ ### Config options
+ 
+ If inheritance is not an empty word for you, you'll fall in love with the
+diff --git a/mashumaro/core/meta/code/builder.py b/mashumaro/core/meta/code/builder.py
+index 1807dc3..088b015 100644
+--- a/mashumaro/core/meta/code/builder.py
++++ b/mashumaro/core/meta/code/builder.py
+@@ -6,7 +6,9 @@ import sys
+ import types
+ import typing
+ import uuid
+-from contextlib import contextmanager
++from collections import Counter
++from collections.abc import Mapping
++from contextlib import contextmanager, nullcontext
+ 
+ # noinspection PyProtectedMember
+ from dataclasses import _FIELDS  # type: ignore
+@@ -72,6 +74,7 @@ from mashumaro.exceptions import (  # noqa
+     BadHookSignature,
+     ExtraKeysError,
+     InvalidFieldValue,
++    InvalidFlattenField,
+     MissingDiscriminatorError,
+     MissingField,
+     SuitableVariantNotFoundError,
+@@ -111,6 +114,35 @@ class InternalMethodName(str):
+         return self[len(self._PREFIX) : -len(self._SUFFIX)]
+ 
+ 
++class FlattenKey(typing.NamedTuple):
++    # key under which the value is serialized by default
++    name: str
++    # key under which the value is serialized by alias
++    alias: typing.Optional[str]
++    # keys accepted on deserialization
++    input_keys: typing.Tuple[str, ...]
++
++    def all_keys(self) -> typing.Set[str]:
++        keys = {self.name, *self.input_keys}
++        if self.alias is not None:
++            keys.add(self.alias)
++        return keys
++
++
++class FlattenSpec(typing.NamedTuple):
++    field_name: str
++    # dataclass type without Optional
++    type: typing.Type
++    optional: bool
++    # keys that the flattened field produces in the parent dict
++    keys: typing.List[FlattenKey]
++    prefix: typing.Optional[str]
++    # child dict key -> parent dict key (used with flatten_rename)
++    pack_map: typing.Dict[str, str]
++    # parent dict key -> child dict key
++    unpack_map: typing.Dict[str, str]
++
++
+ class CodeBuilder:
+     def __init__(
+         self,
+@@ -280,6 +312,181 @@ class CodeBuilder:
+         else:
+             return self.namespace.get(name, MISSING)
+ 
++    def get_flatten_spec(
++        self,
++        fname: str,
++        ftype: typing.Type,
++        _seen: typing.Tuple[typing.Type, ...] = (),
++    ) -> typing.Optional[FlattenSpec]:
++        metadata = self.metadatas.get(fname, {})
++        flatten = metadata.get("flatten", False)
++        prefix = metadata.get("flatten_prefix")
++        rename = metadata.get("flatten_rename")
++
++        def error(msg: str) -> InvalidFlattenField:
++            return InvalidFlattenField(fname, self.cls, msg)
++
++        if not flatten:
++            if prefix is not None or rename is not None:
++                raise error(
++                    '"flatten_prefix" and "flatten_rename" options '
++                    'require "flatten" option to be enabled'
++                )
++            return None
++        if prefix is not None and rename is not None:
++            raise error(
++                '"flatten_prefix" and "flatten_rename" options '
++                "are mutually exclusive"
++            )
++        for option in ("serialize", "deserialize", "serialization_strategy"):
++            if metadata.get(option) is not None:
++                raise error(f'"{option}" option is not supported')
++        if self.__get_field_alias(fname, ftype, metadata, self.get_config()):
++            raise error("flattened field can't have an alias")
++
++        if prefix is True:
++            prefix = f"{fname}_"
++        elif prefix is False or prefix == "":
++            prefix = None
++        elif prefix is not None and not isinstance(prefix, str):
++            raise error('"flatten_prefix" must be a string or True')
++        if rename is not None:
++            if not isinstance(rename, Mapping) or not all(
++                isinstance(k, str) and isinstance(v, str)
++                for k, v in rename.items()
++            ):
++                raise error('"flatten_rename" must be a mapping of strings')
++
++        child_type = self.get_real_type(fname, ftype)
++        if is_annotated(child_type):
++            child_type = get_args(child_type)[0]
++        optional = is_optional(child_type)
++        if optional:
++            child_type = next(
++                arg for arg in get_args(child_type) if arg is not NoneType
++            )
++        origin = typing_extensions.get_origin(child_type) or child_type
++        if not (isinstance(origin, type) and is_dataclass(origin)):
++            raise error(
++                f"{type_name(child_type, short=True)} is not a dataclass"
++            )
++        if origin in _seen:
++            raise error("recursive flattening is not supported")
++
++        child_builder = self.__class__(origin, type_args=get_args(child_type))
++        child_builder.reset()
++        child_keys = [
++            key
++            for _, keys, _ in child_builder.get_key_entries(_seen)
++            for key in keys
++        ]
++
++        if rename:
++            unknown = set(rename) - {key.name for key in child_keys}
++            if unknown:
++                raise error(
++                    f'"flatten_rename" has unknown keys of '
++                    f"{type_name(origin, short=True)}: "
++                    f"{', '.join(sorted(unknown))}"
++                )
++            duplicates = [
++                k for k, c in Counter(rename.values()).items() if c > 1
++            ]
++            if duplicates:
++                raise error(
++                    '"flatten_rename" has duplicate target keys: '
++                    f"{', '.join(sorted(duplicates))}"
++                )
++
++        keys = []
++        pack_map: typing.Dict[str, str] = {}
++        unpack_map: typing.Dict[str, str] = {}
++        for key in child_keys:
++            if prefix:
++                new_key = FlattenKey(
++                    name=prefix + key.name,
++                    alias=prefix + key.alias if key.alias else None,
++                    input_keys=tuple(prefix + k for k in key.input_keys),
++                )
++                for k in key.input_keys:
++                    unpack_map[prefix + k] = k
++            elif rename and key.name in rename:
++                new_name = rename[key.name]
++                new_key = FlattenKey(new_name, None, (new_name,))
++                pack_map[key.name] = new_name
++                if key.alias:
++                    pack_map[key.alias] = new_name
++                unpack_map[new_name] = key.alias or key.name
++            else:
++                new_key = key
++                for k in key.input_keys:
++                    unpack_map[k] = k
++            keys.append(new_key)
++
++        owners: typing.Dict[str, FlattenKey] = {}
++        for key in keys:
++            for k in key.all_keys():
++                if owners.get(k, key) is not key:
++                    raise error(f'key "{k}" is used more than once')
++                owners[k] = key
++
++        return FlattenSpec(
++            field_name=fname,
++            type=child_type,
++            optional=optional,
++            keys=keys,
++            prefix=prefix,
++            pack_map=pack_map,
++            unpack_map=unpack_map,
++        )
++
++    def get_key_entries(
++        self, _seen: typing.Tuple[typing.Type, ...] = ()
++    ) -> typing.List[
++        typing.Tuple[
++            str, typing.List[FlattenKey], typing.Optional[FlattenSpec]
++        ]
++    ]:
++        config = self.get_config()
++        entries = []
++        for fname, ftype in self.get_field_types(include_extras=True).items():
++            spec = self.get_flatten_spec(fname, ftype, _seen + (self.cls,))
++            if spec is not None:
++                keys = spec.keys
++            else:
++                metadata = self.metadatas.get(fname, {})
++                alias = self.__get_field_alias(fname, ftype, metadata, config)
++                input_keys: typing.Tuple[str, ...] = (alias or fname,)
++                if alias and config.allow_deserialization_not_by_alias:
++                    input_keys += (fname,)
++                keys = [FlattenKey(fname, alias, input_keys)]
++            entries.append((fname, keys, spec))
++
++        if any(spec is not None for _, _, spec in entries):
++            owners: typing.Dict[str, typing.Tuple[str, bool]] = {}
++            for fname, keys, spec in entries:
++                field_keys = set()
++                for key in keys:
++                    field_keys |= key.all_keys()
++                for k in sorted(field_keys):
++                    owner = owners.get(k)
++                    if owner is not None and (spec is not None or owner[1]):
++                        raise InvalidFlattenField(
++                            fname if spec is not None else owner[0],
++                            self.cls,
++                            f'key "{k}" collides with field '
++                            f'"{owner[0] if spec is not None else fname}"',
++                        )
++                    owners[k] = (fname, spec is not None)
++        return entries
++
++    def get_flatten_specs(self) -> typing.Dict[str, FlattenSpec]:
++        return {
++            fname: spec
++            for fname, _, spec in self.get_key_entries()
++            if spec is not None
++        }
++
+     def add_type_modules(self, *types_: typing.Type) -> None:
+         for t in types_:
+             module = inspect.getmodule(t)
+@@ -427,6 +634,7 @@ class CodeBuilder:
+             add_kwargs = False
+             kw_only_fields = set()
+             field_blocks = []
++            flatten_specs = self.get_flatten_specs()
+             for fname, ftype in field_types.items():
+                 field = self.dataclass_fields.get(fname)
+                 if field and not field.init:
+@@ -450,7 +658,11 @@ class CodeBuilder:
+                 filtered_fields.append((fname, alias, ftype))
+             if filtered_fields:
+                 if config.forbid_extra_keys:
+-                    allowed_keys = {f[1] or f[0] for f in filtered_fields}
++                    allowed_keys = {
++                        f[1] or f[0]
++                        for f in filtered_fields
++                        if f[0] not in flatten_specs
++                    }
+ 
+                     # If a discriminator with a field is set via config,
+                     # we should allow this field to be present in the input
+@@ -460,7 +672,16 @@ class CodeBuilder:
+                         allowed_keys.add(discr.field)
+ 
+                     if config.allow_deserialization_not_by_alias:
+-                        allowed_keys |= {f[0] for f in filtered_fields}
++                        allowed_keys |= {
++                            f[0]
++                            for f in filtered_fields
++                            if f[0] not in flatten_specs
++                        }
++
++                    for fname, _, _ in filtered_fields:
++                        spec = flatten_specs.get(fname)
++                        if spec is not None:
++                            allowed_keys |= set(spec.unpack_map)
+ 
+                     allowed_keys_str = "'" + "', '".join(allowed_keys) + "'"
+ 
+@@ -478,14 +699,21 @@ class CodeBuilder:
+                     for fname, alias, ftype in filtered_fields:
+                         self.add_type_modules(ftype)
+                         metadata = self.metadatas.get(fname, {})
+-                        field_block = FieldUnpackerCodeBlockBuilder(
++                        block_builder = FieldUnpackerCodeBlockBuilder(
+                             self, CodeLines()
+-                        ).build(
+-                            fname=fname,
+-                            ftype=ftype,
+-                            metadata=metadata,
+-                            alias=alias,
+                         )
++                        if fname in flatten_specs:
++                            field_block = block_builder.build_flattened(
++                                spec=flatten_specs[fname],
++                                metadata=metadata,
++                            )
++                        else:
++                            field_block = block_builder.build(
++                                fname=fname,
++                                ftype=ftype,
++                                metadata=metadata,
++                                alias=alias,
++                            )
+                         if field_block.in_kwargs:
+                             add_kwargs = True
+                         field_blocks.append(field_block)
+@@ -859,6 +1087,7 @@ class CodeBuilder:
+                 "omit_default", False
+             )
+             force_value = omit_default
++            flatten_specs = self.get_flatten_specs()
+             packers = {}
+             aliases = {}
+             nullable_fields = set()
+@@ -872,6 +1101,11 @@ class CodeBuilder:
+             for fname, ftype in fnames_and_types:
+                 if self.metadatas.get(fname, {}).get("serialize") == "omit":
+                     continue
++                if fname in flatten_specs:
++                    packers[fname] = self._get_flattened_field_packer(
++                        flatten_specs[fname]
++                    )
++                    continue
+                 packer, alias, could_be_none = self._get_field_packer(
+                     fname, ftype, config, force_value
+                 )
+@@ -889,10 +1123,16 @@ class CodeBuilder:
+                 or by_alias_feature
+                 and aliases
+                 or omit_default
++                or flatten_specs
+             ):
+                 kwargs = "kwargs"
+                 self.add_line("kwargs = {}")
+                 for fname, packer in packers.items():
++                    if fname in flatten_specs:
++                        self._pack_flattened_field(
++                            flatten_specs[fname], packer
++                        )
++                        continue
+                     if force_value:
+                         self.add_line(f"value = self.{fname}")
+                     alias = aliases.get(fname)
+@@ -1003,6 +1243,41 @@ class CodeBuilder:
+             else:
+                 self.add_line(return_statement.format(kwargs))
+ 
++    def _get_flattened_field_packer(self, spec: FlattenSpec) -> str:
++        return PackerRegistry.get(
++            ValueSpec(
++                type=spec.type,
++                expression="value",
++                builder=self,
++                field_ctx=FieldContext(
++                    name=spec.field_name,
++                    metadata=self.metadatas.get(spec.field_name, {}),
++                ),
++                could_be_none=False,
++                no_copy_collections=self.get_dialect_or_config_option(
++                    "no_copy_collections", ()
++                ),
++            )
++        )
++
++    def _pack_flattened_field(self, spec: FlattenSpec, packer: str) -> None:
++        self.add_line(f"value = self.{spec.field_name}")
++        if spec.optional:
++            ctx: typing.ContextManager = self.indent("if value is not None:")
++        else:
++            ctx = nullcontext()
++        with ctx:
++            if spec.prefix:
++                with self.indent(f"for k, v in {packer}.items():"):
++                    self.add_line(f"kwargs[{spec.prefix!r} + k] = v")
++            elif spec.pack_map:
++                pack_map = f"flatten_map_{uuid.uuid4().hex}"
++                self.ensure_object_imported(spec.pack_map, pack_map)
++                with self.indent(f"for k, v in {packer}.items():"):
++                    self.add_line(f"kwargs[{pack_map}.get(k, k)] = v")
++            else:
++                self.add_line(f"kwargs.update({packer})")
++
+     def _pack_method_set_value(
+         self,
+         fname: str,
+@@ -1402,6 +1677,35 @@ class FieldUnpackerCodeBlockBuilder:
+                         self._set_value(fname, unpacked_value, has_default)
+         return FieldUnpackerCodeBlock(self.lines, fname, has_default)
+ 
++    def build_flattened(
++        self, spec: FlattenSpec, metadata: typing.Mapping
++    ) -> FieldUnpackerCodeBlock:
++        fname = spec.field_name
++        has_default = self.parent.get_field_default(fname) is not MISSING
++        unpacked_value = UnpackerRegistry.get(
++            ValueSpec(
++                type=spec.type,
++                expression="value",
++                builder=self.parent,
++                field_ctx=FieldContext(name=fname, metadata=metadata),
++                could_be_none=True,
++            )
++        )
++        unpack_map = f"flatten_map_{uuid.uuid4().hex}"
++        self.parent.ensure_object_imported(spec.unpack_map, unpack_map)
++        self.add_line(
++            f"value = {{v: d[k] for k, v in {unpack_map}.items() if k in d}}"
++        )
++        if has_default or spec.optional:
++            with self.indent("if value:"):
++                self._set_value(fname, unpacked_value, has_default)
++            if not has_default:
++                with self.indent("else:"):
++                    self._set_value(fname, "None")
++        else:
++            self._set_value(fname, unpacked_value)
++        return FieldUnpackerCodeBlock(self.lines, fname, has_default)
++
+     def add_line(self, line: str) -> None:
+         self.lines.append(line)
+ 
+diff --git a/mashumaro/core/meta/mixin.py b/mashumaro/core/meta/mixin.py
+index a9df520..e5b4998 100644
+--- a/mashumaro/core/meta/mixin.py
++++ b/mashumaro/core/meta/mixin.py
+@@ -50,3 +50,10 @@ def compile_mixin_unpacker(
+     except UnresolvedTypeReferenceError:
+         if not config.allow_postponed_evaluation:
+             raise
++    if config.lazy_compilation:
++        # validate flattened fields at class creation time anyway
++        builder.reset()
++        try:
++            builder.get_key_entries()
++        except UnresolvedTypeReferenceError:
++            pass
+diff --git a/mashumaro/exceptions.py b/mashumaro/exceptions.py
+index e3d0795..8bd303f 100644
+--- a/mashumaro/exceptions.py
++++ b/mashumaro/exceptions.py
+@@ -214,3 +214,20 @@ class UnresolvedTypeReferenceError(NameError):
+ 
+ class BadDialect(ValueError):
+     pass
++
++
++class InvalidFlattenField(ValueError):
++    def __init__(self, field_name: str, holder_class: Type, msg: str):
++        self.field_name = field_name
++        self.holder_class = holder_class
++        self.msg = msg
++
++    @property
++    def holder_class_name(self) -> str:
++        return type_name(self.holder_class, short=True)
++
++    def __str__(self) -> str:
++        return (
++            f'Field "{self.field_name}" of {self.holder_class_name} '
++            f"can't be flattened: {self.msg}"
++        )
+diff --git a/mashumaro/helper.py b/mashumaro/helper.py
+index 5c98597..ab46143 100644
+--- a/mashumaro/helper.py
++++ b/mashumaro/helper.py
+@@ -1,4 +1,4 @@
+-from collections.abc import Callable
++from collections.abc import Callable, Mapping
+ from typing import Any, Optional, TypeVar, Union
+ 
+ from typing_extensions import Literal
+@@ -36,15 +36,25 @@ def field_options(
+     ] = None,
+     serialization_strategy: Optional[SerializationStrategy] = None,
+     alias: Optional[str] = None,
++    flatten: bool = False,
++    flatten_prefix: Optional[Union[str, bool]] = None,
++    flatten_rename: Optional[Mapping[str, str]] = None,
+     **kwargs: Any,
+ ) -> dict[str, Any]:
+-    return {
++    options: dict[str, Any] = {
+         "serialize": serialize,
+         "deserialize": deserialize,
+         "serialization_strategy": serialization_strategy,
+         "alias": alias,
+-        **kwargs,
+     }
++    if flatten:
++        options["flatten"] = flatten
++    if flatten_prefix is not None:
++        options["flatten_prefix"] = flatten_prefix
++    if flatten_rename is not None:
++        options["flatten_rename"] = flatten_rename
++    options.update(kwargs)
++    return options
+ 
+ 
+ class _PassThrough(SerializationStrategy):
+diff --git a/tests/test_flatten.py b/tests/test_flatten.py
+new file mode 100644
+index 0000000..cb53dd8
+--- /dev/null
++++ b/tests/test_flatten.py
+@@ -0,0 +1,582 @@
++from dataclasses import dataclass, field
++from typing import Generic, Optional, TypeVar
++
++import pytest
++from typing_extensions import Annotated
++
++from mashumaro import DataClassDictMixin, field_options
++from mashumaro.codecs import BasicDecoder, BasicEncoder
++from mashumaro.config import TO_DICT_ADD_BY_ALIAS_FLAG, BaseConfig
++from mashumaro.exceptions import (
++    ExtraKeysError,
++    InvalidFlattenField,
++    MissingField,
++)
++from mashumaro.mixins.json import DataClassJSONMixin
++from mashumaro.types import Alias
++
++T = TypeVar("T")
++
++
++@dataclass
++class Address(DataClassDictMixin):
++    city: str
++    street: str = "main"
++
++
++@dataclass
++class AliasedAddress(DataClassDictMixin):
++    city: str
++    zip_code: str = field(metadata=field_options(alias="zip"))
++
++    class Config(BaseConfig):
++        serialize_by_alias = True
++
++
++@dataclass
++class PlainAddress:
++    city: str
++    street: str
++
++
++@dataclass
++class GenericBox(Generic[T]):
++    value: T
++
++
++@dataclass
++class RecursiveNode:
++    value: int
++    child: Optional["RecursiveNode"] = field(
++        default=None, metadata=field_options(flatten=True)
++    )
++
++
++def test_field_options_flatten():
++    assert field_options(
++        flatten=True, flatten_prefix="p_", flatten_rename={"a": "b"}
++    ) == {
++        "serialize": None,
++        "deserialize": None,
++        "serialization_strategy": None,
++        "alias": None,
++        "flatten": True,
++        "flatten_prefix": "p_",
++        "flatten_rename": {"a": "b"},
++    }
++
++
++def test_flatten():
++    @dataclass
++    class Person(DataClassDictMixin):
++        name: str
++        address: Address = field(metadata=field_options(flatten=True))
++
++    obj = Person("John", Address("Paris", "Rue"))
++    d = {"name": "John", "city": "Paris", "street": "Rue"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++    assert Person.from_dict({"name": "John", "city": "Paris"}) == Person(
++        "John", Address("Paris")
++    )
++
++
++def test_flatten_missing_child_field():
++    @dataclass
++    class Person(DataClassDictMixin):
++        address: Address = field(metadata=field_options(flatten=True))
++
++    with pytest.raises(MissingField) as exc_info:
++        Person.from_dict({})
++    assert exc_info.value.field_name == "city"
++    assert exc_info.value.holder_class is Address
++
++
++def test_flatten_prefix_str():
++    @dataclass
++    class Person(DataClassDictMixin):
++        home: Address = field(
++            metadata=field_options(flatten=True, flatten_prefix="h.")
++        )
++
++    obj = Person(Address("Paris", "Rue"))
++    d = {"h.city": "Paris", "h.street": "Rue"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++
++
++def test_flatten_prefix_true():
++    @dataclass
++    class Person(DataClassDictMixin):
++        home: Address = field(
++            metadata=field_options(flatten=True, flatten_prefix=True)
++        )
++        work: Address = field(
++            metadata=field_options(flatten=True, flatten_prefix=True)
++        )
++
++    obj = Person(Address("Paris", "Rue"), Address("Rome", "Via"))
++    d = {
++        "home_city": "Paris",
++        "home_street": "Rue",
++        "work_city": "Rome",
++        "work_street": "Via",
++    }
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++
++
++def test_flatten_rename():
++    @dataclass
++    class Person(DataClassDictMixin):
++        name: str
++        address: Address = field(
++            metadata=field_options(
++                flatten=True, flatten_rename={"city": "town"}
++            )
++        )
++
++    obj = Person("John", Address("Paris", "Rue"))
++    d = {"name": "John", "town": "Paris", "street": "Rue"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++
++
++def test_flatten_child_keeps_own_config():
++    @dataclass
++    class Person(DataClassDictMixin):
++        address: AliasedAddress = field(metadata=field_options(flatten=True))
++        work: AliasedAddress = field(
++            metadata=field_options(
++                flatten=True,
++                flatten_rename={"zip_code": "work_zip", "city": "work_city"},
++            )
++        )
++
++    obj = Person(AliasedAddress("Paris", "1"), AliasedAddress("Rome", "2"))
++    d = {"city": "Paris", "zip": "1", "work_city": "Rome", "work_zip": "2"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++
++
++def test_flatten_collision_inside_flattened_field():
++    with pytest.raises(InvalidFlattenField, match='key "city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: AliasedAddress = field(
++                metadata=field_options(flatten=True)
++            )
++            work: AliasedAddress = field(
++                metadata=field_options(
++                    flatten=True, flatten_rename={"zip_code": "work_zip"}
++                )
++            )
++
++
++def test_flatten_child_omit_none():
++    @dataclass
++    class Child(DataClassDictMixin):
++        a: Optional[int] = None
++        b: Optional[int] = None
++
++        class Config(BaseConfig):
++            omit_none = True
++
++    @dataclass
++    class Parent(DataClassDictMixin):
++        child: Child = field(metadata=field_options(flatten=True))
++        c: Optional[int] = None
++
++    assert Parent(Child(a=1)).to_dict() == {"a": 1, "c": None}
++
++
++def test_flatten_with_by_alias_flag():
++    @dataclass
++    class Child(DataClassDictMixin):
++        a: int = field(metadata=field_options(alias="A"))
++
++        class Config(BaseConfig):
++            code_generation_options = [TO_DICT_ADD_BY_ALIAS_FLAG]
++
++    @dataclass
++    class Parent(DataClassDictMixin):
++        child: Child = field(
++            metadata=field_options(flatten=True, flatten_prefix="c_")
++        )
++        renamed: Child = field(
++            metadata=field_options(flatten=True, flatten_rename={"a": "r"})
++        )
++
++        class Config(BaseConfig):
++            code_generation_options = [TO_DICT_ADD_BY_ALIAS_FLAG]
++
++    obj = Parent(Child(1), Child(2))
++    assert obj.to_dict() == {"c_a": 1, "r": 2}
++    assert obj.to_dict(by_alias=True) == {"c_A": 1, "r": 2}
++    assert Parent.from_dict({"c_A": 1, "r": 2}) == obj
++
++
++def test_flatten_optional():
++    @dataclass
++    class Person(DataClassDictMixin):
++        name: str
++        address: Optional[Address] = field(
++            metadata=field_options(flatten=True)
++        )
++
++    obj = Person("John", Address("Paris", "Rue"))
++    d = {"name": "John", "city": "Paris", "street": "Rue"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++    assert Person("John", None).to_dict() == {"name": "John"}
++    assert Person.from_dict({"name": "John"}) == Person("John", None)
++
++
++def test_flatten_optional_with_default():
++    default = Address("Default")
++
++    @dataclass
++    class Person(DataClassDictMixin):
++        address: Optional[Address] = field(
++            default=None,
++            metadata=field_options(flatten=True, flatten_prefix=True),
++        )
++        other: Address = field(
++            default_factory=lambda: default,
++            metadata=field_options(flatten=True, flatten_prefix=True),
++        )
++
++    assert Person.from_dict({}) == Person(None, default)
++    obj = Person(Address("A", "B"), Address("C", "D"))
++    assert obj.to_dict() == {
++        "address_city": "A",
++        "address_street": "B",
++        "other_city": "C",
++        "other_street": "D",
++    }
++    assert Person.from_dict(obj.to_dict()) == obj
++
++
++def test_flatten_forbid_extra_keys():
++    @dataclass
++    class Child(DataClassDictMixin):
++        a: int
++        b: int = field(metadata=field_options(alias="B"))
++
++        class Config(BaseConfig):
++            allow_deserialization_not_by_alias = True
++
++    @dataclass
++    class Parent(DataClassDictMixin):
++        x: int
++        child: Child = field(
++            metadata=field_options(flatten=True, flatten_prefix="c_")
++        )
++
++        class Config(BaseConfig):
++            forbid_extra_keys = True
++
++    assert Parent.from_dict({"x": 1, "c_a": 2, "c_B": 3}) == Parent(
++        1, Child(2, 3)
++    )
++    assert Parent.from_dict({"x": 1, "c_a": 2, "c_b": 3}) == Parent(
++        1, Child(2, 3)
++    )
++    with pytest.raises(ExtraKeysError) as exc_info:
++        Parent.from_dict({"x": 1, "c_a": 2, "c_B": 3, "child": {}})
++    assert exc_info.value.extra_keys == {"child"}
++    with pytest.raises(ExtraKeysError) as exc_info:
++        Parent.from_dict({"x": 1, "a": 2, "c_a": 2, "c_B": 3})
++    assert exc_info.value.extra_keys == {"a"}
++
++
++def test_flatten_nested():
++    @dataclass
++    class Inner(DataClassDictMixin):
++        z: int
++
++    @dataclass
++    class Middle(DataClassDictMixin):
++        y: int
++        inner: Inner = field(
++            metadata=field_options(flatten=True, flatten_prefix="in_")
++        )
++
++    @dataclass
++    class Outer(DataClassDictMixin):
++        x: int
++        middle: Middle = field(
++            metadata=field_options(
++                flatten=True, flatten_rename={"in_z": "zz"}
++            )
++        )
++
++    obj = Outer(1, Middle(2, Inner(3)))
++    d = {"x": 1, "y": 2, "zz": 3}
++    assert obj.to_dict() == d
++    assert Outer.from_dict(d) == obj
++
++
++def test_flatten_nested_collision():
++    @dataclass
++    class Inner(DataClassDictMixin):
++        x: int
++
++    @dataclass
++    class Middle(DataClassDictMixin):
++        inner: Inner = field(metadata=field_options(flatten=True))
++
++    with pytest.raises(InvalidFlattenField, match='key "x"'):
++
++        @dataclass
++        class Outer(DataClassDictMixin):
++            x: int
++            middle: Middle = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_plain_dataclass_child():
++    @dataclass
++    class Person(DataClassDictMixin):
++        address: PlainAddress = field(
++            metadata=field_options(flatten=True, flatten_prefix=True)
++        )
++
++    obj = Person(PlainAddress("Paris", "Rue"))
++    d = {"address_city": "Paris", "address_street": "Rue"}
++    assert obj.to_dict() == d
++    assert Person.from_dict(d) == obj
++
++
++def test_flatten_generic_child():
++    @dataclass
++    class Holder(DataClassDictMixin):
++        box: GenericBox[int] = field(metadata=field_options(flatten=True))
++
++    assert Holder(GenericBox(1)).to_dict() == {"value": 1}
++    assert Holder.from_dict({"value": "2"}) == Holder(GenericBox(2))
++
++
++def test_flatten_with_codecs():
++    @dataclass
++    class Person:
++        name: str
++        address: Address = field(
++            metadata=field_options(flatten=True, flatten_prefix=True)
++        )
++
++    obj = Person("John", Address("Paris", "Rue"))
++    d = {"name": "John", "address_city": "Paris", "address_street": "Rue"}
++    assert BasicEncoder(Person).encode(obj) == d
++    assert BasicDecoder(Person).decode(d) == obj
++
++
++def test_flatten_json_mixin():
++    @dataclass
++    class Child(DataClassJSONMixin):
++        a: int
++
++    @dataclass
++    class Parent(DataClassJSONMixin):
++        child: Child = field(metadata=field_options(flatten=True))
++        b: int = 0
++
++    obj = Parent(Child(1), 2)
++    assert obj.to_json() == '{"a": 1, "b": 2}'
++    assert Parent.from_json('{"a": 1, "b": 2}') == obj
++
++
++def test_flatten_lazy_compilation_still_validates():
++    with pytest.raises(InvalidFlattenField):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            city: str
++            address: Address = field(metadata=field_options(flatten=True))
++
++            class Config(BaseConfig):
++                lazy_compilation = True
++
++
++@pytest.mark.parametrize(
++    "metadata",
++    [
++        field_options(flatten=True),
++        field_options(flatten=True, flatten_rename={"street": "city"}),
++    ],
++)
++def test_flatten_collision_with_field_name(metadata):
++    with pytest.raises(InvalidFlattenField, match='key "city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            city: str
++            address: Address = field(metadata=metadata)
++
++
++def test_flatten_collision_with_metadata_alias():
++    with pytest.raises(InvalidFlattenField, match='key "city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            town: str = field(metadata=field_options(alias="city"))
++            address: Address = field(
++                default_factory=lambda: Address("x"),
++                metadata=field_options(flatten=True),
++            )
++
++
++def test_flatten_collision_with_annotated_alias():
++    with pytest.raises(InvalidFlattenField, match='key "city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(metadata=field_options(flatten=True))
++            town: Annotated[str, Alias("city")] = "x"
++
++
++def test_flatten_collision_with_config_alias():
++    with pytest.raises(InvalidFlattenField, match='key "home_city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            town: str
++            home: Address = field(
++                metadata=field_options(flatten=True, flatten_prefix=True)
++            )
++
++            class Config(BaseConfig):
++                aliases = {"town": "home_city"}
++
++
++def test_flatten_collision_with_child_alias():
++    with pytest.raises(InvalidFlattenField, match='key "zip"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            zip: str
++            address: AliasedAddress = field(
++                metadata=field_options(flatten=True)
++            )
++
++
++def test_flatten_collision_between_flattened_fields():
++    with pytest.raises(InvalidFlattenField, match='key "city"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            home: Address = field(metadata=field_options(flatten=True))
++            work: Address = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_non_dataclass():
++    with pytest.raises(InvalidFlattenField, match="is not a dataclass"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            x: int = field(metadata=field_options(flatten=True))
++
++    with pytest.raises(InvalidFlattenField, match="is not a dataclass"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            x: Optional[dict] = field(metadata=field_options(flatten=True))
++
++
++def test_flatten_invalid_rename_keys():
++    with pytest.raises(InvalidFlattenField, match="unknown keys.*country"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(
++                    flatten=True, flatten_rename={"country": "c"}
++                )
++            )
++
++
++def test_flatten_duplicate_rename_targets():
++    with pytest.raises(InvalidFlattenField, match="duplicate target keys"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(
++                    flatten=True,
++                    flatten_rename={"city": "x", "street": "x"},
++                )
++            )
++
++
++def test_flatten_invalid_rename_type():
++    with pytest.raises(InvalidFlattenField, match="mapping of strings"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(flatten=True, flatten_rename={"a": 1})
++            )
++
++
++def test_flatten_prefix_and_rename_are_mutually_exclusive():
++    with pytest.raises(InvalidFlattenField, match="mutually exclusive"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(
++                    flatten=True,
++                    flatten_prefix="a_",
++                    flatten_rename={"city": "c"},
++                )
++            )
++
++
++def test_flatten_invalid_prefix_type():
++    with pytest.raises(InvalidFlattenField, match="string or True"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(flatten=True, flatten_prefix=1)
++            )
++
++
++@pytest.mark.parametrize(
++    "metadata",
++    [
++        field_options(flatten_prefix="a_"),
++        field_options(flatten_rename={"city": "c"}),
++    ],
++)
++def test_flatten_options_require_flatten(metadata):
++    with pytest.raises(InvalidFlattenField, match="require"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(metadata=metadata)
++
++
++def test_flatten_with_alias():
++    with pytest.raises(InvalidFlattenField, match="alias"):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(flatten=True, alias="addr")
++            )
++
++
++def test_flatten_with_serialize_option():
++    with pytest.raises(InvalidFlattenField, match='"serialize"'):
++
++        @dataclass
++        class Person(DataClassDictMixin):
++            address: Address = field(
++                metadata=field_options(flatten=True, serialize=str)
++            )
++
++
++def test_flatten_recursive():
++    with pytest.raises(InvalidFlattenField, match="recursive"):
++        BasicEncoder(RecursiveNode)

@@ -7,6 +7,7 @@ This repo holds the harness, task lists, prompts and analysis for the scattering
 - **[`ISOLATION.md`](ISOLATION.md)** explains every isolation mechanism: network allowlist, disabled web tools and MCP, empty HOME, credentials, hidden tests, blind feedback. It also covers what was *not* disabled (account skills, SWE-Pro git identity), with per-run checks.
 - **[`analysis/STATISTICS.md`](analysis/STATISTICS.md)** documents the statistics: variables, every test, the corrections, the decisions and caveats, and the results at 82 runs.
 - **[`analysis/xbench/README.md`](analysis/xbench/README.md)** is the replication guide for the later cross-benchmark study (132 runs: these 82 plus 50 DeepSWE runs in `deepswe/`). It covers the four research questions, every script and output, the rebuild order, what is withheld and why, the corrections log and the 2026-12-01 clean-up.
+- **[`analysis/traces/README.md`](analysis/traces/README.md)** is the starting point for new analyses of the agent traces. It shows where the raw transcripts of all 132 runs are and gives three flat CSVs built straight from them (runs, rounds, tool calls), with the outcome and confound columns for modelling.
 
 The question: when the agent's diff is spread across more files and packages, does the agent explore more and cost more?
 

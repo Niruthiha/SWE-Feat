@@ -1,0 +1,234 @@
+ASSISTANT: Tenth round with no details. I've checked behaviour against the spec, an independent review, and the full existing test suite. What's left is to re-read the final code as a whole, rather than as a series of patches, looking for anything subtle I've stopped seeing. 
+
+TOOL CALL [Bash]: {"command": "sed -n 60,215p core/engine/src/context/evaluation.rs"} 
+
+TOOL RESULT: ///
+/// # Examples
+///
+/// ```
+/// use boa_engine::{Context, Source};
+///
+/// let context = &mut Context::default();
+/// let parent = context.new_evaluation_handle();
+/// let child = parent.child();
+///
+/// assert!(parent.cancel());
+/// assert!(child.is_cancelled());
+///
+/// assert!(
+///     context
+///         .eval_with_evaluation(Source::from_bytes("1 + 1"), &child)
+///         .is_err()
+/// );
+/// ```
+#[derive(Debug, Clone, Trace, Finalize, JsData)]
+pub struct EvaluationHandle {
+    inner: Gc<EvaluationState>,
+    /// Whether jobs associated with this view of the handle are skipped when the handle
+    /// is cancelled.
+    ///
+    /// Engine-internal continuations (e.g. resuming an async function after an `await`) are
+    /// associated with a non-skippable view, so they still run after a cancellation: the
+    /// cancellation checkpoints then stop the user code, and the continuation settles the
+    /// corresponding promises with the cancellation reason instead of leaving them pending.
+    #[unsafe_ignore_trace]
+    skippable: bool,
+}
+
+impl EvaluationHandle {
+    fn with_parent(parent: Option<Gc<EvaluationState>>) -> Self {
+        Self {
+            inner: Gc::new(EvaluationState {
+                parent,
+                cancelled: Cell::new(false),
+                reason: GcRefCell::new(None),
+            }),
+            skippable: true,
+        }
+    }
+
+    /// Gets a view of this handle whose associated jobs are not skipped on cancellation.
+    pub(crate) fn observer... [3876 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 215,520p core/engine/src/context/evaluation.rs"} 
+
+TOOL RESULT:             .expect("rejecting a new promise cannot fail");
+        promise
+    }
+
+    /// Maps the errors produced by cancellation checkpoints into the cancellation reason.
+    pub(crate) fn map_error(&self, err: JsError, context: &Context) -> JsError {
+        if self.is_cancelled() && is_cancellation(&err) {
+            return self.cancellation_error(context);
+        }
+        err
+    }
+}
+
+/// Returns `true` if `err` was produced by a cancellation checkpoint.
+pub(crate) fn is_cancellation(err: &JsError) -> bool {
+    matches!(err.as_engine(), Some(EngineError::Cancelled))
+}
+
+/// Creates the default cancellation reason.
+///
+/// This is an `Error` instance whose `name` is `AbortError`.
+fn abort_error(context: &Context) -> JsValue {
+    let error = JsObject::from_proto_and_data_with_shared_shape(
+        context.root_shape(),
+        context.intrinsics().constructors().error().prototype(),
+        Error::new(ErrorKind::Error),
+    )
+    .upcast();
+    for (key, value) in [
+        (
+            js_string!("message"),
+            js_string!("AbortError: the evaluation was cancelled"),
+        ),
+        (js_string!("name"), js_string!("AbortError")),
+    ] {
+        error.insert_property(
+            key,
+            PropertyDescriptor::builder()
+                .value(value)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true),
+        );
+    }
+    error.into()
+}
+
+/// An async context suspended on an `await` while running und... [8971 more chars] 
+
+TOOL CALL [Bash]: {"command": "cat >> core/engine/src/tests/evaluation.rs <<'E'\n\n#[test]\nfn nested_unrelated_evaluation_stops_when_enclosing_is_cancelled() {\n    let ctx = &mut Context::default();\n    let outer = ctx.new_evaluation_handle();\n    let inner = ctx.new_evaluation_handle();\n    register_cancel_r(ctx, &outer);\n    let nested = NativeFunction::from_copy_closure_with_captures(\n        |_, args, inner: &EvaluationHandle, ctx| {\n            let src = args\n                .first()\n                .cloned()\n                .unwrap_or_default()\n                .to_string(ctx)?\n                .to_std_string_escaped();\n            ctx.eval_with_evaluation(Source::from_bytes(&src), inner)\n        },\n        inner.clone(),\n    )\n    .to_js_function(ctx.realm());\n    ctx.register_global_property(js_string!(\"nested\"), nested, Attribute::all())\n        .unwrap();\n\n    let err = ctx\n        .eval_with_evaluation(\n            Source::from_bytes(\n                \"globalThis.out = [];\n                 try { nested(\\\"cancel(); out.push('BAD inner'); Promise.resolve().then(() => out.push('inner job'));\\\"); }\n                 catch (e) { out.push('BAD caught'); }\n                 out.push('BAD outer');\",\n            ),\n            &outer,\n        )\n        .unwrap_err();\n    assert_eq!(err.into_opaque(ctx).unwrap(), js_string!(\"R\").into());\n    assert_eq!(out(ctx), \"\");\n    assert!(!inner.is_cancelled());\n\n    // The inner handle is still usable.\n    ctx.eval_with_evaluation(\n        Source::from_bytes(\"Promise.resolve().then(() => out.push('inner ok'))\"),\n        &inner,\n    )\n    .unwrap();\n    ctx.run_jobs().unwrap();\n    assert_eq!(out(ctx), \"inner ok\");\n    check_clean(ctx);\n}\nE\ncargo fmt -p boa_engine; mkdir -p /tmp/evaltest/tests /tmp/evaltest/src && cd /tmp/evaltest && printf '[package]\\nname = \"evaltest\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n\\n[dependencies]\\nboa_engine = { path = \"/app/core/engine\" }\\n\\n[workspace]\\n' > Cargo.toml && echo > src/lib.rs && cp /app/Cargo.lock . && sed 's/use crate::{/use boa_engine::{/; s/crate::job::NativeAsyncJob/boa_engine::job::NativeAsyncJob/; s/    assert!(ctx.suspended_awaits.len() < 64 \\* 2);//' /app/core/engine/src/tests/evaluation.rs > tests/evaluation.rs && CARGO_TARGET_DIR=/app/target cargo test --offline nested_unrelated 2>&1 | grep -E \"^error|test nested|left|right\" -A2 | head"} 
+
+TOOL RESULT: test nested_unrelated_evaluation_stops_when_enclosing_is_cancelled ... FAILED
+
+failures:
+--
+assertion `left == right` failed
+  left: "BAD inner"
+ right: ""
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+--
+Shell cwd was reset to /app 
+
+ASSISTANT: Confirmed: the nested code performed `BAD inner` after the enclosing evaluation was cancelled. Implementing the enclosing-evaluation check: 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/context/mod.rs'\ns=open(p).read()\na='''    /// Async contexts suspended on an `await` under an evaluation handle.\n    pub(crate) suspended_awaits: Vec<SuspendedAwait>,\n}'''\nassert a in s\ns=s.replace(a,'''    /// Async contexts suspended on an `await` under an evaluation handle.\n    pub(crate) suspended_awaits: Vec<SuspendedAwait>,\n\n    /// The handles of the evaluations enclosing the current one (e.g. an evaluation started\n    /// from a native function called by another evaluation). Cancelling any of them also stops\n    /// the current evaluation, since its side effects are part of the enclosing evaluations.\n    pub(crate) enclosing_evaluations: Vec<EvaluationHandle>,\n}''',1)\ns=s.replace('''            suspended_awaits: Vec::new(),\n        };''','''            suspended_awaits: Vec::new(),\n            enclosing_evaluations: Vec::new(),\n        };''',1)\nopen(p,'w').write(s)\n\np='core/engine/src/context/evaluation.rs'\ns=open(p).read()\na='''    /// Converts an error produced by a cancellation checkpoint into the cancellation reason of'''\ns=s.replace(a,'''    /// Runs the evaluation `f` under `handle`, nested inside the currently running evaluation\n    /// (if any), whose cancellation also stops `f`.\n    pub(crate) fn enter_evaluation<R>(\n        &mut self,\n        handle: &EvaluationHandle,\n        f: impl FnOnce(&mut Self) -> R,\n    ) -> R {\n        let Some(enclosing) = self.evaluation.clone() else {\n            return self.with_evaluation(handle, f);\n        };\n        self.enclosing_evaluations.push(enclosing);\n        let result = self.with_evaluation(handle, f);\n        self.enclosing_evaluations.pop();\n        result\n    }\n\n    /// Runs `f` (a job) as a new unit of work, not nested in any running evaluation.\n    pub(crate) fn as_new_unit_of_work<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {\n        if self.enclosing_evaluations.is_empty() {\n            return f(self);\n        }\n        let enclosing = std::mem::take(&mut self.enclosing_evaluations);\n        let result = f(self);\n        self.enclosing_evaluations = enclosing;\n        result\n    }\n\n    /// Returns `true` if the running code must be stopped at a cancellation checkpoint: either\n    /// its evaluation handle, or the handle of an enclosing evaluation, was cancelled.\n    pub(crate) fn running_evaluation_cancelled(&self) -> bool {\n        self.evaluation\n            .as_ref()\n            .is_some_and(EvaluationHandle::is_cancelled)\n            || (self.evaluation.is_some()\n                && self\n                    .enclosing_evaluations\n                    .iter()\n                    .any(EvaluationHandle::is_cancelled))\n    }\n\n    /// Converts an error produced by a cancellation checkpoint into the cancellation reason of''',1)\nopen(p,'w').write(s)\n\np='core/engine/src/vm/mod.rs'\ns=open(p).read()\na='''        // Cancellation checkpoint.\n        if let Some(han... [2399 more chars] 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/job.rs'\ns=open(p).read()\na='''            move || -> (Option<Realm>, Option<Option<EvaluationHandle>>) {\n                if realm.is_none() && handle.is_none() {\n                    // Don't require borrowing the context when there is nothing to prepare,\n                    // since the job could be holding a borrow of the context across an await.\n                    let Ok(mut context) = context.try_borrow_mut() else {\n                        return (None, None);\n                    };\n                    if context.evaluation.is_none() {\n                        return (None, None);\n                    }\n                    return (None, Some(context.swap_evaluation(None)));\n                }\n                let mut context = context.borrow_mut();\n                let old_realm = realm.clone().map(|realm| context.enter_realm(realm));\n                let old_evaluation = context.swap_evaluation(handle.clone());\n                (old_realm, Some(old_evaluation))\n            }\n        };\n        let exit = move |(old_realm, old_evaluation): (\n            Option<Realm>,\n            Option<Option<EvaluationHandle>>,\n        )| {\n            if old_realm.is_none() && old_evaluation.is_none() {\n                return;\n            }\n            let mut context = context.borrow_mut();\n            if let Some(old_evaluation) = old_evaluation {\n                context.swap_evaluation(old_evaluation);\n            }'''\nassert a in s\ns=s.replace(a,'''            move || -> JobState {\n                if realm.is_none() && handle.is_none() {\n                    // Don't require borrowing the context when there is nothing to prepare,\n                    // since the job could be holding a borrow of the context across an await.\n                    let Ok(mut context) = context.try_borrow_mut() else {\n                        return (None, None, Vec::new());\n                    };\n                    if context.evaluation.is_none() {\n                        return (None, None, Vec::new());\n                    }\n                    return (None, Some(context.swap_evaluation(None)), Vec::new());\n                }\n                let mut context = context.borrow_mut();\n                let old_realm = realm.clone().map(|realm| context.enter_realm(realm));\n                let old_evaluation = context.swap_evaluation(handle.clone());\n                // Jobs are new units of work, not nested in any running evaluation.\n                let old_enclosing = std::mem::take(&mut context.enclosing_evaluations);\n                (old_realm, Some(old_evaluation), old_enclosing)\n            }\n        };\n        let exit = move |(old_realm, old_evaluation, old_enclosing): JobState| {\n            if old_realm.is_none() && old_evaluation.is_none() {\n                return;\n            }\n            let mut context = context.borrow_mut();\n            if !old_enclosing.is_empty() {\n  ... [1274 more chars] 
+
+TOOL RESULT: warning: unnecessary qualification
+   --> core/engine/src/job.rs:463:37
+    |
+463 |                 let old_enclosing = std::mem::take(&mut context.enclosing_evaluations);
+    |                                     ^^^^^^^^^^^^^^
+    |
+    = note: requested on the command line with `-W unused-qualifications`
+help: remove the unnecessary path segments
+    |
+463 -                 let old_enclosing = std::mem::take(&mut context.enclosing_evaluations);
+463 +                 let old_enclosing = mem::take(&mut context.enclosing_evaluations);
+--
+warning: `boa_engine` (lib) generated 1 warning (run `cargo fix --lib -p boa_engine` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.87s
+warning: unnecessary qualification
+   --> /app/core/engine/src/job.rs:463:37
+    |
+463 |                 let old_enclosing = std::mem::take(&mut context.enclosing_evaluations);
+--
+warning: `boa_engine` (lib) generated 1 warning (run `cargo fix --lib -p boa_engine` to apply 1 suggestion)
+   Compiling evaltest v0.1.0 (/tmp/evaltest)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.11s
+     Running unittests src/lib.rs (/app/target/debug/deps/evaltest-327280836eccbacf)
+--
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evaluation.rs (/app/target/debug/deps/evaluation-c1a4960f88e83313)
+
+--
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+... [53 more chars] 
+
+ASSISTANT: All 39 pass, including the new nested-evaluation test. Fixing the warning, plus a doc-comment misordering I spotted on `new_child_evaluation_handle` during the re-read: 
+
+TOOL CALL [Bash]: {"command": "sed -i 's/let old_enclosing = std::mem::take(&mut context.enclosing_evaluations);/let old_enclosing = mem::take(\\&mut context.enclosing_evaluations);/' core/engine/src/job.rs && python3 - <<'E'\np='core/engine/src/context/evaluation.rs'\ns=open(p).read()\na='''    /// Creates a new [`EvaluationHandle`] that is a child of `parent`.\n    #[must_use]\n    ///\n    /// `parent` can be passed either by reference or by value.\n    pub fn new_child_evaluation_handle'''\nassert a in s\ns=s.replace(a,'''    /// Creates a new [`EvaluationHandle`] that is a child of `parent`.\n    ///\n    /// `parent` can be passed either by reference or by value.\n    #[must_use]\n    pub fn new_child_evaluation_handle''')\nopen(p,'w').write(s)\nE\ncargo clippy --offline -p boa_engine 2>&1 | grep -E \"^(warning|error)\" -A8 | head -10; cargo fmt --all -- --check | head -3"} 
+
+TOOL RESULT: [This command modified 1 file you've previously read: core/engine/src/context/evaluation.rs. Call Read before editing.] 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/shims/{indoc,textwrap,float-cmp}/src && cd /tmp/shims && printf '[package]\\nname = \"indoc\"\\nversion = \"2.0.7\"\\nedition = \"2021\"\\n' > indoc/Cargo.toml && cat > indoc/src/lib.rs <<'E'\n#[doc(hidden)]\npub fn __dedent(s: &str) -> &'static str {\n    let s = s.strip_prefix('\\n').or_else(|| s.strip_prefix(\"\\r\\n\")).unwrap_or(s);\n    let lines: Vec<&str> = s.split('\\n').collect();\n    let indent = lines.iter().filter(|l| !l.trim().is_empty())\n        .map(|l| l.len() - l.trim_start_matches([' ', '\\t']).len()).min().unwrap_or(0);\n    let mut out = String::with_capacity(s.len());\n    for (i, line) in lines.iter().enumerate() {\n        if i > 0 { out.push('\\n'); }\n        if line.trim().is_empty() { continue; }\n        out.push_str(&line[indent.min(line.len())..]);\n    }\n    Box::leak(out.into_boxed_str())\n}\n#[doc(hidden)]\npub trait __Dedent { type Out; fn __dedent(self) -> Self::Out; }\nimpl __Dedent for &'static str { type Out = &'static str; fn __dedent(self) -> &'static str { __dedent(self) } }\nimpl<const N: usize> __Dedent for &'static [u8; N] {\n    type Out = &'static Vec<u8>;\n    fn __dedent(self) -> &'static Vec<u8> {\n        Box::leak(Box::new(__dedent(std::str::from_utf8(self).unwrap()).as_bytes().to_vec()))\n    }\n}\n#[macro_export]\nmacro_rules! indoc { ($s:literal) => { $crate::__Dedent::__dedent($s) }; }\nE\nprintf '[package]\\nname = \"textwrap\"\\nversion = \"0.16.2\"\\nedition = \"2021\"\\n' > textwrap/Cargo.toml && cat > textwrap/src/lib.rs <<'E'\npub fn indent(s: &str, prefix: &str) -> String {\n    let mut out = String::new();\n    for line in s.split_inclusive('\\n') {\n        if line.trim().is_empty() { out.push_str(line); } else { out.push_str(prefix); out.push_str(line); }\n    }\n    out\n}\nE\nprintf '[package]\\nname = \"float-cmp\"\\nversion = \"0.10.0\"\\nedition = \"2021\"\\n' > float-cmp/Cargo.toml && cat > float-cmp/src/lib.rs <<'E'\n#[doc(hidden)]\npub fn __approx_eq_f64(a: f64, b: f64) -> bool {\n    if a == b || (a - b).abs() <= f64::EPSILON { return true; }\n    if a.is_sign_positive() != b.is_sign_positive() { return false; }\n    ((a.to_bits() as i64) - (b.to_bits() as i64)).abs() <= 4\n}\n#[macro_export]\nmacro_rules! approx_eq { (f64, $a:expr, $b:expr) => { $crate::__approx_eq_f64($a, $b) }; }\nE\ncat > /tmp/run_suite.sh <<'E'\n#!/bin/bash\nset -e\nREF=$1; DIR=$2\nrm -rf \"$DIR\"; mkdir -p \"$DIR\"\ngit -C /app archive \"$REF\" | tar -x -C \"$DIR\"\ncd \"$DIR\"\npython3 - <<'PY'\nimport re\ns=open('core/engine/Cargo.toml').read()\nfor d in ['criterion','test-case','husky-rs']:\n    s=s.replace('\\n%s.workspace = true'%d,'')\ns=re.sub(r'\\[target\\.x86_64-unknown-linux-gnu\\.dev-dependencies\\]\\njemallocator\\.workspace = true\\n','',s)\ns=re.sub(r'\\[\\[bench\\]\\][^\\[]*','',s)\nopen('core/engine/Cargo.toml','w').write(s)\nw=open('Cargo.toml').read()\nw+='\\n[patch.crates-io]\\nindoc = { path = \"/tmp/shims/indoc\" }\\ntextwrap = { path = \"/tmp/shims/... [703 more chars] 
+
+TOOL RESULT: tree commit: 14d73bae8006b92515771cbaec29f9f4f0d4fe83
+prepared 
+
+TOOL CALL [Bash]: {"command": "for side in main wt; do cd /tmp/suite_$side; echo \"== $side\"; CARGO_TARGET_DIR=/tmp/suite_target_$side timeout 1500 cargo test --offline -p boa_engine --lib 2>&1 | grep -E \"^test result|FAILED$\" | sort > /tmp/res_$side.txt; CARGO_TARGET_DIR=/tmp/suite_target_$side timeout 1500 cargo test --offline -p boa_engine --test '*' 2>&1 | grep -E \"^test result|FAILED$\" | sort | uniq -c >> /tmp/res_$side.txt; CARGO_TARGET_DIR=/tmp/suite_target_$side timeout 1500 cargo test --offline -p boa_engine --doc 2>&1 | grep -E \"^test result|FAILED$\" >> /tmp/res_$side.txt; cat /tmp/res_$side.txt; done", "timeout": 5400000} 
+
+TOOL RESULT: == main
+test result: FAILED. 1020 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test value::tests::display_object ... FAILED
+test value::tests::display_object_indent ... FAILED
+      3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 183 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.08s
+== wt
+test result: FAILED. 1059 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test value::tests::display_object ... FAILED
+test value::tests::display_object_indent ... FAILED
+      3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+      1 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 184 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.09s
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/suite_wt && CARGO_TARGET_DIR=/tmp/suite_target_wt cargo clippy --offline -p boa_engine --tests 2>&1 | grep -E \"^(warning|error)\" -A4 | grep -v \"^--$\" | head -12"} 
+
+TOOL RESULT: warning: unused import: `indoc::indoc`
+   --> core/engine/src/value/conversions/serde_json.rs:210:9
+    |
+210 |     use indoc::indoc;
+    |         ^^^^^^^^^^^^
+warning: `boa_engine` (lib test) generated 1 warning (run `cargo clippy --fix --lib -p boa_engine --tests` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.93s
+Shell cwd was reset to /app 
+
+ASSISTANT: Only the warning my harness itself causes. Committing: 
+
+TOOL CALL [Bash]: {"command": "git add -A && git commit -q -m \"Stop nested evaluations when an enclosing evaluation is cancelled\n\nThe VM cancellation checkpoint only looked at the innermost evaluation\nhandle. An evaluation started (e.g. from a native function) under an\nunrelated handle while another evaluation was running kept performing\nside effects after the enclosing evaluation was cancelled, even though\nthose side effects are part of the enclosing script execution.\n\nTrack the handles of enclosing evaluations; the checkpoint stops the\nrunning code if its handle or any enclosing evaluation's handle is\ncancelled. Job association is unchanged (jobs keep the exact handle), and\njobs run as new units of work, not nested in any running evaluation.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline -3 && git status --short"} 
+
+TOOL RESULT: e4c722a2 Stop nested evaluations when an enclosing evaluation is cancelled
+e8ec2567 Fix let_underscore_drop warnings in evaluation tests
+4be44a29 Settle async bodies suspended on promises that depend on skipped jobs 
+
+ASSISTANT: I found and fixed another way cancelled code could keep running. It's commit `e4c722a2` on `evaluation-cancellation`.
+
+**The bug:** while code under handle `h1` is running, a host native function can start a nested evaluation with an unrelated handle `h2`. If `h1` was cancelled during that nested evaluation, the nested code kept running and making changes. The check that stops cancelled code only looked at the innermost handle. Those changes are still part of `h1`'s script, so this broke requirement 5 ("stop before later side effects"). I wrote a test that showed the leaked side effect before the fix and passes after it.
+
+**The fix:** cancelled code is now stopped if its own handle or the handle of any evaluation it's nested inside is cancelled.
+- Jobs still belong only to the exact handle they were queued with (requirement 9). The nested evaluation's handle stays usable after the outer one is cancelled.
+- Each job starts fresh rather than inheriting the evaluations it happens to run inside, so an unrelated job is never stopped by someone else's cancellation.
+
+While re-reading I also fixed a misplaced doc comment on `new_child_evaluation_handle`.
+
+**Testing:** I reran the engine's existing test suite on `main` and on this change and compared them. Its test-only dependencies can't be downloaded here, so I used small local stand-ins for them. The stand-ins themselves break the same two tests (`display_object`, `display_object_indent`) on both sides.
+
+| | `main` | this change |
+|---|---|---|
+| Unit tests | 1020 passed, 2 failed | 1059 passed (the same 1020 plus my 39), the same 2 failed |
+| Integration tests | all pass | all pass |
+| Doc tests | 183 passed | 184 passed |
+
+Clippy, including on the test code, and `cargo fmt --check` are clean. The comparison setup is kept in `/tmp`, outside the repo, so I can rerun it quickly.
+
+**Still open:**
+- A job that cancels its own handle can't run more JavaScript afterwards. Requirement 12 says started jobs "may" complete, so I left it.
+- The existing recursion and stack-size limits can still crash a module with top-level `await`, as they could before this branch.
+
+If something still looks wrong to you, please send the failing test name or output, or the requirement you think isn't met. That would let me fix it directly. 
+
+== RESULT: cost_usd=15.908051400000003 turns=11 subtype=success
+

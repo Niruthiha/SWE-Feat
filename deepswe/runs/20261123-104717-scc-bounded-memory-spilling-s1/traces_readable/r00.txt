@@ -1,0 +1,1180 @@
+TOOL CALL [Bash]: {"command": "git branch -a && ls && git log --oneline -3 main && wc -l processor/*.go main.go && go version"} 
+
+TOOL RESULT: Exit code 128
+* master
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+Dockerfile
+LANGUAGES.md
+LICENSE
+README.md
+SCC-OUTPUT-REPORT.html
+benchmark.sh
+benchmark_to_chart.py
+cmd
+examples
+go.mod
+go.sum
+languages.json
+main.go
+main_test.go
+packages
+performance-over-time.png
+processor
+scc.jpg
+scripts
+test-all.sh
+vendor
+fatal: ambiguous argument 'main': unknown revision or path not in the working tree.
+Use '--' to separate paths from revisions, like this:
+'git <command> [<revision>...] -- [<file>...]' 
+
+TOOL CALL [Bash]: {"command": "grep -n \"func \\|formatMulti\\|FormatMulti\\|fileListQueue\\|SortBy\\|CsvStream\\|csv-stream\" processor/formatters.go | head -150"} 
+
+TOOL RESULT: 80:func sortSummaryFiles(summary *LanguageSummary) {
+81:	switch SortBy {
+147:func getTabularShortBreak() string {
+159:func getTabularWideBreak() string {
+171:func toClocYAML(input chan *FileJob) string {
+242:func toJSON(input chan *FileJob) string {
+272:func toJSON2(input chan *FileJob) string {
+312:func toCSV(input chan *FileJob) string {
+320:func toCSVSummary(input chan *FileJob) string {
+358:func getCSVFilesSortFunc(sortBy string) func(a, b []string) int {
+413:func toCSVFiles(input chan *FileJob) string {
+431:	slices.SortFunc(records, getCSVFilesSortFunc(SortBy))
+456:func toOpenMetrics(input chan *FileJob) string {
+464:func toOpenMetricsSummary(input chan *FileJob) string {
+482:func toOpenMetricsFiles(input chan *FileJob) string {
+501:func toCSVStream(input chan *FileJob) string {
+528:func toHtml(input chan *FileJob) string {
+534:func toHtmlTable(input chan *FileJob) string {
+680:func toSqlInsert(input chan *FileJob) string {
+748:func escapeSQLString(input string) string {
+766:func toSql(input chan *FileJob) string {
+794:func fileSummarize(input chan *FileJob) string {
+795:	if FormatMulti != "" {
+810:	case strings.EqualFold(Format, "csv-stream"):
+830:func fileSummarizeMulti(input chan *FileJob) string {
+840:	for s := range strings.SplitSeq(FormatMulti, ",") {
+867:			case "csv-stream":
+898:func fileSummarizeLong(input chan *FileJob) string {
+1063:func unicodeAwareTrim(tmp string, size int) string {
+1083:func unicodeAwareRightPad(tmp string, size int) string {
+1087:func file... [765 more chars] 
+
+TOOL CALL [Bash]: {"command": "git status && git remote -v; sed -n 230,530p processor/formatters.go; sed -n 780,1100p processor/formatters.go"} 
+
+TOOL RESULT: On branch master
+nothing to commit, working tree clean
+	}
+
+	reportYaml, _ := yaml.Marshal(reportStart)
+	sumYaml, _ := yaml.Marshal(reportEnd)
+	languageYaml, _ := yaml.Marshal(langs)
+	yamlString := "# https://github.com/boyter/scc/\n" + string(reportYaml) + string(languageYaml) + string(sumYaml)
+
+	printDebugF("milliseconds to build formatted string: %d", makeTimestampMilli()-startTime)
+
+	return yamlString
+}
+
+func toJSON(input chan *FileJob) string {
+	startTime := makeTimestampMilli()
+	language := aggregateLanguageSummary(input)
+	language = sortLanguageSummary(language)
+
+	json := jsoniter.ConfigCompatibleWithStandardLibrary
+	jsonString, _ := json.Marshal(language)
+
+	printDebugF("milliseconds to build formatted string: %d", makeTimestampMilli()-startTime)
+
+	return string(jsonString)
+}
+
+type Json2 struct {
+	LanguageSummary         []LanguageSummary `json:"languageSummary"`
+	EstimatedCost           float64           `json:"estimatedCost"`
+	EstimatedScheduleMonths float64           `json:"estimatedScheduleMonths"`
+	EstimatedPeople         float64           `json:"estimatedPeople"`
+
+	// LOCOMO fields (only populated when --locomo or --cost-comparison is enabled)
+	EstimatedLLMCost                  *float64 `json:"estimatedLLMCost,omitempty"`
+	EstimatedLLMInputTokens           *float64 `json:"estimatedLLMInputTokens,omitempty"`
+	EstimatedLLMOutputTokens          *float64 `json:"estimatedLLMOutputTokens,omitempty"`
+	EstimatedLLMGenerationSeconds     *float64 `json:"estimatedLLMGenerati... [17583 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1,140p processor/formatters.go; sed -n 1430,1560p processor/formatters.go"} 
+
+TOOL RESULT: // SPDX-License-Identifier: MIT
+
+package processor
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/csv"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	jsoniter "github.com/json-iterator/go"
+	"github.com/mattn/go-runewidth"
+	"go.yaml.in/yaml/v2"
+
+	glanguage "golang.org/x/text/language"
+	gmessage "golang.org/x/text/message"
+)
+
+var tabularShortBreak = "───────────────────────────────────────────────────────────────────────────────\n"
+var tabularShortBreakCi = "-------------------------------------------------------------------------------\n"
+
+var tabularShortFormatHead = "%-15s %9s %11s %9s %9s %10s %10s\n"
+var tabularShortFormatBody = "%-15s %9d %11d %9d %9d %10d %10d\n"
+var tabularShortFormatFile = "%s %9d %9d %9d %10d %10d\n"
+var tabularShortFormatFileMaxMean = "MaxLine / MeanLine %6d %11d\n"
+var shortFormatFileTruncate = 26
+var shortNameTruncate = 15
+var tabularShortUlocLanguageFormatBody = "(ULOC) %30d\n"
+var tabularShortPercentLanguageFormatBody = "Percentage %13.1f%% %10.1f%% %8.1f%% %8.1f%% %9.1f%% %9.1f%%\n"
+var tabularShortUlocGlobalFormatBody = "Unique Lines of Code (ULOC) %9d\n"
+var tabularShortDrynessFormatBody = "DRYness %% %27.2f\n"
+
+var tabularShortFormatHeadNoComplexity = "%-21s %11s %11s %10s %11s %10s\n"
+var tabularShortFormatBodyNoComplexity = "%-21s %11d %11d %10d %11d %10d\n"
+var tabularShortFormatFileNoComplexity = "%s %10d %10d %11d %10d\n"
+var tabularShortFormatFileMaxMeanNoComplexity = "MaxLine / MeanLine %14d %11d\n"
+var... [7207 more chars] 
+
+TOOL CALL [Bash]: {"command": "ls processor cmd; grep -n \"type LanguageSummary\" -A 20 processor/structs.go; grep -n \"type FileJob struct\" -A 45 processor/structs.go"} 
+
+TOOL RESULT: cmd:
+badges
+
+processor:
+bloom.go
+cocomo.go
+cocomo_test.go
+constants.go
+detector.go
+detector_test.go
+file.go
+file_test.go
+filereader.go
+formatters.go
+formatters_test.go
+helpers.go
+helpers_test.go
+locomo.go
+locomo_test.go
+processor.go
+processor_test.go
+similar_flags.go
+similar_flags_test.go
+structs.go
+structs_test.go
+trace.go
+trace_test.go
+workers.go
+workers_regression_test.go
+workers_test.go
+workers_tokei_test.go
+131:type LanguageSummary struct {
+132-	Name               string
+133-	Bytes              int64
+134-	CodeBytes          int64
+135-	Lines              int64
+136-	Code               int64
+137-	Comment            int64
+138-	Blank              int64
+139-	Complexity         int64
+140-	Count              int64
+141-	WeightedComplexity float64
+142-	Files              []*FileJob
+143-	LineLength         []int
+144-	ULOC               int
+145-}
+146-
+147-// OpenClose is used to hold an open/close pair for matching such as multi line comments
+148-type OpenClose struct {
+149-	Open  []byte
+150-	Close []byte
+151-}
+78:type FileJob struct {
+79-	Language           string
+80-	PossibleLanguages  []string // Used to hold potentially more than one language which populates language when determined
+81-	Filename           string
+82-	Extension          string
+83-	Location           string
+84-	Symlocation        string
+85-	Content            []byte `json:"-"`
+86-	Bytes              int64
+87-	Lines              int64
+88-	Code               int64
+89-	Comment            int64
+90-	Blank              i... [1242 more chars] 
+
+TOOL CALL [Bash]: {"command": "cat processor/processor.go | sed -n 1,400p | grep -n \"\" | sed -n '1,60p;/func Process/,$p' | head -250"} 
+
+TOOL RESULT: 1:// SPDX-License-Identifier: MIT
+2:
+3:package processor
+4:
+5:import (
+6:	"fmt"
+7:	"os"
+8:	"path/filepath"
+9:	"regexp"
+10:	"runtime"
+11:	"runtime/debug"
+12:	"slices"
+13:	"strconv"
+14:	"strings"
+15:	"sync"
+16:
+17:	"github.com/boyter/gocodewalker"
+18:)
+19:
+20:// Version indicates the version of the application
+21:var Version = "3.7.0"
+22:
+23:// Flags set via the CLI which control how the output is displayed
+24:
+25:// Files indicates if there should be file output or not when formatting
+26:var Files = false
+27:
+28:// Languages indicates if the command line should print out the supported languages
+29:var Languages = false
+30:
+31:// Verbose enables verbose logging output
+32:var Verbose = false
+33:
+34:// Debug enables debug logging output
+35:var Debug = false
+36:
+37:// Trace enables trace logging output which is extremely verbose
+38:var Trace = false
+39:
+40:// Duplicates enables duplicate file detection
+41:var Duplicates = false
+42:
+43:// MinifiedGenerated enables minified/generated file detection
+44:var MinifiedGenerated = false
+45:
+46:// IgnoreMinifiedGenerate printing counts for minified/generated files
+47:var IgnoreMinifiedGenerate = false
+48:
+49:// MinifiedGeneratedLineByteLength number of bytes per average line to determine file is minified/generated
+50:var MinifiedGeneratedLineByteLength = 255
+51:
+52:// Minified enables minified file detection
+53:var Minified = false
+54:
+55:// IgnoreMinified ignore printing counts for minified files
+56:var IgnoreMinified = false
+57:
+58:// Ge... [3882 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 400,800p processor/processor.go | grep -n \"\" | sed -n '/func Process()/,$p'; grep -n \"^var\\|^// \" processor/processor.go | sed -n 20,200p | grep -i \"var\" | head -80"} 
+
+TOOL RESULT: 177:func Process() {
+178:	if Languages {
+179:		printLanguages()
+180:		return
+181:	}
+182:
+183:	ProcessConstants()
+184:	processFlags()
+185:
+186:	// Clean up any invalid arguments before setting everything up
+187:	if len(DirFilePaths) == 0 {
+188:		DirFilePaths = append(DirFilePaths, ".")
+189:	}
+190:
+191:	filePaths := []string{}
+192:	dirPaths := []string{}
+193:
+194:	// Check if the paths or files added exist and exit if not
+195:	for _, f := range DirFilePaths {
+196:		fpath := filepath.Clean(f)
+197:
+198:		s, err := os.Stat(fpath)
+199:		if err != nil {
+200:			fmt.Println("file or directory could not be read: " + fpath)
+201:			os.Exit(1)
+202:		}
+203:
+204:		if s.IsDir() {
+205:			dirPaths = append(dirPaths, fpath)
+206:		} else {
+207:			filePaths = append(filePaths, fpath)
+208:		}
+209:	}
+210:
+211:	SortBy = strings.ToLower(SortBy)
+212:
+213:	printDebugF("NumCPU: %d", runtime.NumCPU())
+214:	printDebugF("SortBy: %s", SortBy)
+215:	printDebugF("PathDenyList: %v", PathDenyList)
+216:
+217:	potentialFilesQueue := make(chan *gocodewalker.File, FileListQueueSize) // files that pass the .gitignore checks
+218:	fileListQueue := make(chan *FileJob, FileListQueueSize)                 // Files ready to be read from disk
+219:	fileSummaryJobQueue := make(chan *FileJob, FileSummaryJobQueueSize)     // Files ready to be summarised
+220:
+221:	fileWalker := gocodewalker.NewParallelFileWalker(dirPaths, potentialFilesQueue)
+222:	fileWalker.SetErrorHandler(func(e error) bool {
+223:		printError(e.Error())
+224:		re... [4796 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"SortBy\\|format-multi\\|FormatMulti\\|PreRun\\|Run:\\|func main\\|os.Exit\" main.go | head -30; grep -n \"func processFlags\" -A 40 processor/processor.go | head -60; sed -n 560,640p processor/processor.go"} 
+
+TOOL RESULT: 50:func main() {
+61:			os.Exit(1)
+77:		Run: func(cmd *cobra.Command, args []string) {
+382:		&processor.SortBy,
+440:		&processor.FormatMulti,
+441:		"format-multi",
+540:		os.Exit(1)
+488:func processFlags() {
+489-	// If wide/more mode is enabled we want the complexity calculation
+490-	// to happen regardless as that is the only purpose of the flag
+491-	if More && Complexity {
+492-		Complexity = false
+493-	}
+494-
+495-	// If ignore minified/generated is on ensure we turn on the code to calculate that
+496-	if IgnoreMinifiedGenerate {
+497-		MinifiedGenerated = true
+498-		IgnoreMinified = true
+499-		IgnoreGenerated = true
+500-	}
+501-
+502-	if MinifiedGenerated {
+503-		Minified = true
+504-		Generated = true
+505-	}
+506-
+507-	if IgnoreMinified {
+508-		Minified = true
+509-	}
+510-
+511-	if IgnoreGenerated {
+512-		Generated = true
+513-	}
+514-
+515-	if Dryness {
+516-		UlocMode = true
+517-	}
+518-
+519-	printDebugF("Path Deny List: %v", PathDenyList)
+520-	printDebugF("Sort By: %s", SortBy)
+521-	printDebugF("White List: %v", AllowListExtensions)
+522-	printDebugF("Files Output: %t", Files)
+523-	printDebugF("Verbose: %t", Verbose)
+524-	printDebugF("Duplicates Detection: %t", Duplicates)
+525-	printDebugF("Complexity Calculation: %t", !Complexity)
+526-	printDebugF("Wide: %t", More)
+527-	// If cost-comparison is enabled, turn on both COCOMO and LOCOMO
+528-	if CostComparison {
+
+	slices.SortFunc(names, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+
+	for _, n... [2318 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 40,100p main.go; sed -n 375,450p main.go; sed -n 520,545p main.go; grep -rn \"fileSummaryJobQueue\\|close(output\" processor/workers.go | head"} 
+
+TOOL RESULT: 	} else {
+		_, _ = fmt.Fprintf(os.Stderr, "The most similar flag of --%s is:\n", unknownFlag)
+	}
+
+	for _, flag := range flags {
+		_, _ = fmt.Fprintf(os.Stderr, "\t--%s\n", flag)
+	}
+}
+
+//go:generate go run scripts/include.go
+func main() {
+	// f, _ := os.Create("scc.pprof")
+	// pprof.StartCPUProfile(f)
+	// defer pprof.StopCPUProfile()
+
+	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "@") {
+		// handle "scc @flags.txt" syntax
+		filepath := strings.TrimPrefix(os.Args[1], "@")
+		b, err := os.ReadFile(filepath)
+		if err != nil {
+			fmt.Printf("Error reading flags from a file: %s\n", err)
+			os.Exit(1)
+		}
+
+		args := strings.Split(string(b), "\n")
+		newArgs := make([]string, 0, len(args))
+		for _, x := range args {
+			newArgs = append(newArgs, strings.TrimSpace(x))
+		}
+		os.Args = append([]string{os.Args[0]}, newArgs...)
+	}
+
+	rootCmd := &cobra.Command{
+		Use:     "scc [flags] [files or directories]",
+		Short:   "scc [files or directories]",
+		Long:    fmt.Sprintf("Sloc, Cloc and Code. Count lines of code in a directory with complexity estimation.\nVersion %s\nBen Boyter <ben@boyter.org> + Contributors", processor.Version),
+		Version: processor.Version,
+		Run: func(cmd *cobra.Command, args []string) {
+			processor.DirFilePaths = args
+			processor.ConfigureGc()
+			processor.ConfigureLazy(true)
+
+			// Detect if LOCOMO price/tps flags were explicitly set
+			processor.LocomoInputPriceSet = cmd.PersistentFlags().Changed("locomo-input-price")
+			processor.LocomoOutputPriceSet = cmd.... [3082 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1087,1310p processor/formatters.go; grep -n \"Hash\" processor/*.go | grep -v _test | head -20"} 
+
+TOOL RESULT: func fileSummarizeShort(input chan *FileJob) string {
+	str := &strings.Builder{}
+
+	str.WriteString(getTabularShortBreak())
+	if !Complexity {
+		_, _ = fmt.Fprintf(str, tabularShortFormatHead, "Language", "Files", "Lines", "Blanks", "Comments", "Code", "Complexity")
+	} else {
+		_, _ = fmt.Fprintf(str, tabularShortFormatHeadNoComplexity, "Language", "Files", "Lines", "Blanks", "Comments", "Code")
+	}
+
+	if !Files {
+		str.WriteString(getTabularShortBreak())
+	}
+
+	lang := map[string]LanguageSummary{}
+	var sumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity, sumBytes int64 = 0, 0, 0, 0, 0, 0, 0
+
+	p := gmessage.NewPrinter(glanguage.Make(os.Getenv("LANG")))
+
+	for res := range input {
+		sumFiles++
+		sumLines += res.Lines
+		sumCode += res.Code
+		sumComment += res.Comment
+		sumBlank += res.Blank
+		sumComplexity += res.Complexity
+		sumBytes += res.Bytes
+
+		_, ok := lang[res.Language]
+
+		if !ok {
+			files := []*FileJob{}
+			files = append(files, res)
+
+			lang[res.Language] = LanguageSummary{
+				Name:       res.Language,
+				Lines:      res.Lines,
+				Code:       res.Code,
+				Comment:    res.Comment,
+				Blank:      res.Blank,
+				Complexity: res.Complexity,
+				Count:      1,
+				Files:      files,
+				LineLength: res.LineLength,
+			}
+		} else {
+			tmp := lang[res.Language]
+			files := append(tmp.Files, res)
+			lineLength := append(tmp.LineLength, res.LineLength...)
+
+			lang[res.Language] = LanguageSummary{
+				Name:       res.Language,
+				Lines:      tmp.Lines + res.Lines,
+	... [5304 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 171,230p processor/formatters.go; sed -n 534,560p processor/formatters.go; sed -n 680,700p processor/formatters.go; grep -n \"^go \" go.mod; grep -rn \"getCSVFilesSortFunc\\|sortSummaryFiles\\|fileSummarizeMulti\\|toCSVStream\" --include=*_test.go . | grep -v vendor | head"} 
+
+TOOL RESULT: func toClocYAML(input chan *FileJob) string {
+	startTime := makeTimestampMilli()
+
+	langs := map[string]languageSummaryCloc{}
+	var sumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity int64 = 0, 0, 0, 0, 0, 0
+
+	for res := range input {
+		sumFiles++
+		sumLines += res.Lines
+		sumCode += res.Code
+		sumComment += res.Comment
+		sumBlank += res.Blank
+		sumComplexity += res.Complexity
+
+		_, ok := langs[res.Language]
+
+		if !ok {
+			langs[res.Language] = languageSummaryCloc{
+				Name:    res.Language,
+				Code:    res.Code,
+				Comment: res.Comment,
+				Blank:   res.Blank,
+				Count:   1,
+			}
+		} else {
+			tmp := langs[res.Language]
+
+			langs[res.Language] = languageSummaryCloc{
+				Name:    res.Language,
+				Code:    tmp.Code + res.Code,
+				Comment: tmp.Comment + res.Comment,
+				Blank:   tmp.Blank + res.Blank,
+				Count:   tmp.Count + 1,
+			}
+		}
+	}
+
+	es := float64(makeTimestampMilli()-startTimeMilli) * float64(0.001)
+
+	header := headerStruct{
+		Url:            "https://github.com/boyter/scc/",
+		Version:        Version,
+		NFiles:         sumFiles,
+		NLines:         sumLines,
+		ElapsedSeconds: es,
+		FilesPerSecond: float64(float64(sumFiles) / es),
+		LinesPerSecond: float64(float64(sumLines) / es),
+	}
+	summary := summaryStruct{
+		Blank:   sumBlank,
+		Comment: sumComment,
+		Code:    sumCode,
+		Count:   sumFiles,
+	}
+	reportStart := languageReportStart{
+		Header: header,
+	}
+	reportEnd := languageReportEnd{
+		Sum: summary,
+	}
+func toHtmlTable(input chan *FileJob) string {
+	l... [1947 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 560,680p processor/formatters.go; sed -n 1580,1600p processor/formatters_test.go"} 
+
+TOOL RESULT: 				Count:      1,
+				Files:      files,
+				Bytes:      res.Bytes,
+			}
+		} else {
+			tmp := languages[res.Language]
+			files := append(tmp.Files, res)
+
+			languages[res.Language] = LanguageSummary{
+				Name:       res.Language,
+				Lines:      tmp.Lines + res.Lines,
+				Code:       tmp.Code + res.Code,
+				Comment:    tmp.Comment + res.Comment,
+				Blank:      tmp.Blank + res.Blank,
+				Complexity: tmp.Complexity + res.Complexity,
+				Count:      tmp.Count + 1,
+				Files:      files,
+				Bytes:      tmp.Bytes + res.Bytes,
+			}
+		}
+	}
+
+	language := make([]LanguageSummary, 0, len(languages))
+	for _, summary := range languages {
+		language = append(language, summary)
+	}
+
+	language = sortLanguageSummary(language)
+
+	str := &strings.Builder{}
+
+	str.WriteString(`<table id="scc-table">
+	<thead><tr>
+		<th>Language</th>
+		<th>Files</th>
+		<th>Lines</th>
+		<th>Blank</th>
+		<th>Comment</th>
+		<th>Code</th>
+		<th>Complexity</th>
+		<th>Bytes</th>
+		<th>Uloc</th>
+	</tr></thead>
+	<tbody>`)
+
+	for _, r := range language {
+		_, _ = fmt.Fprintf(str, `<tr>
+		<th>%s</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+		<th>%d</th>
+	</tr>`, r.Name, len(r.Files), r.Lines, r.Blank, r.Comment, r.Code, r.Complexity, r.Bytes, len(ulocLanguageCount[r.Name]))
+
+		if Files {
+			sortSummaryFiles(&r)
+
+			for _, res := range r.Files {
+				_, _ = fmt.Fprintf(str, `<tr>
+		<td>%s</td>
+		<td></td>
+		<td>%d</td>
+		<td>%d</td>
+		<td>%d</td>
+		<td>%d</td>
+		<td>%d... [1767 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1530,1575p processor/formatters_test.go; sed -n 630,660p processor/formatters_test.go; sed -n 1670,1700p processor/formatters_test.go; ls ~/go/bin 2>/dev/null; which golangci-lint staticcheck"} 
+
+TOOL RESULT: Exit code 1
+			Code:       2,
+			Comment:    2,
+			Complexity: 2,
+			Language:   "Python",
+			Lines:      20,
+		}
+		close(fileSummaryJobQueue)
+		b.StartTimer()
+
+		fileSummarize(fileSummaryJobQueue)
+	}
+}
+
+func TestGetCSVFilesSortFunc(t *testing.T) {
+	records := [][]string{
+		// Language,Provider,Filename,Lines,Code,Comments,Blanks,Complexity,Bytes,ULOC
+		{"Go", "/path/to/file", "go.go", "10", "10", "0", "1", "1", "1024", "0"},
+		{"Python", "/path/to/file", "python.py", "20", "20", "1", "2", "2", "2048", "0"},
+		{"C#", "/path/to/file", "csharp.cs", "30", "30", "2", "3", "3", "4096", "0"},
+		{"C++", "/path/to/file", "cpp.cpp", "40", "40", "3", "4", "4", "8192", "0"},
+	}
+	testCases := []struct {
+		sortBy   string
+		expected []string
+	}{
+		{
+			sortBy:   "names",
+			expected: []string{"C++", "C#", "Go", "Python"},
+		},
+		{
+			sortBy:   "langs",
+			expected: []string{"C#", "C++", "Go", "Python"},
+		},
+		{
+			sortBy:   "lines",
+			expected: []string{"C++", "C#", "Python", "Go"},
+		},
+		{
+			sortBy:   "code",
+			expected: []string{"C++", "C#", "Python", "Go"},
+		},
+		{
+			sortBy:   "comments",
+			expected: []string{"C++", "C#", "Python", "Go"},
+		},
+		{
+	}
+	inputChan <- &FileJob{
+		Language:           "Go",
+		Filename:           "aaaa.go",
+		Extension:          "go",
+		Location:           "./",
+		Bytes:              1000,
+		Lines:              1000,
+		Code:               1000,
+		Comment:            1000,
+		Blank:              1000,
+		Complexity:         1000,
+		WeightedComplexity: 10... [1029 more chars] 
+
+ASSISTANT: Still designing — I've mapped every formatter that keeps per-file records in memory. Now I'm creating the branch and checking a few JSON serialization details before writing the spill/merge engine. 
+
+TOOL CALL [Bash]: {"command": "git checkout -b bounded-memory-mode && mkdir -p /tmp/jt && cat > /tmp/jt/main_test.go <<'EOF'\npackage processor\nimport (\"testing\";\"fmt\";\"hash\";jsoniter \"github.com/json-iterator/go\";\"golang.org/x/crypto/blake2b\")\ntype phHash struct{}\nfunc (phHash) Write(p []byte) (int, error) { return len(p), nil }\nfunc (phHash) Sum(b []byte) []byte { return b }\nfunc (phHash) Reset() {}\nfunc (phHash) Size() int { return 0 }\nfunc (phHash) BlockSize() int { return 1 }\nfunc TestXX(t *testing.T) {\n\tj := jsoniter.ConfigCompatibleWithStandardLibrary\n\th, _ := blake2b.New256(nil)\n\tvar hh hash.Hash = h\n\ta, _ := j.Marshal(&FileJob{Hash: hh, Location: \"<a>\"})\n\tb, _ := j.Marshal([]*FileJob{{Hash: phHash{}, Location: \"<a>\"}})\n\tc, _ := j.Marshal(LanguageSummary{Files: []*FileJob{}})\n\tfmt.Println(string(a)); fmt.Println(string(b)); fmt.Println(string(c))\n}\nEOF\ncp /tmp/jt/main_test.go processor/zz_tmp_test.go && go test ./processor -run TestXX -count=1 2>&1 | head; rm processor/zz_tmp_test.go"} 
+
+TOOL RESULT: Switched to a new branch 'bounded-memory-mode'
+ok  	github.com/boyter/scc/v3/processor	0.003s 
+
+TOOL CALL [Bash]: {"command": "cp /tmp/jt/main_test.go processor/zz_tmp_test.go && go test ./processor -run TestXX -count=1 -v 2>&1 | head; rm processor/zz_tmp_test.go"} 
+
+TOOL RESULT: === RUN   TestXX
+{"Language":"","PossibleLanguages":null,"Filename":"","Extension":"","Location":"\u003ca\u003e","Symlocation":"","Bytes":0,"Lines":0,"Code":0,"Comment":0,"Blank":0,"Complexity":0,"WeightedComplexity":0,"Hash":{},"Binary":false,"Minified":false,"Generated":false,"EndPoint":0,"Uloc":0}
+[{"Language":"","PossibleLanguages":null,"Filename":"","Extension":"","Location":"\u003ca\u003e","Symlocation":"","Bytes":0,"Lines":0,"Code":0,"Comment":0,"Blank":0,"Complexity":0,"WeightedComplexity":0,"Hash":{},"Binary":false,"Minified":false,"Generated":false,"EndPoint":0,"Uloc":0}]
+{"Name":"","Bytes":0,"CodeBytes":0,"Lines":0,"Code":0,"Comment":0,"Blank":0,"Complexity":0,"Count":0,"WeightedComplexity":0,"Files":[],"LineLength":null,"ULOC":0}
+--- PASS: TestXX (0.00s)
+PASS
+ok  	github.com/boyter/scc/v3/processor	0.003s 
+
+ASSISTANT: Serialization checks pass. Next I'm refactoring the formatters so aggregation and rendering are separate. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\nstart=s.index('func sortSummaryFiles(summary *LanguageSummary) {')\nend=s.index('// LanguageSummary to generate output like cloc')\nnew='''func sortSummaryFiles(summary *LanguageSummary) {\n\tslices.SortFunc(summary.Files, summaryFilesCompare(SortBy))\n}\n\n// summaryFilesCompare returns the ordering used when listing files within a language\n// for the tabular, wide and html outputs. Ties are broken using compareFileJobs so the\n// order is deterministic.\nfunc summaryFilesCompare(sortBy string) func(a, b *FileJob) int {\n\tvar primary func(a, b *FileJob) int\n\tswitch sortBy {\n\tcase \"name\", \"names\", \"language\", \"languages\", \"lang\", \"langs\":\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn strings.Compare(a.Location, b.Location)\n\t\t}\n\tcase \"blank\", \"blanks\":\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn cmp.Compare(b.Blank, a.Blank)\n\t\t}\n\tcase \"code\", \"codes\":\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn cmp.Compare(b.Code, a.Code)\n\t\t}\n\tcase \"comment\", \"comments\":\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn cmp.Compare(b.Comment, a.Comment)\n\t\t}\n\tcase \"complexity\", \"complexitys\", \"comp\":\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn cmp.Compare(b.Complexity, a.Complexity)\n\t\t}\n\tdefault: // includes line/lines\n\t\tprimary = func(a, b *FileJob) int {\n\t\t\treturn cmp.Compare(b.Lines, a.Lines)\n\t\t}\n\t}\n\n\treturn func(a, b *FileJob) int {\n\t\tif order := primary(a, b); order != 0 {\n\t\t\treturn order\n\t\t}\n\t\treturn compareFileJobs(a, b)\n\t}\n}\n\n// compareFileJobs is a total order over the output visible fields of a FileJob. It is used\n// to break ties when sorting so that output is deterministic, which is what allows the\n// bounded memory mode to produce identical output to the in memory mode.\nfunc compareFileJobs(a, b *FileJob) int {\n\treturn cmp.Or(\n\t\tstrings.Compare(a.Location, b.Location),\n\t\tstrings.Compare(a.Filename, b.Filename),\n\t\tstrings.Compare(a.Language, b.Language),\n\t\tcmp.Compare(a.Lines, b.Lines),\n\t\tcmp.Compare(a.Code, b.Code),\n\t\tcmp.Compare(a.Comment, b.Comment),\n\t\tcmp.Compare(a.Blank, b.Blank),\n\t\tcmp.Compare(a.Complexity, b.Complexity),\n\t\tcmp.Compare(a.Bytes, b.Bytes),\n\t\tcmp.Compare(a.Uloc, b.Uloc),\n\t\tstrings.Compare(a.Extension, b.Extension),\n\t\tstrings.Compare(a.Symlocation, b.Symlocation),\n\t\tcmp.Compare(a.WeightedComplexity, b.WeightedComplexity),\n\t\tcompareBool(a.Binary, b.Binary),\n\t\tcompareBool(a.Minified, b.Minified),\n\t\tcompareBool(a.Generated, b.Generated),\n\t\tcmp.Compare(a.EndPoint, b.EndPoint),\n\t\tcompareBool(a.PossibleLanguages != nil, b.PossibleLanguages != nil),\n\t\tslices.Compare(a.PossibleLanguages, b.PossibleLanguages),\n\t\tcompareBool(a.Hash != nil, b.Hash != nil),\n\t)\n}\n\nfunc compareBool(a, b bool) int {\n\tswitch {\n\tcase a == b:\n\t\treturn 0\n\tcase a:\n\t\treturn 1... [1780 more chars] 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\ndef rep(start_marker, end_marker, new):\n    global s\n    a=s.index(start_marker); b=s.index(end_marker, a)\n    s=s[:a]+new+s[b:]\n\nrep('func toJSON(input chan *FileJob) string {', 'type Json2 struct {', '''func toJSON(input chan *FileJob) string {\n\tstartTime := makeTimestampMilli()\n\tlanguage := aggregateLanguageSummary(input)\n\tlanguage = sortLanguageSummary(language)\n\n\tjsonString := marshalJSON(language)\n\n\tprintDebugF(\"milliseconds to build formatted string: %d\", makeTimestampMilli()-startTime)\n\n\treturn string(jsonString)\n}\n\nfunc marshalJSON(v any) []byte {\n\tjson := jsoniter.ConfigCompatibleWithStandardLibrary\n\tjsonString, _ := json.Marshal(v)\n\treturn jsonString\n}\n\n''')\n\nrep('func toJSON2(input chan *FileJob) string {', 'func toCSV(input chan *FileJob) string {', '''func toJSON2(input chan *FileJob) string {\n\tstartTime := makeTimestampMilli()\n\tlanguage := aggregateLanguageSummary(input)\n\tlanguage = sortLanguageSummary(language)\n\n\tjsonString := marshalJSON(newJson2(language))\n\n\tprintDebugF(\"milliseconds to build formatted string: %d\", makeTimestampMilli()-startTime)\n\n\treturn string(jsonString)\n}\n\nfunc newJson2(language []LanguageSummary) Json2 {\n\tvar sumCode, sumComplexity int64\n\tfor _, l := range language {\n\t\tsumCode += l.Code\n\t\tsumComplexity += l.Complexity\n\t}\n\n\tcost, schedule, people := esstimateCostScheduleMonths(sumCode)\n\n\tj2 := Json2{\n\t\tLanguageSummary:         language,\n\t\tEstimatedCost:           cost,\n\t\tEstimatedScheduleMonths: schedule,\n\t\tEstimatedPeople:         people,\n\t}\n\n\tif Locomo {\n\t\tresult := LocomoEstimate(sumCode, sumComplexity)\n\t\tj2.EstimatedLLMCost = &result.Cost\n\t\tj2.EstimatedLLMInputTokens = &result.InputTokens\n\t\tj2.EstimatedLLMOutputTokens = &result.OutputTokens\n\t\tj2.EstimatedLLMGenerationSeconds = &result.GenerationSeconds\n\t\tj2.EstimatedLLMReviewHours = &result.ReviewHours\n\t\tj2.EstimatedLLMPreset = &result.Preset\n\t\tj2.EstimatedLLMAverageComplexityMult = &result.AverageComplexityMult\n\t\tj2.EstimatedLLMCycles = &result.IterationFactor\n\t}\n\n\treturn j2\n}\n\n''')\n\nrep('func getCSVFilesSortFunc(sortBy string)', 'func toOpenMetrics(input chan *FileJob) string {', '''var csvFilesHeader = []string{\n\t\"Language\",\n\t\"Provider\",\n\t\"Filename\",\n\t\"Lines\",\n\t\"Code\",\n\t\"Comments\",\n\t\"Blanks\",\n\t\"Complexity\",\n\t\"Bytes\",\n\t\"ULOC\",\n}\n\nfunc csvFileRecord(result *FileJob) []string {\n\treturn []string{\n\t\tresult.Language,\n\t\tresult.Location,\n\t\tresult.Filename,\n\t\tstrconv.FormatInt(result.Lines, 10),\n\t\tstrconv.FormatInt(result.Code, 10),\n\t\tstrconv.FormatInt(result.Comment, 10),\n\t\tstrconv.FormatInt(result.Blank, 10),\n\t\tstrconv.FormatInt(result.Complexity, 10),\n\t\tstrconv.FormatInt(result.Bytes, 10),\n\t\tstrconv.Itoa(result.Uloc),\n\t}\n}\n\nfunc toCSVFiles(input chan *FileJob) string {\n\tfil... [1981 more chars] 
+
+TOOL RESULT: 558-
+559-// For very large repositories CSV stream can be used which prints results out as they come in
+560-// with the express idea of lowering memory usage, see https://github.com/boyter/scc/issues/210 for
+561-// the background on why this might be needed
+562:func toCSVStream(input chan *FileJob) string { 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\ns=s.replace('''\tw := bufio.NewWriter(os.Stdout)\n\twriteCSVStream(w, func(yield func(*FileJob) bool) {\n\t\tfor result := range input {\n\t\t\tif !yield(result) {\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t})\n\t_ = w.Flush()\n\n\treturn \"\"''','''\twriteCSVStream(os.Stdout, chanSeq(input))\n\n\treturn \"\"''')\ns=s.replace('''func toOpenMetrics(input chan *FileJob) string {''','''// chanSeq adapts a channel of results into an iterator\nfunc chanSeq(input chan *FileJob) iter.Seq[*FileJob] {\n\treturn func(yield func(*FileJob) bool) {\n\t\tfor result := range input {\n\t\t\tif !yield(result) {\n\t\t\t\treturn\n\t\t\t}\n\t\t}\n\t}\n}\n\nfunc toOpenMetrics(input chan *FileJob) string {''',1)\nopen(p,'w').write(s)\nEOF"} 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "grep -n \"func toHtmlTable\\|^func toSqlInsert\\|^func fileSummarizeLong\\|^// We need to trim the file display\\|^func fileSummarizeShort\\|^func maxIn\\|^func aggregateLanguageSummary\\|^func sortLanguageSummary\" processor/formatters.go"} 
+
+TOOL RESULT: 611:func toHtmlTable(input chan *FileJob) string {
+757:func toSqlInsert(input chan *FileJob) string {
+975:func fileSummarizeLong(input chan *FileJob) string {
+1137:// We need to trim the file display for tabular output formats which this does in a unicode aware way
+1164:func fileSummarizeShort(input chan *FileJob) string {
+1358:func maxIn(i []int) int {
+1512:func aggregateLanguageSummary(input chan *FileJob) []LanguageSummary {
+1567:func sortLanguageSummary(language []LanguageSummary) []LanguageSummary { 
+
+ASSISTANT: Now rewriting the tabular, wide, html-table and JSON aggregation so they only keep per-file records when the output actually lists files. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\ndef rep(start_marker, end_marker, new):\n    global s\n    a=s.index(start_marker); b=s.index(end_marker, a)\n    s=s[:a]+new+s[b:]\n\n# html table: replace aggregation part\nold_html_agg_start='func toHtmlTable(input chan *FileJob) string {'\nold_html_agg_end='\tstr := &strings.Builder{}\\n\\n\tstr.WriteString(`<table id=\"scc-table\">'\nrep(old_html_agg_start, old_html_agg_end, '''func toHtmlTable(input chan *FileJob) string {\n\tagg := newTabularAggregate(tabularOptions{bytes: true, retainFiles: Files})\n\tfor res := range input {\n\t\tagg.add(res)\n\t}\n\n\treturn renderHtmlTable(agg, agg.languages(), retainedFiles)\n}\n\nfunc renderHtmlTable(agg *tabularAggregate, language []LanguageSummary, files languageFiles) string {\n\tsumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity, sumBytes := agg.sumFiles, agg.sumLines, agg.sumCode, agg.sumComment, agg.sumBlank, agg.sumComplexity, agg.sumBytes\n\n''')\ns=s.replace('''\t</tr>`, r.Name, len(r.Files), r.Lines,''','''\t</tr>`, r.Name, r.Count, r.Lines,''')\ns=s.replace('''\t\tif Files {\n\t\t\tsortSummaryFiles(&r)\n\n\t\t\tfor _, res := range r.Files {\n\t\t\t\t_, _ = fmt.Fprintf(str, `<tr>''','''\t\tif Files {\n\t\t\tfor res := range files(&r) {\n\t\t\t\t_, _ = fmt.Fprintf(str, `<tr>''')\n\n# wide\na=s.index('func fileSummarizeLong(input chan *FileJob) string {')\nb=s.index('\tlanguage := make([]LanguageSummary, 0, len(langs))', a)\nc=s.index('\tlanguage = sortLanguageSummary(language)\\n', b)+len('\tlanguage = sortLanguageSummary(language)\\n')\nhead=s[a:b]\n# header lines of the wide output\nhdr_start=head.index('\tstr := &strings.Builder{}')\nhdr_end=head.index('\tlangs := map[string]LanguageSummary{}')\nhdr=head[hdr_start:hdr_end]\ns=s[:a]+'''func fileSummarizeLong(input chan *FileJob) string {\n\tagg := newTabularAggregate(tabularOptions{weighted: true, retainFiles: Files, lineLength: MaxMean})\n\tfor res := range input {\n\t\tagg.add(res)\n\t}\n\n\treturn renderLong(agg, agg.languages(), retainedFiles)\n}\n\nfunc renderLong(agg *tabularAggregate, language []LanguageSummary, files languageFiles) string {\n'''+hdr+'''\tsumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity, sumBytes := agg.sumFiles, agg.sumLines, agg.sumCode, agg.sumComment, agg.sumBlank, agg.sumComplexity, agg.sumBytes\n\tsumWeightedComplexity := agg.sumWeightedComplexity\n'''+s[c:]\n\n# short\na=s.index('func fileSummarizeShort(input chan *FileJob) string {')\nb=s.index('\tlang := map[string]LanguageSummary{}', a)\nc=s.index('\tlanguage = sortLanguageSummary(language)\\n', b)+len('\tlanguage = sortLanguageSummary(language)\\n')\nhead=s[a:b]\nhdr=head[head.index('\tstr := &strings.Builder{}'):]\ns=s[:a]+'''func fileSummarizeShort(input chan *FileJob) string {\n\tagg := newTabularAggregate(tabularOptions{retainFiles: Files, lineLength: MaxMean})\n\tfor res := range input {\n\t\tagg.add(res)\n\t}\n\n\treturn renderShort(agg, agg.... [550 more chars] 
+
+TOOL RESULT: 81:	slices.SortFunc(summary.Files, summaryFilesCompare(SortBy))
+968:				float64(len(summary.Files))/float64(sumFiles)*100,
+984:			_, _ = fmt.Fprintf(str, tabularWideFormatFileMaxMean, maxIn(summary.LineLength), meanIn(summary.LineLength))
+995:			sortSummaryFiles(&summary)
+998:			for _, res := range summary.Files {
+1113:					float64(len(summary.Files))/float64(sumFiles)*100,
+1123:					float64(len(summary.Files))/float64(sumFiles)*100,
+1136:				_, _ = p.Fprintf(str, tabularShortFormatFileMaxMean, maxIn(summary.LineLength), meanIn(summary.LineLength))
+1138:				_, _ = p.Fprintf(str, tabularShortFormatFileMaxMeanNoComplexity, maxIn(summary.LineLength), meanIn(summary.LineLength))
+1145:			sortSummaryFiles(&summary)
+1148:			for _, res := range summary.Files { 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\ns=s.replace('float64(len(summary.Files))/float64(sumFiles)*100','float64(summary.Count)/float64(sumFiles)*100')\ns=s.replace('maxIn(summary.LineLength), meanIn(summary.LineLength)','agg.lineLengthMax(summary.Name), agg.lineLengthMean(summary.Name)')\ns=s.replace('''\t\t\tsortSummaryFiles(&summary)\n\t\t\tstr.WriteString(getTabularWideBreak())\n\n\t\t\tfor _, res := range summary.Files {''','''\t\t\tstr.WriteString(getTabularWideBreak())\n\n\t\t\tfor res := range files(&summary) {''')\ns=s.replace('''\t\t\tsortSummaryFiles(&summary)\n\t\t\tstr.WriteString(getTabularShortBreak())\n\n\t\t\tfor _, res := range summary.Files {''','''\t\t\tstr.WriteString(getTabularShortBreak())\n\n\t\t\tfor res := range files(&summary) {''')\n\na=s.index('func aggregateLanguageSummary(input chan *FileJob) []LanguageSummary {')\nb=s.index('func sortLanguageSummary(', a)\ns=s[:a]+'''func aggregateLanguageSummary(input chan *FileJob) []LanguageSummary {\n\tagg := newTabularAggregate(tabularOptions{bytes: true, retainFiles: Files})\n\tfor res := range input {\n\t\tagg.add(res)\n\t}\n\n\treturn agg.languageSummaries()\n}\n\n// languageFiles returns the files belonging to a language in the order they should be displayed\ntype languageFiles func(summary *LanguageSummary) iter.Seq[*FileJob]\n\n// retainedFiles displays the files which were retained in memory against the summary\nfunc retainedFiles(summary *LanguageSummary) iter.Seq[*FileJob] {\n\tsortSummaryFiles(summary)\n\treturn slices.Values(summary.Files)\n}\n\ntype tabularOptions struct {\n\tweighted    bool // calculate weighted complexity for each file as used by the wide output\n\tbytes       bool // sum bytes per language\n\tretainFiles bool // keep each file against its language for per file output\n\tlineLength  bool // track line length statistics for max/mean output\n}\n\ntype lineLengthStats struct {\n\tmax   int\n\tsum   int\n\tcount int\n}\n\n// tabularAggregate collects per language totals from a stream of results. Files are only\n// retained when requested so that summary only output does not hold every result in memory.\ntype tabularAggregate struct {\n\topts      tabularOptions\n\tlangs     map[string]*LanguageSummary\n\tlineStats map[string]*lineLengthStats\n\n\tsumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity, sumBytes int64\n\tsumWeightedComplexity                                                     float64\n}\n\nfunc newTabularAggregate(opts tabularOptions) *tabularAggregate {\n\treturn &tabularAggregate{\n\t\topts:      opts,\n\t\tlangs:     map[string]*LanguageSummary{},\n\t\tlineStats: map[string]*lineLengthStats{},\n\t}\n}\n\nfunc (t *tabularAggregate) add(res *FileJob) {\n\tt.sumFiles++\n\tt.sumLines += res.Lines\n\tt.sumCode += res.Code\n\tt.sumComment += res.Comment\n\tt.sumBlank += res.Blank\n\tt.sumComplexity += res.Complexity\n\tt.sumBytes += res.Bytes\n\n\tvar weightedComplexity float64\n\tif t.op... [2577 more chars] 
+
+TOOL RESULT: processor/formatters.go 
+
+TOOL CALL [Bash]: {"command": "gofmt -d processor | head -30; gofmt -w processor/formatters.go && go vet ./processor 2>&1 | head; grep -n \"maxIn\\|meanIn\" processor/*.go"} 
+
+TOOL RESULT: diff processor/formatters.go.orig processor/formatters.go
+--- processor/formatters.go.orig
++++ processor/formatters.go
+@@ -1406,7 +1406,7 @@
+ 	lineStats map[string]*lineLengthStats
+ 
+ 	sumFiles, sumLines, sumCode, sumComment, sumBlank, sumComplexity, sumBytes int64
+-	sumWeightedComplexity                                                     float64
++	sumWeightedComplexity                                                      float64
+ }
+ 
+ func newTabularAggregate(opts tabularOptions) *tabularAggregate {
+# github.com/boyter/scc/v3/processor
+# [github.com/boyter/scc/v3/processor]
+vet: processor/formatters_test.go:1594:25: undefined: getCSVFilesSortFunc
+processor/formatters.go:1216:func maxIn(i []int) int {
+processor/formatters.go:1224:func meanIn(i []int) int { 
+
+TOOL CALL [Bash]: {"command": "grep -n \"maxIn\\|meanIn\" processor/*_test.go | head; sed -n 1596,1615p processor/formatters_test.go"} 
+
+TOOL RESULT: 		for i := range data {
+			sortedRecords = append(sortedRecords, data[i][0])
+		}
+		if !slices.Equal(sortedRecords, tc.expected) {
+			t.Errorf("sortBy: %s failed, expected: %v, got: %v", tc.sortBy, tc.expected, sortedRecords)
+		}
+	}
+}
+
+func TestToCSVFilesHeader(t *testing.T) {
+	inputChan := make(chan *FileJob, 1000)
+	inputChan <- &FileJob{
+		Language:           "Go",
+		Filename:           "bbbb.go",
+		Extension:          "go",
+		Location:           "./",
+		Bytes:              1000,
+		Lines:              1000,
+		Code:               1000,
+		Comment:            1000, 
+
+ASSISTANT: Removing the now-unused `maxIn`/`meanIn` helpers and porting the CSV sort test to the new FileJob comparator. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\na=s.index('func maxIn(i []int) int {'); b=s.index('func trimNameShort(',a)\ns=s[:a]+s[b:]\nopen(p,'w').write(s)\np='processor/formatters_test.go'\ns=open(p).read()\ns=s.replace('func TestGetCSVFilesSortFunc(t *testing.T) {\\n\\trecords := [][]string{','func TestCSVFilesCompare(t *testing.T) {\\n\\trecords := [][]string{')\ns=s.replace('''\t\tdata := slices.Clone(records) // always use an unordered records\n\t\tslices.SortFunc(data, getCSVFilesSortFunc(tc.sortBy))\n\t\tsortedRecords := make([]string, 0, len(data))\n\t\tfor i := range data {\n\t\t\tsortedRecords = append(sortedRecords, data[i][0])\n\t\t}''','''\t\tdata := make([]*FileJob, 0, len(records)) // always use an unordered records\n\t\tfor _, r := range records {\n\t\t\tlines, _ := strconv.ParseInt(r[3], 10, 64)\n\t\t\tcode, _ := strconv.ParseInt(r[4], 10, 64)\n\t\t\tcomment, _ := strconv.ParseInt(r[5], 10, 64)\n\t\t\tblank, _ := strconv.ParseInt(r[6], 10, 64)\n\t\t\tcomplexity, _ := strconv.ParseInt(r[7], 10, 64)\n\t\t\tbyteCount, _ := strconv.ParseInt(r[8], 10, 64)\n\t\t\tdata = append(data, &FileJob{\n\t\t\t\tLanguage:   r[0],\n\t\t\t\tLocation:   r[1],\n\t\t\t\tFilename:   r[2],\n\t\t\t\tLines:      lines,\n\t\t\t\tCode:       code,\n\t\t\t\tComment:    comment,\n\t\t\t\tBlank:      blank,\n\t\t\t\tComplexity: complexity,\n\t\t\t\tBytes:      byteCount,\n\t\t\t})\n\t\t}\n\t\tslices.SortFunc(data, csvFilesCompare(tc.sortBy))\n\t\tsortedRecords := make([]string, 0, len(data))\n\t\tfor i := range data {\n\t\t\tsortedRecords = append(sortedRecords, data[i].Language)\n\t\t}''')\nopen(p,'w').write(s)\nEOF\ngrep -n '\"strconv\"' processor/formatters_test.go; go vet ./processor 2>&1|head"} 
+
+TOOL RESULT: # github.com/boyter/scc/v3/processor
+# [github.com/boyter/scc/v3/processor]
+vet: processor/formatters_test.go:1595:16: undefined: strconv 
+
+TOOL CALL [Bash]: {"command": "sed -n 1,20p processor/formatters_test.go"} 
+
+TOOL RESULT: // SPDX-License-Identifier: MIT
+
+package processor
+
+import (
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/mattn/go-runewidth"
+)
+
+func TestCalculateCocomo(t *testing.T) {
+	var str strings.Builder
+	calculateCocomo(1, &str)
+
+	if !strings.Contains(str.String(), "Estimated Schedule Effort (organic) 0.22 months") {
+		t.Error("expected to match got", str.String()) 
+
+TOOL CALL [Bash]: {"command": "sed -i 's/^\\t\"slices\"\\n\\t\"strings\"\\n\\t\"testing\"/X/' processor/formatters_test.go && python3 - <<'EOF'\np='processor/formatters_test.go'\ns=open(p).read()\ns=s.replace('\\t\"slices\"\\n\\t\"strings\"\\n\\t\"testing\"\\n','\\t\"slices\"\\n\\t\"strconv\"\\n\\t\"strings\"\\n\\t\"testing\"\\n',1)\nopen(p,'w').write(s)\nEOF\ngo vet ./processor && go test ./processor 2>&1 | tail -30"} 
+
+TOOL RESULT: ok  	github.com/boyter/scc/v3/processor	4.773s
+[This command modified 1 file you've previously read: processor/formatters_test.go. Call Read before editing.] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"func toHtml(input\" -A8 processor/formatters.go"} 
+
+TOOL RESULT: 607:func toHtml(input chan *FileJob) string {
+608-	return `<html lang="en"><head><meta charset="utf-8" /><title>scc html output</title><style>table { border-collapse: collapse; }td, th { border: 1px solid #999; padding: 0.5rem; text-align: left;}</style></head><body>` +
+609-		toHtmlTable(input) +
+610-		"</body></html>\n"
+611-}
+612-
+613-func toHtmlTable(input chan *FileJob) string {
+614-	agg := newTabularAggregate(tabularOptions{bytes: true, retainFiles: Files})
+615-	for res := range input { 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/formatters.go'\ns=open(p).read()\ns=s.replace('''func toHtml(input chan *FileJob) string {\n\treturn `<html''','''func toHtml(input chan *FileJob) string {\n\treturn htmlDocument(toHtmlTable(input))\n}\n\nfunc htmlDocument(table string) string {\n\treturn `<html''')\ns=s.replace('''</style></head><body>` +\n\t\ttoHtmlTable(input) +''','''</style></head><body>` +\n\t\ttable +''')\n\na=s.index('''\t\t\tcase \"csv-stream\":\n\t\t\t\t// special case''')\nb=s.index('\t\t\tcase \"html\":',a)\ns=s[:a]+'''\t\t\tcase \"csv-stream\":\n\t\t\t\t// special case as csv-stream writes directly to its destination\n\t\t\t\tfiles := results\n\t\t\t\tif SortBySet {\n\t\t\t\t\tfiles = slices.Clone(results)\n\t\t\t\t\tslices.SortFunc(files, csvFilesCompare(SortBy))\n\t\t\t\t}\n\t\t\t\twriteCSVStreamTo(t[0], t[1], slices.Values(files))\n\t\t\t\tcontinue\n'''+s[b:]\n\ns=s.replace('''func toHtml(input chan *FileJob) string {''','''// writeCSVStreamTo writes csv-stream output to stdout or the supplied file as used by --format-multi\nfunc writeCSVStreamTo(format, destination string, files iter.Seq[*FileJob]) {\n\tif destination == \"stdout\" {\n\t\tw := bufio.NewWriter(os.Stdout)\n\t\twriteCSVStream(w, files)\n\t\t_ = w.Flush()\n\t\treturn\n\t}\n\n\tf, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)\n\tif err != nil {\n\t\tfmt.Printf(\"%s unable to be written to for format %s: %s\", destination, format, err)\n\t\tfor range files { // consume the results so any producer is not left blocked\n\t\t}\n\t\treturn\n\t}\n\n\tw := bufio.NewWriter(f)\n\twriteCSVStream(w, files)\n\terr = w.Flush()\n\tif closeErr := f.Close(); err == nil {\n\t\terr = closeErr\n\t}\n\tif err != nil {\n\t\tfmt.Printf(\"%s unable to be written to for format %s: %s\", destination, format, err)\n\t}\n}\n\nfunc toHtml(input chan *FileJob) string {''',1)\ns=s.replace('import (\\n\\t\"bytes\"','import (\\n\\t\"bufio\"\\n\\t\"bytes\"',1)\ns=s.replace('''func fileSummarize(input chan *FileJob) string {\n\tif FormatMulti != \"\" {\n\t\treturn fileSummarizeMulti(input)\n\t}''','''func fileSummarize(input chan *FileJob) string {\n\tif FormatMulti != \"\" {\n\t\tif BoundedMemory {\n\t\t\treturn fileSummarizeMultiBounded(input)\n\t\t}\n\t\treturn fileSummarizeMulti(input)\n\t}''')\nopen(p,'w').write(s)\nEOF\ngrep -n \"func fileSummarizeMulti\" -A20 processor/formatters.go"} 
+
+TOOL RESULT: 900:func fileSummarizeMulti(input chan *FileJob) string {
+901-	// collect all the results
+902-	var results []*FileJob
+903-	for res := range input {
+904-		results = append(results, res)
+905-	}
+906-
+907-	var str strings.Builder
+908-
+909-	// for each output pump the results into
+910-	for s := range strings.SplitSeq(FormatMulti, ",") {
+911-		t := strings.Split(s, ":")
+912-		if len(t) == 2 {
+913-			i := make(chan *FileJob, len(results))
+914-
+915-			for _, r := range results {
+916-				i <- r
+917-			}
+918-			close(i)
+919-
+920-			var val string 
+
+TOOL CALL [Write]: {"file_path": "/app/processor/bounded.go", "content": "// SPDX-License-Identifier: MIT\n\npackage processor\n\nimport (\n\t\"bufio\"\n\t\"bytes\"\n\t\"encoding/gob\"\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"iter\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"slices\"\n\t\"strings\"\n)\n\n// BoundedMemory enables bounded memory mode for --format-multi where per file results are\n// spilled to disk rather than all being held in memory before formatting\nvar BoundedMemory = false\n\n// BoundedMemoryDir is the directory bounded memory mode writes its spill files into\nvar BoundedMemoryDir = \"\"\n\n// BoundedMemoryMaxInMemoryFiles is the maximum number of file records held in memory at once\nvar BoundedMemoryMaxInMemoryFiles = 0\n\n// BoundedMemoryStats prints a single stats line to stderr when bounded memory mode is enabled\nvar BoundedMemoryStats = false\n\n// boundedMergeMaxFanIn caps how many spill files are merged at once to avoid running out of file handles\nconst boundedMergeMaxFanIn = 64\n\n// boundedMemoryResult holds the stats of the most recent bounded memory run for reporting\nvar boundedMemoryResult struct {\n\tspills int\n\tpeak   int\n}\n\n// boundedMemoryDirAbs and boundedMemoryDirReal are used to exclude the spill directory from being counted\nvar boundedMemoryDirAbs = \"\"\nvar boundedMemoryDirReal = \"\"\n\n// setupBoundedMemory validates the bounded memory flags and creates the spill directory if required\nfunc setupBoundedMemory() error {\n\tif !BoundedMemory {\n\t\treturn nil\n\t}\n\n\tif BoundedMemoryDir == \"\" {\n\t\treturn errors.New(\"--bounded-memory-dir is required when --bounded-memory is enabled\")\n\t}\n\tif BoundedMemoryMaxInMemoryFiles <= 0 {\n\t\treturn errors.New(\"--bounded-memory-max-in-memory-files must be set to a value greater than 0 when --bounded-memory is enabled\")\n\t}\n\n\tif err := os.MkdirAll(BoundedMemoryDir, 0755); err != nil {\n\t\treturn fmt.Errorf(\"unable to create --bounded-memory-dir %s: %w\", BoundedMemoryDir, err)\n\t}\n\n\tabs, err := filepath.Abs(BoundedMemoryDir)\n\tif err != nil {\n\t\treturn fmt.Errorf(\"unable to resolve --bounded-memory-dir %s: %w\", BoundedMemoryDir, err)\n\t}\n\tboundedMemoryDirAbs = abs\n\tboundedMemoryDirReal = abs\n\tif real, err := filepath.EvalSymlinks(abs); err == nil {\n\t\tboundedMemoryDirReal = real\n\t}\n\n\treturn nil\n}\n\n// isInBoundedMemoryDir reports if the path is inside the spill directory and so should not be counted\nfunc isInBoundedMemoryDir(path string) bool {\n\tif !BoundedMemory || boundedMemoryDirAbs == \"\" {\n\t\treturn false\n\t}\n\n\tabs, err := filepath.Abs(path)\n\tif err != nil {\n\t\treturn false\n\t}\n\n\treturn isWithinDir(abs, boundedMemoryDirAbs) || isWithinDir(abs, boundedMemoryDirReal)\n}\n\nfunc isWithinDir(path, dir string) bool {\n\tif path == dir {\n\t\treturn true\n\t}\n\treturn strings.HasPrefix(path, strings.TrimSuffix(dir, string(filepath.Separator))+string(filepath.Separator))\n}\n\n// printBoundedMemoryStats writes the single st... [20783 more chars] 
+
+TOOL RESULT: File created successfully at: /app/processor/bounded.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "grep -n \"WeightedComplexity\" processor/*.go | grep -v _test | grep -v \"bounded.go\"; grep -n \"func printError\" -A6 processor/helpers.go processor/*.go | head"} 
+
+TOOL RESULT: processor/structs.go:93:	WeightedComplexity float64
+processor/structs.go:141:	WeightedComplexity float64
+processor/formatters.go:144:		cmp.Compare(a.WeightedComplexity, b.WeightedComplexity),
+processor/formatters.go:993:	sumWeightedComplexity := agg.sumWeightedComplexity
+processor/formatters.go:1006:		_, _ = fmt.Fprintf(str, tabularWideFormatBody, trimmedName, summary.Count, summary.Lines, summary.Blank, summary.Comment, summary.Code, summary.Complexity, summary.WeightedComplexity)
+processor/formatters.go:1044:				_, _ = fmt.Fprintf(str, tabularWideFormatFile, tmp, res.Lines, res.Blank, res.Comment, res.Code, res.Complexity, res.WeightedComplexity)
+processor/formatters.go:1052:	_, _ = fmt.Fprintf(str, tabularWideFormatBody, "Total", sumFiles, sumLines, sumBlank, sumComment, sumCode, sumComplexity, sumWeightedComplexity)
+processor/formatters.go:1429:	sumWeightedComplexity                                                      float64
+processor/formatters.go:1454:		res.WeightedComplexity = weightedComplexity
+processor/formatters.go:1455:		t.sumWeightedComplexity += weightedComplexity
+processor/formatters.go:1474:		summary.WeightedComplexity += weightedComplexity
+processor/trace.go:94:func printError(msg string) {
+processor/trace.go-95-	doPrint(os.Stderr, levelError, msg, nil)
+processor/trace.go-96-} 
+
+ASSISTANT: Engine written. Fixing a duplicated error print, then wiring up the CLI flags and excluding the spill directory from the scan. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='processor/bounded.go'\ns=open(p).read()\ns=s.replace('''\tprintError(fmt.Sprintf(\"bounded memory mode failed: %s\", err))\n\t_, _ = fmt.Fprintf''','''\t_, _ = fmt.Fprintf''')\nopen(p,'w').write(s)\n\np='processor/processor.go'\ns=open(p).read()\ns=s.replace('''var SortBy = \"\"\n''','''var SortBy = \"\"\n\n// SortBySet indicates the sort was explicitly requested rather than being the default\nvar SortBySet = false\n''',1)\ns=s.replace('''\tProcessConstants()\n\tprocessFlags()\n''','''\tProcessConstants()\n\tprocessFlags()\n\n\tif err := setupBoundedMemory(); err != nil {\n\t\t_, _ = fmt.Fprintf(os.Stderr, \"%s\\\\n\", err)\n\t\tos.Exit(1)\n\t}\n''',1)\ns=s.replace('''\t\tfor _, f := range filePaths {\n\t\t\tfileInfo, err := os.Lstat(f)''','''\t\tfor _, f := range filePaths {\n\t\t\tif isInBoundedMemoryDir(f) {\n\t\t\t\tcontinue\n\t\t\t}\n\n\t\t\tfileInfo, err := os.Lstat(f)''',1)\ns=s.replace('''\t\t\tif shouldExclude {\n\t\t\t\tcontinue\n\t\t\t}\n''','''\t\t\tif shouldExclude || isInBoundedMemoryDir(fi.Location) {\n\t\t\t\tcontinue\n\t\t\t}\n''',1)\ns=s.replace('''\t\t_ = os.WriteFile(FileOutput, []byte(result), 0644)\n\t\tfmt.Println(\"results written to \" + FileOutput)\n\t}\n}''','''\t\t_ = os.WriteFile(FileOutput, []byte(result), 0644)\n\t\tfmt.Println(\"results written to \" + FileOutput)\n\t}\n\n\tprintBoundedMemoryStats()\n}''',1)\nopen(p,'w').write(s)\n\np='main.go'\ns=open(p).read()\ns=s.replace('''\t\t\tprocessor.LocomoCyclesSet = cmd.PersistentFlags().Changed(\"locomo-cycles\")\n''','''\t\t\tprocessor.LocomoCyclesSet = cmd.PersistentFlags().Changed(\"locomo-cycles\")\n\t\t\tprocessor.SortBySet = cmd.PersistentFlags().Changed(\"sort\")\n''',1)\ns=s.replace('''\tflags.StringVar(\n\t\t&processor.SQLProject,''','''\tflags.BoolVar(\n\t\t&processor.BoundedMemory,\n\t\t\"bounded-memory\",\n\t\tfalse,\n\t\t\"limit how many file results --format-multi holds in memory, spilling the rest to disk (requires --bounded-memory-dir and --bounded-memory-max-in-memory-files)\",\n\t)\n\tflags.StringVar(\n\t\t&processor.BoundedMemoryDir,\n\t\t\"bounded-memory-dir\",\n\t\t\"\",\n\t\t\"directory to write spill files to when --bounded-memory is enabled, created if missing and excluded from counting\",\n\t)\n\tflags.IntVar(\n\t\t&processor.BoundedMemoryMaxInMemoryFiles,\n\t\t\"bounded-memory-max-in-memory-files\",\n\t\t0,\n\t\t\"maximum number of file results held in memory at once when --bounded-memory is enabled (must be > 0)\",\n\t)\n\tflags.BoolVar(\n\t\t&processor.BoundedMemoryStats,\n\t\t\"bounded-memory-stats\",\n\t\tfalse,\n\t\t\"print a bounded-memory: stats line to stderr when --bounded-memory is enabled\",\n\t)\n\tflags.StringVar(\n\t\t&processor.SQLProject,''',1)\nopen(p,'w').write(s)\nEOF\ngofmt -l . 2>/dev/null | grep -v vendor; go vet . ./processor && go build -o /tmp/scc . && echo ok"} 
+
+TOOL RESULT: ok 
+
+ASSISTANT: Builds cleanly. Now comparing bounded vs unbounded output across formats, sort orders, `--by-file`, and memory limits. 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/bmv && cat > /tmp/bmv/compare.sh <<'EOF'\n#!/bin/bash\n# usage: compare.sh <target> <extra flags...>\nSCC=/tmp/scc\nT=$1; shift\nfail=0\nfor max in 1 2 3 7 50 100000; do\n  rm -rf /tmp/bmv/out; mkdir -p /tmp/bmv/out\n  FM=\"tabular:stdout,wide:stdout,json:stdout,json2:stdout,csv:stdout,csv-stream:stdout,csv:/tmp/bmv/out/X.csv,json:/tmp/bmv/out/X.json,json2:/tmp/bmv/out/X.json2,csv-stream:/tmp/bmv/out/X.stream.csv,html-table:/tmp/bmv/out/X.html,sql-insert:/tmp/bmv/out/X.sql\"\n  (cd /tmp/bmv && $SCC \"$T\" \"$@\" --format-multi \"${FM//X/u}\" > out/u.stdout 2>out/u.err)\n  (cd /tmp/bmv && $SCC \"$T\" \"$@\" --format-multi \"${FM//X/b}\" --bounded-memory --bounded-memory-dir /tmp/bmv/spill-$max --bounded-memory-max-in-memory-files $max --bounded-memory-stats > out/b.stdout 2>out/b.err)\n  for f in stdout csv json json2 stream.csv html; do\n    if ! cmp -s /tmp/bmv/out/u.$f /tmp/bmv/out/b.$f; then echo \"DIFF max=$max $* file=$f\"; fail=1; fi\n  done\n  echo \"max=$max $* :: $(grep -c . /tmp/bmv/out/b.err) err lines: $(cat /tmp/bmv/out/b.err)\"\ndone\nexit $fail\nEOF\nchmod +x /tmp/bmv/compare.sh; cd /tmp/bmv && ./compare.sh /app/processor -s name; ./compare.sh /app/processor -s lines --by-file; ./compare.sh /app/processor -s code --by-file -m --uloc --percent"} 
+
+TOOL RESULT: max=1 -s name :: 1 err lines: bounded-memory: spills=136 peak_in_memory_files=1 max_in_memory_files=1
+max=2 -s name :: 1 err lines: bounded-memory: spills=66 peak_in_memory_files=2 max_in_memory_files=2
+max=3 -s name :: 1 err lines: bounded-memory: spills=38 peak_in_memory_files=3 max_in_memory_files=3
+max=7 -s name :: 1 err lines: bounded-memory: spills=12 peak_in_memory_files=7 max_in_memory_files=7
+max=50 -s name :: 1 err lines: bounded-memory: spills=0 peak_in_memory_files=28 max_in_memory_files=50
+max=100000 -s name :: 1 err lines: bounded-memory: spills=0 peak_in_memory_files=28 max_in_memory_files=100000
+max=1 -s lines --by-file :: 1 err lines: bounded-memory: spills=622 peak_in_memory_files=1 max_in_memory_files=1
+max=2 -s lines --by-file :: 1 err lines: bounded-memory: spills=300 peak_in_memory_files=2 max_in_memory_files=2
+max=3 -s lines --by-file :: 1 err lines: bounded-memory: spills=164 peak_in_memory_files=3 max_in_memory_files=3
+max=7 -s lines --by-file :: 1 err lines: bounded-memory: spills=48 peak_in_memory_files=7 max_in_memory_files=7
+max=50 -s lines --by-file :: 1 err lines: bounded-memory: spills=0 peak_in_memory_files=28 max_in_memory_files=50
+max=100000 -s lines --by-file :: 1 err lines: bounded-memory: spills=0 peak_in_memory_files=28 max_in_memory_files=100000
+max=1 -s code --by-file -m --uloc --percent :: 1 err lines: bounded-memory: spills=622 peak_in_memory_files=1 max_in_memory_files=1
+max=2 -s code --by-file -m --uloc --percent :: 1 err lines: bo... [634 more chars] 
+
+ASSISTANT: All outputs match byte-for-byte, and peak never goes above the limit. Next: a larger tree (`/app` including vendor), duplicates/hash JSON, default sort, and a spill dir inside the scanned path. 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/bmv && ls /tmp/bmv/spill-1 | head -3; ls /tmp/bmv/spill-1 | wc -l; find /app -type f | wc -l; ./compare.sh /app -s complexity --by-file -d 2>&1 | grep -v \"^max=\\(2\\|3\\|7\\)\"; ./compare.sh /app -s bytes 2>&1 | grep -v \"^max=\\(2\\|3\\|7\\)\""} 
+
+TOOL RESULT: scc-bounded-memory-5917-000001.spill
+scc-bounded-memory-5917-000002.spill
+scc-bounded-memory-5917-000003.spill
+132
+1080
+DIFF max=1 -s complexity --by-file -d file=stdout
+DIFF max=1 -s complexity --by-file -d file=json
+DIFF max=1 -s complexity --by-file -d file=json2
+max=1 -s complexity --by-file -d :: 1 err lines: bounded-memory: spills=1220 peak_in_memory_files=1 max_in_memory_files=1
+DIFF max=2 -s complexity --by-file -d file=stdout
+DIFF max=2 -s complexity --by-file -d file=json
+DIFF max=2 -s complexity --by-file -d file=json2
+DIFF max=3 -s complexity --by-file -d file=stdout
+DIFF max=3 -s complexity --by-file -d file=json
+DIFF max=3 -s complexity --by-file -d file=json2
+DIFF max=7 -s complexity --by-file -d file=stdout
+DIFF max=7 -s complexity --by-file -d file=json
+DIFF max=7 -s complexity --by-file -d file=json2
+DIFF max=50 -s complexity --by-file -d file=stdout
+DIFF max=50 -s complexity --by-file -d file=json
+DIFF max=50 -s complexity --by-file -d file=json2
+max=50 -s complexity --by-file -d :: 1 err lines: bounded-memory: spills=24 peak_in_memory_files=50 max_in_memory_files=50
+DIFF max=100000 -s complexity --by-file -d file=stdout
+DIFF max=100000 -s complexity --by-file -d file=json
+DIFF max=100000 -s complexity --by-file -d file=json2
+max=100000 -s complexity --by-file -d :: 1 err lines: bounded-memory: spills=0 peak_in_memory_files=54 max_in_memory_files=100000
+max=1 -s bytes :: 1 err lines: bounded-memory: spills=266 peak_in_memory_files=1 max_in_memory_files=1
+ma... [241 more chars] 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/bmv && for i in 1 2 3; do /tmp/scc /app -s complexity --by-file -d --format-multi json:stdout | md5sum; done; diff <(/tmp/scc /app -s complexity --by-file -d --format-multi json:stdout | python3 -m json.tool) <(/tmp/scc /app -s complexity --by-file -d --format-multi json:stdout --bounded-memory --bounded-memory-dir /tmp/bmv/s9 --bounded-memory-max-in-memory-files 100000 | python3 -m json.tool) | head -20"} 
+
+TOOL RESULT: 6c15e66f5e29e8b34f496cfd68de62bb  -
+14905619c9ce0f03674215897abe039c  -
+adb6b36d658c2144871f2a4a3d1df6f9  -
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/bmv && ./compare.sh /app/processor -s complexity --by-file -d 2>&1 | grep -c DIFF; ./compare.sh /app/processor --by-file -w 2>&1 | grep -c DIFF; ./compare.sh /app/processor -s langs --by-file --no-cocomo 2>&1 | grep -c DIFF; /tmp/scc /app/processor --by-file -d --format-multi json:stdout | head -c 400"} 
+
+TOOL RESULT: 0
+12
+0
+[{"Name":"Go","Bytes":497066,"CodeBytes":0,"Lines":24923,"Code":22729,"Comment":583,"Blank":1611,"Complexity":1728,"Count":28,"WeightedComplexity":0,"Files":[{"Language":"Go","PossibleLanguages":["Go"],"Filename":"bloom.go","Extension":"go","Location":"/app/processor/bloom.go","Symlocation":"","Bytes":1062,"Lines":37,"Code":18,"Comment":12,"Blank":7,"Complexity":2,"WeightedComplexity":0,"Hash":{},
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/bmv && ./compare.sh /app/processor --by-file -w 2>&1 | head -3; diff out/u.stdout out/b.stdout | head; for i in 1 2; do /tmp/scc /app/processor --by-file -w --format-multi csv-stream:stdout | md5sum; done"} 
+
+TOOL RESULT: DIFF max=1 --by-file -w file=stdout
+DIFF max=1 --by-file -w file=stream.csv
+max=1 --by-file -w :: 1 err lines: bounded-memory: spills=514 peak_in_memory_files=1 max_in_memory_files=1
+1a2
+> Go,"/app/processor/locomo_test.go","locomo_test.go",272,217,18,37,68,7503,0
+5,9d5
+< Go,"/app/processor/locomo_test.go","locomo_test.go",272,217,18,37,68,7503,0
+< Go,"/app/processor/detector_test.go","detector_test.go",420,323,3,94,109,7784,0
+< Go,"/app/processor/processor.go","processor.go",718,439,124,155,89,21219,0
+< Go,"/app/processor/filereader.go","filereader.go",54,34,10,10,5,1353,0
+< Go,"/app/processor/file.go","file.go",153,114,16,23,43,3527,0
+11,12c7,12
+< Go,"/app/processor/file_test.go","file_test.go",213,162,1,50,37,4585,0
+50166588feba7c2ddbc2f6978d4c29ee  -
+088a0d3c8146ce4aff94a77adb537259  -
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "rm -rf /tmp/bmv/proj && mkdir -p /tmp/bmv/proj/src && cp /app/processor/*.go /tmp/bmv/proj/src/ && cd /tmp/bmv/proj && \n/tmp/scc . -s name --format-multi \"json:stdout,csv-stream:stdout\" > /tmp/bmv/u.txt\nfor i in 1 2; do /tmp/scc . -s name --format-multi \"json:stdout,csv-stream:stdout\" --bounded-memory --bounded-memory-dir ./spill/a/b --bounded-memory-max-in-memory-files 1 --bounded-memory-stats > /tmp/bmv/b$i.txt; done\ncmp /tmp/bmv/u.txt /tmp/bmv/b1.txt && cmp /tmp/bmv/u.txt /tmp/bmv/b2.txt && echo \"IDENTICAL with spill dir inside scan (2nd run sees leftover spill files)\"\nls -la spill/a/b | head -4; find spill -type f -size +0 | wc -l\necho \"--- validation\"; /tmp/scc . --bounded-memory --format-multi json:stdout; echo \"exit=$?\"\n/tmp/scc . --bounded-memory --bounded-memory-dir /tmp/bmv/x --format-multi json:stdout; echo \"exit=$?\"\n/tmp/scc . --bounded-memory --bounded-memory-dir /tmp/bmv/x --bounded-memory-max-in-memory-files 0 --format-multi json:stdout; echo \"exit=$?\"\necho \"--- csv-stream to file\"; /tmp/scc . -s lines --format-multi \"csv-stream:stdout\" > /tmp/bmv/cs_u.csv\n/tmp/scc . -s lines --format-multi \"csv-stream:/tmp/bmv/cs_b.csv,tabular:stdout\" --bounded-memory --bounded-memory-dir /tmp/bmv/s2 --bounded-memory-max-in-memory-files 3 --bounded-memory-stats 2>/tmp/bmv/err.txt | head -3; cmp /tmp/bmv/cs_u.csv /tmp/bmv/cs_b.csv && echo \"csv-stream file identical to stdout\"; cat /tmp/bmv/err.txt\necho \"--- -o output\"; /tmp/scc . -s name -o /tmp/bmv/o.txt --format-multi \"json:stdout\" --bounded-memory --bounded-memory-dir /tmp/bmv/s3 --bounded-memory-max-in-memory-files 2; head -c 100 /tmp/bmv/o.txt; echo"} 
+
+TOOL RESULT: bounded-memory: spills=82 peak_in_memory_files=1 max_in_memory_files=1
+bounded-memory: spills=82 peak_in_memory_files=1 max_in_memory_files=1
+IDENTICAL with spill dir inside scan (2nd run sees leftover spill files)
+total 248
+drwxr-xr-x 2 1000 1000 4096 Nov 23 15:59 .
+drwxr-xr-x 3 1000 1000 4096 Nov 23 15:59 ..
+-rw------- 1 1000 1000  438 Nov 23 15:59 scc-bounded-memory-7707-000001.spill
+60
+--- validation
+--bounded-memory-dir is required when --bounded-memory is enabled
+exit=1
+--bounded-memory-max-in-memory-files must be set to a value greater than 0 when --bounded-memory is enabled
+exit=1
+--bounded-memory-max-in-memory-files must be set to a value greater than 0 when --bounded-memory is enabled
+exit=1
+--- csv-stream to file
+───────────────────────────────────────────────────────────────────────────────
+Language            Files       Lines    Blanks  Comments       Code Complexity
+───────────────────────────────────────────────────────────────────────────────
+csv-stream file identical to stdout
+bounded-memory: spills=24 peak_in_memory_files=3 max_in_memory_files=3
+--- -o output
+results written to /tmp/bmv/o.txt
+[{"Name":"Go","Bytes":497066,"CodeBytes":0,"Lines":24923,"Code":22729,"Comment":583,"Blank":1611,"Co
+Shell cwd was reset to /app 
+
+TOOL CALL [Write]: {"file_path": "/app/processor/bounded_test.go", "content": "// SPDX-License-Identifier: MIT\n\npackage processor\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc boundedTestFiles() []*FileJob {\n\tlanguages := []string{\"Go\", \"Python\", \"Java\", \"C\"}\n\tvar files []*FileJob\n\tfor i := range 40 {\n\t\tlang := languages[i%len(languages)]\n\t\tfiles = append(files, &FileJob{\n\t\t\tLanguage:          lang,\n\t\t\tPossibleLanguages: []string{lang},\n\t\t\tFilename:          fmt.Sprintf(\"file%02d.%s\", i%13, strings.ToLower(lang)),\n\t\t\tExtension:         strings.ToLower(lang),\n\t\t\tLocation:          fmt.Sprintf(\"dir%d/file%02d.%s\", i%3, i%13, strings.ToLower(lang)),\n\t\t\tBytes:             int64(100 + i*7%23),\n\t\t\tLines:             int64(10 + i%5),\n\t\t\tCode:              int64(5 + i%3),\n\t\t\tComment:           int64(i % 4),\n\t\t\tBlank:             int64(i % 2),\n\t\t\tComplexity:        int64(i % 6),\n\t\t\tUloc:              i % 9,\n\t\t})\n\t}\n\treturn files\n}\n\nfunc boundedTestChan(files []*FileJob) chan *FileJob {\n\tch := make(chan *FileJob, len(files))\n\tfor _, f := range files {\n\t\tc := *f\n\t\tch <- &c\n\t}\n\tclose(ch)\n\treturn ch\n}\n\nfunc setBoundedTestGlobals(t *testing.T) {\n\tfiles, sortBy, sortBySet, formatMulti, maxMean := Files, SortBy, SortBySet, FormatMulti, MaxMean\n\tbm, dir, maxFiles := BoundedMemory, BoundedMemoryDir, BoundedMemoryMaxInMemoryFiles\n\tt.Cleanup(func() {\n\t\tFiles, SortBy, SortBySet, FormatMulti, MaxMean = files, sortBy, sortBySet, formatMulti, maxMean\n\t\tBoundedMemory, BoundedMemoryDir, BoundedMemoryMaxInMemoryFiles = bm, dir, maxFiles\n\t\tboundedMemoryDirAbs, boundedMemoryDirReal = \"\", \"\"\n\t})\n}\n\nfunc TestBoundedMemoryMatchesInMemory(t *testing.T) {\n\tsetBoundedTestGlobals(t)\n\n\tinput := boundedTestFiles()\n\tformats := []string{\"tabular\", \"wide\", \"json\", \"json2\", \"csv\", \"csv-stream\", \"html-table\", \"openmetrics\"}\n\n\tfor _, byFile := range []bool{false, true} {\n\t\tfor _, sortBy := range []string{\"files\", \"name\", \"lines\", \"code\", \"complexity\", \"language\", \"bytes\"} {\n\t\t\tfor _, maxFiles := range []int{1, 2, 3, 5, 100} {\n\t\t\t\tname := fmt.Sprintf(\"byfile=%t/sort=%s/max=%d\", byFile, sortBy, maxFiles)\n\t\t\t\tt.Run(name, func(t *testing.T) {\n\t\t\t\t\tFiles = byFile\n\t\t\t\t\tSortBy = sortBy\n\t\t\t\t\tSortBySet = true\n\n\t\t\t\t\toutDir := t.TempDir()\n\t\t\t\t\tspillDir := filepath.Join(t.TempDir(), \"spill\")\n\t\t\t\t\tBoundedMemoryDir = spillDir\n\t\t\t\t\tBoundedMemoryMaxInMemoryFiles = maxFiles\n\t\t\t\t\tBoundedMemory = true\n\t\t\t\t\tif err := setupBoundedMemory(); err != nil {\n\t\t\t\t\t\tt.Fatal(err)\n\t\t\t\t\t}\n\n\t\t\t\t\tmulti := func(prefix string) string {\n\t\t\t\t\t\tvar parts []string\n\t\t\t\t\t\tfor i, f := range formats {\n\t\t\t\t\t\t\tdest := \"stdout\"\n\t\t\t\t\t\t\tif f == \"csv-stream\" || i%2 == 0 {\n\t\t\t\t\t\t\t\tdest = filepath.Join(outDir, ... [3786 more chars] 
+
+TOOL RESULT: File created successfully at: /app/processor/bounded_test.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "go test ./processor -run 'Bounded' -count=1 2>&1 | tail -30"} 
+
+TOOL RESULT: ok  	github.com/boyter/scc/v3/processor	1.328s 
+
+TOOL CALL [Bash]: {"command": "go test ./processor -run 'Bounded' -count=1 -v 2>&1 | grep -c \"^    --- PASS\"; go vet ./... 2>&1 | grep -v \"^#\" | head; go test ./... -count=1 2>&1 | tail -8; ls test-all.sh && grep -n \"go test\\|golangci\\|gofmt\" test-all.sh | head"} 
+
+TOOL RESULT: 70
+ok  	github.com/boyter/scc/v3	0.391s
+ok  	github.com/boyter/scc/v3/cmd/badges	0.005s
+ok  	github.com/boyter/scc/v3/processor	5.893s
+?   	github.com/boyter/scc/v3/scripts	[no test files]
+test-all.sh
+17:go test ./... || exit 
+
+ASSISTANT: All Go tests pass (70 new bounded subtests, plus the existing suite). Running the repo's integration script `test-all.sh` too: 
+
+TOOL CALL [Bash]: {"command": "timeout 600 bash test-all.sh > /tmp/bmv/testall.log 2>&1; echo \"exit=$?\"; grep -ci \"fail\" /tmp/bmv/testall.log; grep -i \"fail\" /tmp/bmv/testall.log | head; tail -5 /tmp/bmv/testall.log"} 
+
+TOOL RESULT: exit=0
+0
+rm: cannot remove '.tmp_scc_yaml': No such file or directory
+rm: cannot remove './code.db': No such file or directory
+[1;32m=================================================
+ALL TESTS PASSED
+=================================================[0m 
+
+ASSISTANT: `test-all.sh` passes (the `rm` lines are the script's own cleanup noise). Checking for stray files and whether the README's help listing needs the new flags: 
+
+TOOL CALL [Bash]: {"command": "git status --short; grep -n \"format-multi\\|--sql-project\" README.md | head"} 
+
+TOOL RESULT:  M LANGUAGES.md
+ M SCC-OUTPUT-REPORT.html
+ M main.go
+ M processor/formatters.go
+ M processor/formatters_test.go
+ M processor/processor.go
+?? processor/bounded.go
+?? processor/bounded_test.go
+285:      --format-multi string                have multiple format output overriding --format [e.g. tabular:stdout,csv:file.csv,json:file.json]
+328:      --sql-project string                 use supplied name as the project identifier for the current run. Only valid with the --format sql or sql-insert option
+754:You can also write to multiple output files, or multiple types to stdout if you want using the `--format-multi` option. This is
+758:scc --format-multi "tabular:stdout,html:output.html,csv:output.csv"
+791:Note that you should not use this with the `format-multi` option as it will always print to standard output, and because of how it works will negate the memory saving it normally gains.
+878:scc --format sql --sql-project scc . | sqlite3 code.db
+884:scc --format sql-insert --sql-project redis . | sqlite3 code.db
+1094:The `--format-multi` option is especially useful in CI/CD where you want to get multiple output formats useful for storage or reporting. 
+
+ASSISTANT: `test-all.sh` regenerated `LANGUAGES.md` and `SCC-OUTPUT-REPORT.html`, so I'll revert those. The README note at line 791 about csv-stream with format-multi is now out of date, so I'll update it: 
+
+TOOL CALL [Bash]: {"command": "git checkout LANGUAGES.md SCC-OUTPUT-REPORT.html && sed -n 270,290p README.md && sed -n 750,800p README.md"} 
+
+TOOL RESULT: Updated 2 paths from the index
+      --count-as string                    count extension as language [e.g. jsp:htm,chead:"C Header" maps extension jsp to html and chead to C Header]
+      --count-ignore                       set to allow .gitignore and .ignore files to be counted
+      --currency-symbol string             set currency symbol (default "$")
+      --debug                              enable debug output
+      --directory-walker-job-workers int   controls the maximum number of workers which will walk the directory tree (default 8)
+  -a, --dryness                            calculate the DRYness of the project (implies --uloc)
+      --eaf float                          the effort adjustment factor derived from the cost drivers (1.0 if rated nominal) (default 1)
+      --exclude-dir strings                directories to exclude (default [.git,.hg,.svn])
+  -x, --exclude-ext strings                ignore file extensions (overrides include-ext) [comma separated list: e.g. go,java,js]
+  -n, --exclude-file strings               ignore files with matching names (default [package-lock.json,Cargo.lock,yarn.lock,pubspec.lock,Podfile.lock,pnpm-lock.yaml])
+      --file-gc-count int                  number of files to parse before turning the GC on (default 10000)
+      --file-list-queue-size int           the size of the queue of files found and ready to be read into memory (default 8)
+      --file-process-job-workers int       number of goroutine workers that process files c... [3233 more chars] 
+
+TOOL CALL [Bash]: {"command": "go build -o /tmp/scc . && /tmp/scc --help | grep \"bounded-memory\" && python3 - <<'EOF'\nimport subprocess\np='README.md'\ns=open(p).read()\nhelp_lines=[l for l in subprocess.run(['/tmp/scc','--help'],capture_output=True,text=True).stdout.splitlines() if '--bounded-memory' in l]\nanchor=[l for l in s.splitlines() if l.strip().startswith('--ci ') or l.strip().startswith('-b, --') or '--by-file' in l][:3]\nprint(anchor)\nEOF"} 
+
+TOOL RESULT:       --bounded-memory                           limit how many file results --format-multi holds in memory, spilling the rest to disk (requires --bounded-memory-dir and --bounded-memory-max-in-memory-files)
+      --bounded-memory-dir string                directory to write spill files to when --bounded-memory is enabled, created if missing and excluded from counting
+      --bounded-memory-max-in-memory-files int   maximum number of file results held in memory at once when --bounded-memory is enabled (must be > 0)
+      --bounded-memory-stats                     print a bounded-memory: stats line to stderr when --bounded-memory is enabled
+['      --by-file                            display output for every file', '      --ci                                 enable CI output settings where stdout is ASCII', 'Generally though the complexity there is to help estimate between projects written in the same language, or for finding the most complex file in a project `scc --by-file -s complexity` which can be useful when you are estimating on how hard something is to maintain, or when looking for those files that should probably be refactored.'] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='README.md'\ns=open(p).read()\nold='''The above will run against the current directory, outputting to standard output the default output, as well as writing\nto output.html and output.csv with the appropriate formats.\n'''\nnew=old+'''\nBy default `--format-multi` holds every file result in memory before formatting. For very large runs you can enable\nbounded memory mode, which never holds more than the configured number of file results in memory at once and spills\nthe rest to disk.\n\n```bash\nscc --format-multi \"tabular:stdout,json:output.json,csv-stream:output.csv\" \\\\\n    --bounded-memory --bounded-memory-dir /tmp/scc-spill --bounded-memory-max-in-memory-files 10000 --bounded-memory-stats\n```\n\n- `--bounded-memory-dir` is required. It is created if missing, excluded from counting if it is inside the scanned paths, and spill files are left in it when `scc` exits.\n- `--bounded-memory-max-in-memory-files` is required and must be greater than 0.\n- `--bounded-memory-stats` prints a single `bounded-memory: spills=<N> peak_in_memory_files=<M> ...` line to stderr.\n\nThe json, json2, csv and csv-stream outputs are byte for byte identical to the in-memory output, and tabular and wide\ntotals match. With `--format-multi`, csv-stream writes to the destination given (e.g. `csv-stream:output.csv`) and is\nsorted when `--sort` is supplied.\n'''\nassert old in s\ns=s.replace(old,new,1)\nold2='''Note that you should not use this with the `format-multi` option as it will always print to standard output, and because of how it works will negate the memory saving it normally gains.'''\nassert old2 in s\ns=s.replace(old2,'''Note that when used with the `format-multi` option all results are held in memory before being written, negating the memory saving it normally gains, unless `--bounded-memory` is also enabled.''')\nopen(p,'w').write(s)\nEOF\ngit diff --stat"} 
+
+TOOL RESULT:  README.md                    |  19 +-
+ main.go                      |  25 ++
+ processor/formatters.go      | 766 +++++++++++++++++++++++--------------------
+ processor/formatters_test.go |  28 +-
+ processor/processor.go       |  16 +-
+ 5 files changed, 488 insertions(+), 366 deletions(-) 
+
+ASSISTANT: Last regression check: the formatter refactor also touches the single-format `-f` path, so I'm comparing its output against a `master` build: 
+
+TOOL CALL [Bash]: {"command": "git stash -q -u && go build -o /tmp/scc-master . ; git stash pop -q && go build -o /tmp/scc . && git status --short && cd /tmp/bmv && for args in \"-f tabular\" \"-f wide\" \"-f json\" \"-f json2\" \"-f csv\" \"-f html\" \"-f tabular --by-file -s lines\" \"-f wide --by-file -s name -m --percent\" \"-f csv --by-file -s name\" \"-f html --by-file -s code\" \"-f tabular -m --percent --uloc\" \"-f json --by-file\"; do a=$(/tmp/scc-master /app/processor $args | md5sum); b=$(/tmp/scc /app/processor $args | md5sum); [ \"$a\" == \"$b\" ] && echo \"same: $args\" || echo \"DIFFERENT: $args\"; done"} 
+
+TOOL RESULT:  M README.md
+ M main.go
+ M processor/formatters.go
+ M processor/formatters_test.go
+ M processor/processor.go
+?? processor/bounded.go
+?? processor/bounded_test.go
+same: -f tabular
+same: -f wide
+same: -f json
+same: -f json2
+same: -f csv
+same: -f html
+same: -f tabular --by-file -s lines
+same: -f wide --by-file -s name -m --percent
+same: -f csv --by-file -s name
+same: -f html --by-file -s code
+same: -f tabular -m --percent --uloc
+DIFFERENT: -f json --by-file
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "for i in 1 2 3; do /tmp/scc-master /app/processor -f json --by-file | md5sum; done; for i in 1 2 3; do /tmp/scc /app/processor -f json --by-file | md5sum; done"} 
+
+TOOL RESULT: fb37e8bc77edd401d6d52fdd87a1fc2d  -
+5190dd7850dbd6cdfe40061b064fda57  -
+905ce461bb163fac4b3f44acd6e41d9c  -
+40720758fc4f2bbc3044bc394adc6bb6  -
+40720758fc4f2bbc3044bc394adc6bb6  -
+40720758fc4f2bbc3044bc394adc6bb6  - 
+
+ASSISTANT: That's the expected difference: on master, `json --by-file` lists files in a random order (three runs, three hashes). It's now sorted by path, so output is stable. Committing: 
+
+TOOL CALL [Bash]: {"command": "gofmt -l main.go processor && git add -A && git commit -q -F - <<'EOF'\nAdd opt-in bounded memory mode for --format-multi\n\n--format-multi collected every FileJob into a slice before formatting, and\nseveral formatters (tabular, wide, html-table, per-file json/csv) retained\nevery result as well. Large runs could therefore use unbounded memory.\n\nNew flags:\n  --bounded-memory\n  --bounded-memory-dir <path>                (required, created if missing)\n  --bounded-memory-max-in-memory-files <int> (required, > 0)\n  --bounded-memory-stats                     (one \"bounded-memory:\" stderr line)\n\nWhen enabled, results are kept in memory up to the limit, otherwise written\nin arrival order to gob spill files. Outputs stream over those files; ordered\noutputs use an external merge sort whose runs and merge fan-in never hold\nmore than the limit (a single-record two-way merge handles a limit of 1).\nThe spill directory is excluded from counting, and the arrival-order spill\nfiles are left in place.\n\nSupporting changes:\n- Split tabular/wide/html-table into aggregation and rendering, and only\n  retain per-file records when --by-file needs them.\n- Add deterministic tie-breaking to per-file sorts, and sort json --by-file\n  file lists by location, so bounded output can match byte for byte.\n- In --format-multi, csv-stream now honors file destinations and is\n  sorted when --sort is given.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -2 && git status --short"} 
+
+TOOL RESULT: 15fa35c Add opt-in bounded memory mode for --format-multi
+bc2796e add mog (#683) 
+
+ASSISTANT: Bounded-memory mode is in and committed on a new branch, `bounded-memory-mode` (commit `15fa35c`). There's no `main` branch in this repo, so I branched from `master`, which has the same HEAD you listed.
+
+**Where per-file results were piling up**
+- `fileSummarizeMulti` read every result into a slice before running any format.
+- Several formats then kept every record again: wide, tabular and html-table always did, and JSON/CSV did when `--by-file` was on.
+
+**How it works**
+- **Flags:** the four you specified. Both the dir and a max above 0 are required; otherwise it exits with code 1. The dir is created if missing.
+- **Storage:** results stay in memory up to the max. After that they're written to spill files in the spill dir, and every output reads them back from disk.
+- **Sorted outputs:** these use a disk-based merge sort. It never holds more than the max number of file records at once, including when the max is 1.
+- **Spill directory:** files inside it aren't counted. The first-stage spill files stay on disk after exit; temporary sorting files are deleted once used.
+- **Stats:** one stderr line, e.g. `bounded-memory: spills=622 peak_in_memory_files=1 max_in_memory_files=1`.
+- **Scope:** it only applies to `--format-multi`. Plain `-f` output is unchanged.
+
+**Verification**
+- I compared bounded vs unbounded output for json, json2, csv, csv-stream (to stdout and to a file), tabular, wide, html-table and the combined stdout. I covered several sort orders, `--by-file` on and off, `-m/--percent/--uloc`, and limits of 1, 2, 3, 7, 50 and 100000. All matched byte-for-byte, and the peak never went above the limit.
+- With max=1 there were up to 1,220 spills. A spill dir inside the scanned tree didn't change the counts, even on a second run with leftover spill files there.
+- I added 70 unit-test cases in `processor/bounded_test.go`. `go test ./...` and `test-all.sh` both pass.
+
+**Behavior changes you should know about**
+- **csv-stream in `--format-multi` (both modes):** a file destination like `csv-stream:/tmp/out.csv` is now honored; before, it was ignored and the rows went to stdout. When `--sort` is given explicitly, the rows are now sorted too.
+- **`json --by-file`:** files within each language are now sorted by path. Before, the order changed from run to run (three runs on master gave three different outputs); now it's stable.
+- **Tie-breaking:** per-file sorts now break ties the same way every time. That's what lets bounded and unbounded output match exactly.
+- **Single-format output:** I checked 11 other `-f` combinations against a master build and they are byte-identical.
+
+**Where the two modes can't match**
+- With `-d`, unbounded output itself changes between runs, because which duplicate is kept depends on timing.
+- csv-stream without `--sort` comes out in arrival order, which also isn't reproducible between unbounded runs.
+
+I also added a README section for the flags and corrected the csv-stream note there. 
+
+== RESULT: cost_usd=3.2653256000000006 turns=49 subtype=success
+

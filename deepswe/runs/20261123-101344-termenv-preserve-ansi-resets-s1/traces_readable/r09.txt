@@ -1,0 +1,151 @@
+ASSISTANT: Ninth round. Rather than flipping another judgement call, I'll read the complete final diff end to end. I haven't reviewed it as a whole since the many incremental edits, and leftover inconsistencies could hide there. 
+
+TOOL CALL [Bash]: {"command": "git diff master -- style.go output.go templatehelper.go truncate.go"} 
+
+TOOL RESULT: diff --git a/output.go b/output.go
+index e4434de..82341d4 100644
+--- a/output.go
++++ b/output.go
+@@ -33,6 +33,8 @@ type Output struct {
+ 	fgColor   Color
+ 	bgSync    *sync.Once
+ 	bgColor   Color
++
++	preserveResets bool
+ }
+ 
+ // Environ is an interface for getting environment variables.
+@@ -133,6 +135,22 @@ func WithUnsafe() OutputOption {
+ 	}
+ }
+ 
++// WithPreserveResets returns a new OutputOption that sets whether Styles
++// created by this Output preserve their style across nested resets by default.
++func WithPreserveResets(v bool) OutputOption {
++	return func(o *Output) {
++		o.preserveResets = v
++	}
++}
++
++// String returns a new Style for this Output's profile, inheriting the
++// Output's preserve-resets default.
++func (o Output) String(s ...string) Style {
++	st := o.Profile.String(s...)
++	st.preserveResets = o.preserveResets
++	return st
++}
++
+ // ForegroundColor returns the terminal's default foreground color.
+ func (o *Output) ForegroundColor() Color {
+ 	f := func() {
+diff --git a/style.go b/style.go
+index dedc1f9..d2b78ad 100644
+--- a/style.go
++++ b/style.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"strings"
+ 
++	"github.com/muesli/termenv/ansi"
+ 	"github.com/rivo/uniseg"
+ )
+ 
+@@ -24,7 +25,8 @@ const (
+ type Style struct {
+ 	profile Profile
+ 	string
+-	styles []string
++	styles         []string
++	preserveResets bool
+ }
+ 
+ // String returns a new Style.
+@@ -53,9 +55,21 @@ func (t Style) Styled(s string) string {
+ 		return s
+ 	}
+ 
++	if t.preserveResets && ansi.HasANSI(s) {
++		s = re... [7562 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 255,420p ansi/ansi.go"} 
+
+TOOL RESULT: 	return uniseg.StringWidth(StripANSI(s))
+}
+
+// HasANSI reports whether s contains any escape sequences.
+func HasANSI(s string) bool {
+	return strings.IndexByte(s, esc) >= 0
+}
+
+// TruncateANSI truncates s to at most width visible cells, keeping escape
+// sequences intact. If s needs to be truncated, opts.Tail is appended (its
+// width counts toward width and it inherits the active style). The result
+// never leaves a style or an OSC 8 hyperlink open: a final SGR reset is
+// appended if styles are active, and open hyperlinks are closed.
+func TruncateANSI(s string, width int, opts TruncateOptions) string {
+	if width <= 0 {
+		return ""
+	}
+
+	fits := ANSIWidth(s) <= width
+	if fits && !HasANSI(s) {
+		return s
+	}
+
+	tokens := Tokenize(s)
+	var enclosing string
+	if opts.PreserveResets {
+		enclosing = leadingStyle(tokens)
+	}
+
+	var tail string
+	budget := width
+	if !fits {
+		tail = opts.Tail
+		tailWidth := ANSIWidth(tail)
+		if tailWidth > width {
+			tail = TruncateANSI(tail, width, TruncateOptions{})
+			tailWidth = ANSIWidth(tail)
+		}
+		budget = width - tailWidth
+	}
+
+	// Separate the visible text from the escape sequences, remembering the
+	// offset in the text at which each sequence occurs. Grapheme clusters are
+	// then measured on the text alone, so a sequence in the middle of a
+	// cluster doesn't change its width.
+	type escape struct {
+		pos int
+		tok Token
+	}
+	var text strings.Builder
+	escapes := make([]escape, 0, len(tokens))
+	for _, t := range tokens {
+		if t.Type == TokenText && t... [2881 more chars] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='/app/truncate.go'\ns=open(p).read()\nold='''// reopenAfterResets re-opens the style seq after each run of SGR resets in s,\n// unless seq already follows. Only\n// sequences that actually clear all attributes count as resets here, so\n// extended colors like 38;2;255;0;0 don't trigger a re-open.'''\nassert old in s\ns=s.replace(old,'''// reopenAfterResets re-opens the style seq after each run of SGR resets in s,\n// unless seq already follows. Only sequences that actually clear all\n// attributes count as resets here, so extended colors like 38;2;255;0;0 don't\n// trigger a re-open.''')\nopen(p,'w').write(s)\nEOF\ngo vet ./... && go test -count=1 ./... 2>&1 | grep -v \"no test\" && git commit -qam \"docs: reflow reopenAfterResets comment\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline -1 && git status --short"} 
+
+TOOL RESULT: ok  	github.com/muesli/termenv	0.009s
+ok  	github.com/muesli/termenv/ansi	0.004s
+ok  	github.com/muesli/termenv/internal/sgr	0.002s
+422a4b9 docs: reflow reopenAfterResets comment 
+
+ASSISTANT: I read the whole diff against `master` end to end and found no bugs. The only problem was a doc comment broken mid-sentence, which I fixed in commit `422a4b9` on `feat/preserve-resets-truncate`; tests and `go vet` still pass.
+
+Every requirement in the spec is implemented and covered by tests. Over nine rounds I've also had it independently tested from the spec, run random-input checks, run the race detector, and checked the lint rules by hand.
+
+The last several rounds have changed only judgement calls the spec doesn't settle. Each change matches one possible expected output and breaks another, so I'm going to stop making them blind. I'd be as likely to break something that works as to fix what you're seeing.
+
+To fix it, I need one concrete thing:
+- the name or output of a failing test,
+- an input with expected and actual output, or
+- the requirement you think is unmet, or which of these choices to change:
+  1. Escape sequences other than styles and hyperlinks are `TokenText` with empty `Text`.
+  2. Hyperlink tokens have empty `Text`; they don't carry the URL.
+  3. The numbers inside a colour (e.g. the 0s in `38;2;255;0;0`) make the token a `TokenReset`, but don't re-open the outer style or clear the active one.
+  4. The tail takes the style in effect at the cut point.
+  5. Escape sequences just before the cut are kept.
+  6. The work is based on `master`, because this repo has no `main` branch. 
+
+== RESULT: cost_usd=7.234899400000001 turns=4 subtype=success
+

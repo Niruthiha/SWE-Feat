@@ -1,0 +1,1 @@
+- [Offline cargo env](offline-cargo-env.md) — no network; run oxvg_optimiser tests via raw rustc against target/release/deps rlibs

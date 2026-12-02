@@ -1,0 +1,2603 @@
+diff --git a/docs/modules/gql.rst b/docs/modules/gql.rst
+index 035f196..a6cefbe 100644
+--- a/docs/modules/gql.rst
++++ b/docs/modules/gql.rst
+@@ -19,6 +19,7 @@ Sub-Packages
+    :maxdepth: 1
+ 
+    client
++   incremental
+    transport
+    transport_aiohttp
+    transport_aiohttp_websockets
+diff --git a/docs/modules/incremental.rst b/docs/modules/incremental.rst
+new file mode 100644
+index 0000000..8233769
+--- /dev/null
++++ b/docs/modules/incremental.rst
+@@ -0,0 +1,6 @@
++gql.incremental
++===============
++
++.. currentmodule:: gql.incremental
++
++.. automodule:: gql.incremental
+diff --git a/docs/usage/incremental_delivery.rst b/docs/usage/incremental_delivery.rst
+new file mode 100644
+index 0000000..9ed5124
+--- /dev/null
++++ b/docs/usage/incremental_delivery.rst
+@@ -0,0 +1,84 @@
++.. _incremental_delivery:
++
++Incremental delivery (@defer and @stream)
++=========================================
++
++The :code:`@defer` and :code:`@stream` directives allow a server to send the
++critical data of a query first, and to send non-essential fields
++(:code:`@defer`) or the items of a list (:code:`@stream`) in subsequent payloads.
++
++To receive those payloads, use the :meth:`execute_incremental
++<gql.client.AsyncClientSession.execute_incremental>` async generator of an
++async session. A result is yielded for each payload received from the server,
++with the following attributes:
++
++- :code:`data`: the data accumulated from all the payloads received so far,
++  with the deferred fragments and the streamed items merged at their path
++- :code:`errors`: the errors received in this specific payload (or None).
++  Errors are not raised, so that the following payloads are still received.
++- :code:`extensions`: the extensions received in this specific payload (or None)
++- :code:`has_next`: True if more payloads are expected
++
++.. code-block:: python
++
++    query = gql("""
++        query {
++          hero {
++            id
++            ... @defer(label: "heroName") { name }
++            friends @stream(initialCount: 1) { name }
++          }
++        }
++    """)
++
++    async with client as session:
++        async for result in session.execute_incremental(query):
++            print(result.data, result.has_next)
++
++If the server does not support incremental delivery and returns a normal
++response, a single result is yielded with :code:`has_next=False`.
++
++Supported transports:
++
++- :ref:`AIOHTTPTransport <aiohttp_transport>`, using the HTTP multipart
++  protocol (:code:`multipart/mixed;boundary=graphql;deferSpec=20220824`)
++- the websockets transports (:ref:`WebsocketsTransport <websockets_transport>`,
++  :ref:`AIOHTTPWebsocketsTransport <aiohttp_websockets_transport>`),
++  with both the Apollo and graphql-ws protocols
++
++- the :doc:`local schema <../advanced/local_schema>` (when a schema is provided to the client
++  without a transport), using graphql-core's experimental incremental execution.
++  graphql-core uses a newer incremental delivery format which is converted
++  to the format above.
++
++Other transports execute the request normally and yield a single result.
++
++Using the DSL
++-------------
++
++With the :doc:`DSL module <../advanced/dsl_module>`, use the :code:`defer` method of
++:class:`DSLFragment <gql.dsl.DSLFragment>`,
++:class:`DSLFragmentSpread <gql.dsl.DSLFragmentSpread>` or
++:class:`DSLInlineFragment <gql.dsl.DSLInlineFragment>`
++and the :code:`stream` method of list fields:
++
++.. code-block:: python
++
++    ds = DSLSchema(client.schema)
++
++    name_fragment = DSLFragment("HeroName").on(ds.Character).select(
++        ds.Character.name
++    )
++
++    query = dsl_gql(
++        DSLQuery(
++            ds.Query.hero.select(
++                ds.Character.id,
++                name_fragment.spread().defer(label="heroName"),
++                ds.Character.friends.select(ds.Character.name).stream(
++                    initial_count=1
++                ),
++            )
++        ),
++        name_fragment,
++    )
+diff --git a/docs/usage/index.rst b/docs/usage/index.rst
+index 5fb3480..ff5b03e 100644
+--- a/docs/usage/index.rst
++++ b/docs/usage/index.rst
+@@ -8,6 +8,7 @@ Usage
+    async_usage
+    validation
+    subscriptions
++   incremental_delivery
+    variables
+    headers
+    file_upload
+diff --git a/gql/client.py b/gql/client.py
+index 93c1078..4cd594d 100644
+--- a/gql/client.py
++++ b/gql/client.py
+@@ -24,7 +24,9 @@ from typing import (
+ from anyio import fail_after
+ from graphql import (
+     ExecutionResult,
++    GraphQLDeferDirective,
+     GraphQLSchema,
++    GraphQLStreamDirective,
+     IntrospectionQuery,
+     build_ast_schema,
+     parse,
+@@ -39,6 +41,7 @@ from tenacity import (
+ )
+ 
+ from .graphql_request import GraphQLRequest, support_deprecated_request
++from .incremental import IncrementalExecutionResult, IncrementalResultAccumulator
+ from .transport.async_transport import AsyncTransport
+ from .transport.exceptions import TransportConnectionFailed, TransportQueryError
+ from .transport.local_schema import LocalSchemaTransport
+@@ -132,6 +135,10 @@ class Client:
+         # GraphQL schema
+         self.schema: Optional[GraphQLSchema] = schema
+ 
++        # Cache of the schema including the @defer and @stream directives
++        self._incremental_schema: Optional[GraphQLSchema] = None
++        self._incremental_schema_source: Optional[GraphQLSchema] = None
++
+         # Answer of the introspection query
+         self.introspection: Optional[IntrospectionQuery] = introspection
+ 
+@@ -170,6 +177,41 @@ class Client:
+         if validation_errors:
+             raise validation_errors[0]
+ 
++    def _get_incremental_schema(self) -> GraphQLSchema:
++        """Returns the client schema, adding the @defer and @stream directives
++        if they are not already present."""
++        assert self.schema is not None
++
++        missing_directives = [
++            directive
++            for directive in (GraphQLDeferDirective, GraphQLStreamDirective)
++            if self.schema.get_directive(directive.name) is None
++        ]
++
++        if not missing_directives:
++            return self.schema
++
++        if (
++            self._incremental_schema is None
++            or self._incremental_schema_source is not self.schema
++        ):
++            kwargs = self.schema.to_kwargs()
++            kwargs["directives"] = (*kwargs["directives"], *missing_directives)
++            self._incremental_schema = GraphQLSchema(**kwargs)
++            self._incremental_schema_source = self.schema
++
++        return self._incremental_schema
++
++    def validate_incremental(self, request: GraphQLRequest) -> None:
++        """:meta private:"""
++        assert (
++            self.schema
++        ), "Cannot validate the document locally, you need to pass a schema."
++
++        validation_errors = validate(self._get_incremental_schema(), request.document)
++        if validation_errors:
++            raise validation_errors[0]
++
+     def _build_schema_from_introspection(
+         self, execution_result: ExecutionResult
+     ) -> None:
+@@ -1595,6 +1637,79 @@ class AsyncClientSession:
+ 
+         return result.data
+ 
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++        *,
++        serialize_variables: Optional[bool] = None,
++        parse_result: Optional[bool] = None,
++        **kwargs: Any,
++    ) -> AsyncGenerator[IncrementalExecutionResult, None]:
++        """Execute a request containing @defer and/or @stream directives,
++        yielding a result each time a payload is received from the server.
++
++        The ``data`` attribute of each yielded
++        :class:`IncrementalExecutionResult <gql.incremental.IncrementalExecutionResult>`
++        contains all the data received so far, with the deferred fragments and
++        streamed items merged at their path.
++        The ``errors`` and ``extensions`` attributes contain only the values
++        received in that specific payload. Errors are not raised so that the
++        subsequent payloads can still be received.
++        The ``has_next`` attribute is False for the last payload.
++
++        If the server does not support incremental delivery and returns a
++        normal response, a single result is yielded with ``has_next=False``.
++
++        :param request: GraphQL query as :class:`GraphQLRequest <gql.GraphQLRequest>`.
++        :param serialize_variables: whether the variable values should be
++            serialized. Used for custom scalars and/or enums.
++            By default use the serialize_variables argument of the client.
++        :param parse_result: Whether gql will deserialize the result.
++            By default use the parse_results argument of the client.
++
++        The extra arguments are passed to the transport execute_incremental method.
++        """
++
++        # Still supporting for now old method of providing
++        # variable_values and operation_name
++        request = support_deprecated_request(request, kwargs)
++
++        # Validate document
++        if self.client.schema:
++            self.client.validate_incremental(request)
++
++            # Parse variable values for custom scalars if requested
++            if request.variable_values is not None:
++                if serialize_variables or (
++                    serialize_variables is None and self.client.serialize_variables
++                ):
++                    request = request.serialize_variable_values(self.client.schema)
++
++        inner_generator: AsyncGenerator[ExecutionResult, None] = (
++            self.transport.execute_incremental(request, **kwargs)
++        )
++
++        accumulator = IncrementalResultAccumulator()
++
++        try:
++            async for payload in inner_generator:
++                result = accumulator.add(payload)
++
++                if self.client.schema and result.data is not None:
++                    if parse_result or (
++                        parse_result is None and self.client.parse_results
++                    ):
++                        result.data = parse_result_fn(
++                            self.client.schema,
++                            request.document,
++                            result.data,
++                            operation_name=request.operation_name,
++                        )
++
++                yield result
++        finally:
++            await inner_generator.aclose()
++
+     async def _execute_batch(
+         self,
+         requests: List[GraphQLRequest],
+@@ -2083,3 +2198,35 @@ class ReconnectingAsyncClientSession(AsyncClientSession):
+ 
+         finally:
+             await inner_generator.aclose()
++
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++        *,
++        serialize_variables: Optional[bool] = None,
++        parse_result: Optional[bool] = None,
++        **kwargs: Any,
++    ) -> AsyncGenerator[IncrementalExecutionResult, None]:
++        """Same Async generator as parent method execute_incremental but requesting
++        a reconnection if we receive a TransportConnectionFailed exception.
++        """
++
++        inner_generator: AsyncGenerator[IncrementalExecutionResult, None] = (
++            super().execute_incremental(
++                request,
++                serialize_variables=serialize_variables,
++                parse_result=parse_result,
++                **kwargs,
++            )
++        )
++
++        try:
++            async for result in inner_generator:
++                yield result
++
++        except TransportConnectionFailed:
++            self._reconnect_request_event.set()
++            raise
++
++        finally:
++            await inner_generator.aclose()
+diff --git a/gql/dsl.py b/gql/dsl.py
+index 2dd98d3..c0c2ea7 100644
+--- a/gql/dsl.py
++++ b/gql/dsl.py
+@@ -34,6 +34,7 @@ from graphql import (
+     FragmentDefinitionNode,
+     FragmentSpreadNode,
+     GraphQLArgument,
++    GraphQLDeferDirective,
+     GraphQLDirective,
+     GraphQLEnumType,
+     GraphQLError,
+@@ -48,6 +49,7 @@ from graphql import (
+     GraphQLObjectType,
+     GraphQLScalarType,
+     GraphQLSchema,
++    GraphQLStreamDirective,
+     GraphQLString,
+     InlineFragmentNode,
+     IntValueNode,
+@@ -329,6 +331,23 @@ class DSLSchema:
+         return DSLType(type_def, self)
+ 
+ 
++_builtin_directives: Tuple[GraphQLDirective, ...] = (
++    *specified_directives,
++    GraphQLDeferDirective,
++    GraphQLStreamDirective,
++)
++
++
++def _defer_directive(label: Optional[str], if_: Any) -> "DSLDirective":
++    """Create a @defer DSLDirective with the provided arguments."""
++    kwargs: Dict[str, Any] = {}
++    if if_ is not None:
++        kwargs["if"] = if_
++    if label is not None:
++        kwargs["label"] = label
++    return DSLDirective("defer", None).args(**kwargs)
++
++
+ class DSLDirective:
+     """The DSLDirective represents a GraphQL directive for the DSL code.
+ 
+@@ -336,28 +355,37 @@ class DSLDirective:
+     behavior in a GraphQL document.
+     """
+ 
+-    def __init__(self, name: str, dsl_schema: DSLSchema):
++    def __init__(self, name: str, dsl_schema: Optional[DSLSchema]):
+         r"""Initialize the DSLDirective with the given name and arguments.
+ 
+         :param name: the name of the directive
+-        :param dsl_schema: DSLSchema for directive validation and definition lookup
++        :param dsl_schema: DSLSchema for directive validation and definition lookup.
++            If None, only the built-in directives are available.
+ 
+         :raises graphql.error.GraphQLError: if directive not found or not executable
+         """
+         self._dsl_schema = dsl_schema
+ 
+         # Find directive definition in schema or built-ins
+-        directive_def = self._dsl_schema._schema.get_directive(name)
++        directive_def = (
++            self._dsl_schema._schema.get_directive(name)
++            if self._dsl_schema is not None
++            else None
++        )
+ 
+         if directive_def is None:
+             # Try to find in built-in directives using specified_directives
+-            builtins = {builtin.name: builtin for builtin in specified_directives}
++            # The @defer and @stream directives are also always available
++            builtins = {builtin.name: builtin for builtin in _builtin_directives}
+             directive_def = builtins.get(name)
+ 
+         if directive_def is None:
+             available: Set[str] = set()
+-            available.update(f"@{d.name}" for d in self._dsl_schema._schema.directives)
+-            available.update(f"@{d.name}" for d in specified_directives)
++            if self._dsl_schema is not None:
++                available.update(
++                    f"@{d.name}" for d in self._dsl_schema._schema.directives
++                )
++            available.update(f"@{d.name}" for d in _builtin_directives)
+             raise GraphQLError(
+                 f"Directive '@{name}' not found in schema or built-ins. "
+                 f"Available directives: {', '.join(sorted(available))}"
+@@ -1186,6 +1214,47 @@ class DSLField(DSLSelectableWithAlias, DSLFieldSelector):
+ 
+         return self
+ 
++    def stream(
++        self,
++        label: Optional[str] = None,
++        initial_count: Optional[Any] = None,
++        if_: Optional[Any] = None,
++    ) -> Self:
++        """Add a @stream directive to this list field, to ask the server to
++        send the items of the list incrementally.
++
++        Use :meth:`execute_incremental
++        <gql.client.AsyncClientSession.execute_incremental>`
++        to receive the results.
++
++        :param label: optional label to identify the streamed payloads
++        :param initial_count: optional number of items to return in the
++            initial payload (0 by default on the server)
++        :param if_: optional condition (bool or DSLVariable) to enable the stream
++        :return: itself
++
++        :raises graphql.error.GraphQLError: if the field is not a list field
++        """
++        field_type = self.field.type
++        if is_non_null_type(field_type):
++            field_type = cast(GraphQLNonNull, field_type).of_type
++
++        if not is_list_type(field_type):
++            raise GraphQLError(
++                f"@stream can only be used on list fields, "
++                f"{self!r} has type {inspect(self.field.type)}."
++            )
++
++        kwargs: Dict[str, Any] = {}
++        if if_ is not None:
++            kwargs["if"] = if_
++        if label is not None:
++            kwargs["label"] = label
++        if initial_count is not None:
++            kwargs["initialCount"] = initial_count
++
++        return self.directives(DSLDirective("stream", None).args(**kwargs))
++
+     def is_valid_directive(self, directive: DSLDirective) -> bool:
+         """Check if directive is valid for Field locations."""
+         return DirectiveLocation.FIELD in directive.directive_def.locations
+@@ -1288,6 +1357,16 @@ class DSLInlineFragment(DSLSelectable, DSLFragmentSelector):
+         self.ast_field.directives = self.directives_ast
+         return self
+ 
++    def defer(self, label: Optional[str] = None, if_: Optional[Any] = None) -> Self:
++        """Add a @defer directive to this inline fragment, to ask the server to
++        send the fields of this fragment in a subsequent payload.
++
++        :param label: optional label to identify the deferred payload
++        :param if_: optional condition (bool or DSLVariable) to enable the defer
++        :return: itself
++        """
++        return self.directives(_defer_directive(label, if_))
++
+     def __repr__(self) -> str:
+         type_info = ""
+ 
+@@ -1341,6 +1420,16 @@ class DSLFragmentSpread(DSLSelectable):
+         self.ast_field.directives = self.directives_ast
+         return self
+ 
++    def defer(self, label: Optional[str] = None, if_: Optional[Any] = None) -> Self:
++        """Add a @defer directive to this fragment spread, to ask the server to
++        send the fields of this fragment in a subsequent payload.
++
++        :param label: optional label to identify the deferred payload
++        :param if_: optional condition (bool or DSLVariable) to enable the defer
++        :return: itself
++        """
++        return self.directives(_defer_directive(label, if_))
++
+     def is_valid_directive(self, directive: DSLDirective) -> bool:
+         """Check if directive is valid for Fragment Spread locations."""
+         return DirectiveLocation.FRAGMENT_SPREAD in directive.directive_def.locations
+@@ -1369,6 +1458,9 @@ class DSLFragment(DSLSelectable, DSLFragmentSelector, DSLExecutable):
+ 
+         self.ast_field = FragmentSpreadNode(name=NameNode(value=name), directives=())
+ 
++        # Directives applied when this fragment is used directly in a selection
++        self._spread_directives: Tuple[DSLDirective, ...] = ()
++
+         self._type = None
+ 
+         log.debug(f"Creating {self!r}")
+@@ -1394,6 +1486,26 @@ class DSLFragment(DSLSelectable, DSLFragmentSelector, DSLExecutable):
+         """
+         return DSLFragmentSpread(self)
+ 
++    def defer(self, label: Optional[str] = None, if_: Optional[Any] = None) -> Self:
++        """Add a @defer directive where this fragment is spread, to ask the
++        server to send the fields of this fragment in a subsequent payload.
++
++        The directive is applied each time this fragment instance is selected
++        directly. To defer only a specific usage of the fragment, use
++        :code:`fragment.spread().defer()` instead.
++
++        :param label: optional label to identify the deferred payload
++        :param if_: optional condition (bool or DSLVariable) to enable the defer
++        :return: itself
++        """
++        self._spread_directives = self._spread_directives + (
++            _defer_directive(label, if_),
++        )
++        self.ast_field.directives = tuple(
++            directive.ast_directive for directive in self._spread_directives
++        )
++        return self
++
+     def select(
+         self, *fields: DSLSelectable, **fields_with_alias: DSLSelectableWithAlias
+     ) -> Self:
+diff --git a/gql/incremental.py b/gql/incremental.py
+new file mode 100644
+index 0000000..ede9179
+--- /dev/null
++++ b/gql/incremental.py
+@@ -0,0 +1,401 @@
++"""Support for incremental delivery of results (@defer and @stream directives).
++
++This follows the incremental delivery format used by most servers
++(``deferSpec=20220824``):
++
++* The initial payload contains ``data`` (and optionally ``errors``,
++  ``extensions``) and ``hasNext``.
++* Subsequent payloads contain an ``incremental`` list and ``hasNext``.
++  Each incremental item contains a ``path`` and either:
++
++  - ``data``: a deferred fragment which should be merged into the object
++    found at ``path``, or
++  - ``items``: streamed list items. The last element of ``path`` is the
++    index in the parent list at which the items should be inserted.
++"""
++
++import copy
++import logging
++from typing import Any, Dict, List, Optional, Union
++
++from graphql import ExecutionResult
++
++log = logging.getLogger(__name__)
++
++
++class ExecutionPatchResult(ExecutionResult):
++    """A single raw payload of an incremental delivery response,
++    as received by a transport.
++
++    Compared to an :class:`ExecutionResult <graphql.ExecutionResult>`,
++    it contains the ``incremental`` list of items and the ``hasNext`` flag.
++    """
++
++    __slots__ = "incremental", "has_next"
++
++    incremental: Optional[List[Dict[str, Any]]]
++    has_next: bool
++
++    def __init__(
++        self,
++        data: Optional[Dict[str, Any]] = None,
++        errors: Optional[List[Any]] = None,
++        extensions: Optional[Dict[str, Any]] = None,
++        incremental: Optional[List[Dict[str, Any]]] = None,
++        has_next: bool = False,
++    ) -> None:
++        super().__init__(data=data, errors=errors, extensions=extensions)
++        self.incremental = incremental
++        self.has_next = has_next
++
++    def __repr__(self) -> str:
++        return (
++            f"{self.__class__.__name__}(data={self.data!r}, errors={self.errors!r}, "
++            f"extensions={self.extensions!r}, incremental={self.incremental!r}, "
++            f"has_next={self.has_next!r})"
++        )
++
++    @classmethod
++    def from_payload(cls, payload: Dict[str, Any]) -> "ExecutionPatchResult":
++        """Create an ExecutionPatchResult from a json payload received
++        from the server."""
++        return cls(
++            data=payload.get("data"),
++            errors=payload.get("errors"),
++            extensions=payload.get("extensions"),
++            incremental=payload.get("incremental"),
++            has_next=bool(payload.get("hasNext", False)),
++        )
++
++
++def is_incremental_payload(payload: Any) -> bool:
++    """Returns True if the json payload received from the server
++    is part of an incremental delivery response."""
++    return isinstance(payload, dict) and (
++        "incremental" in payload or "hasNext" in payload
++    )
++
++
++class IncrementalExecutionResult(ExecutionResult):
++    """Result yielded by
++    :meth:`execute_incremental <gql.client.AsyncClientSession.execute_incremental>`
++    for each payload received from the server.
++
++    - ``data`` is the result accumulated from all the payloads received so far.
++    - ``errors`` contains the errors received in this payload
++      (including the errors of its incremental items) or None.
++    - ``extensions`` contains the extensions received in this payload or None.
++    - ``has_next`` is True if more payloads are expected from the server.
++    - ``incremental`` contains the raw incremental items of this payload or None.
++    """
++
++    __slots__ = "has_next", "incremental"
++
++    has_next: bool
++    incremental: Optional[List[Dict[str, Any]]]
++
++    def __init__(
++        self,
++        data: Optional[Dict[str, Any]] = None,
++        errors: Optional[List[Any]] = None,
++        extensions: Optional[Dict[str, Any]] = None,
++        has_next: bool = False,
++        incremental: Optional[List[Dict[str, Any]]] = None,
++    ) -> None:
++        super().__init__(data=data, errors=errors, extensions=extensions)
++        self.has_next = has_next
++        self.incremental = incremental
++
++    def __repr__(self) -> str:
++        return (
++            f"{self.__class__.__name__}(data={self.data!r}, errors={self.errors!r}, "
++            f"extensions={self.extensions!r}, has_next={self.has_next!r})"
++        )
++
++
++def _deep_merge(target: Any, source: Any) -> Any:
++    """Merge source into target and return the merged value.
++
++    - Dicts are merged recursively.
++    - Lists of objects are merged element by element (the same list field
++      can be selected both in the initial payload and in a deferred fragment).
++    - Any other value from source (scalars, lists of scalars, null)
++      overwrites the value in target.
++    """
++
++    if isinstance(target, dict) and isinstance(source, dict):
++        for key, value in source.items():
++            if key in target:
++                target[key] = _deep_merge(target[key], value)
++            else:
++                target[key] = value
++        return target
++
++    if (
++        isinstance(target, list)
++        and isinstance(source, list)
++        and any(isinstance(value, (dict, list)) for value in source)
++    ):
++        for index, value in enumerate(source):
++            if index < len(target):
++                target[index] = _deep_merge(target[index], value)
++            else:
++                target.append(value)
++        return target
++
++    return source
++
++
++def _container_at_path(
++    data: Dict[str, Any],
++    path: List[Union[str, int]],
++    leaf_type: type,
++) -> Any:
++    """Return the container found at path in data, or None if not found.
++
++    Missing or null objects and lists along the path are created
++    (as a dict for a field name, as a list for a list index), so that
++    the incremental data is never silently lost.
++
++    :param data: the accumulated data
++    :param path: the path of the incremental item
++    :param leaf_type: the type of container to create at the end of the path
++    """
++
++    current: Any = data
++
++    for position, key in enumerate(path):
++        if position + 1 < len(path):
++            next_key = path[position + 1]
++            child_type: type = (
++                list
++                if isinstance(next_key, int) and not isinstance(next_key, bool)
++                else dict
++            )
++        else:
++            child_type = leaf_type
++
++        if isinstance(current, dict) and isinstance(key, str):
++            child = current.get(key)
++            if child is None:
++                child = child_type()
++                current[key] = child
++        elif (
++            isinstance(current, list)
++            and isinstance(key, int)
++            and not isinstance(key, bool)
++            and 0 <= key < len(current)
++        ):
++            child = current[key]
++            if child is None:
++                child = child_type()
++                current[key] = child
++        else:
++            return None
++
++        current = child
++
++    return current
++
++
++def merge_incremental_item(
++    data: Optional[Dict[str, Any]],
++    item: Dict[str, Any],
++) -> Optional[Dict[str, Any]]:
++    """Merge a single incremental item (from @defer or @stream)
++    into the accumulated data.
++
++    - For @defer, the item ``data`` is deep merged into the object at ``path``.
++    - For @stream, the item ``items`` are inserted into the list at ``path[:-1]``,
++      starting at the index ``path[-1]``.
++    - An item without ``path`` is merged at the root.
++
++    :param data: the accumulated data (modified in place if possible)
++    :param item: the incremental item
++    :return: the new accumulated data
++    """
++
++    path: List[Union[str, int]] = item.get("path") or []
++
++    if "items" in item:
++        items = item["items"]
++
++        if items is None:
++            # Can happen if an error occurred in the streamed items
++            return data
++
++        start_index = path[-1] if path else None
++
++        if not isinstance(start_index, int) or isinstance(start_index, bool):
++            log.warning(f"Invalid path for streamed items: {path!r}")
++            return data
++
++        if data is None:
++            data = {}
++
++        parent = _container_at_path(data, path[:-1], list)
++
++        if not isinstance(parent, list) or start_index < 0:
++            log.warning(f"No list found at path {path[:-1]!r} for streamed items")
++            return data
++
++        parent[start_index:start_index] = items
++
++        return data
++
++    if "data" in item:
++        item_data = item["data"]
++
++        if item_data is None:
++            # Can happen if an error occurred in the deferred fragment
++            return data
++
++        if data is None:
++            data = {}
++
++        target = _container_at_path(data, path, dict)
++
++        if not isinstance(target, dict) or not isinstance(item_data, dict):
++            log.warning(f"No object found at path {path!r} for deferred data")
++            return data
++
++        _deep_merge(target, item_data)
++
++    return data
++
++
++class IncrementalResultAccumulator:
++    """Accumulates the successive payloads of an incremental delivery response."""
++
++    def __init__(self) -> None:
++        self.data: Optional[Dict[str, Any]] = None
++
++    def add(
++        self, result: Union[ExecutionResult, Dict[str, Any]]
++    ) -> IncrementalExecutionResult:
++        """Merge a new payload received from the transport and return
++        the corresponding :class:`IncrementalExecutionResult`.
++
++        :param result: the payload, either as an ExecutionResult
++            (or ExecutionPatchResult) or as a raw json dict
++        """
++
++        if isinstance(result, dict):
++            result = ExecutionPatchResult.from_payload(result)
++
++        errors: List[Any] = list(result.errors or [])
++        incremental: Optional[List[Dict[str, Any]]] = None
++        has_next = False
++
++        if isinstance(result, ExecutionPatchResult):
++            incremental = result.incremental
++            has_next = result.has_next
++
++        if result.data is not None:
++            if self.data is None:
++                self.data = copy.deepcopy(result.data)
++            else:
++                self.data = _deep_merge(self.data, copy.deepcopy(result.data))
++
++        for item in incremental or []:
++            item_errors = item.get("errors")
++            if item_errors:
++                errors.extend(item_errors)
++            self.data = merge_incremental_item(self.data, copy.deepcopy(item))
++
++        return IncrementalExecutionResult(
++            data=copy.deepcopy(self.data),
++            errors=errors or None,
++            extensions=result.extensions,
++            has_next=has_next,
++            incremental=incremental,
++        )
++
++
++class IncrementalPayloadConverter:
++    """Convert the payloads of the newer incremental delivery format
++    (with ``pending`` and ``completed`` entries and incremental items
++    referencing a pending ``id``, as produced by graphql-core 3.3)
++    to the ``deferSpec=20220824`` format with a ``path`` in each item.
++    """
++
++    def __init__(self) -> None:
++        self.pending: Dict[str, Dict[str, Any]] = {}
++        self.data: Optional[Dict[str, Any]] = None
++
++    def convert(self, payload: Dict[str, Any]) -> Dict[str, Any]:
++        """Convert a single payload.
++
++        :param payload: a formatted initial or subsequent result
++        :return: the payload in the deferSpec=20220824 format
++        """
++
++        if payload.get("data") is not None:
++            self.data = copy.deepcopy(payload["data"])
++
++        for pending in payload.get("pending") or []:
++            self.pending[str(pending["id"])] = pending
++
++        converted: Dict[str, Any] = {
++            key: value
++            for key, value in payload.items()
++            if key in ("data", "errors", "extensions", "hasNext")
++        }
++
++        errors: List[Any] = list(payload.get("errors") or [])
++
++        if "incremental" in payload:
++            converted["incremental"] = [
++                self._convert_item(item) for item in payload["incremental"]
++            ]
++
++        for completed in payload.get("completed") or []:
++            errors.extend(completed.get("errors") or [])
++            self.pending.pop(str(completed["id"]), None)
++
++        if errors:
++            converted["errors"] = errors
++
++        return converted
++
++    def _convert_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
++
++        if "id" not in item:
++            # Already in the deferSpec=20220824 format
++            return item
++
++        pending = self.pending.get(str(item["id"]), {})
++        path: List[Union[str, int]] = list(pending.get("path", []))
++
++        converted = {
++            key: value
++            for key, value in item.items()
++            if key not in ("id", "subPath", "path")
++        }
++
++        if "label" in pending:
++            converted["label"] = pending["label"]
++
++        if "items" in item:
++            # The start index is the number of items already received in the list
++            parent = self.data
++            for key in path:
++                if isinstance(parent, dict) and isinstance(key, str):
++                    parent = parent.get(key)
++                elif (
++                    isinstance(parent, list)
++                    and isinstance(key, int)
++                    and 0 <= key < len(parent)
++                ):
++                    parent = parent[key]
++                else:
++                    parent = None
++                    break
++            start_index = len(parent) if isinstance(parent, list) else 0
++            converted["path"] = [*path, start_index]
++        else:
++            converted["path"] = [*path, *item.get("subPath", [])]
++
++        self.data = merge_incremental_item(self.data, copy.deepcopy(converted))
++
++        return converted
+diff --git a/gql/transport/aiohttp.py b/gql/transport/aiohttp.py
+index e4ce2bd..646b320 100644
+--- a/gql/transport/aiohttp.py
++++ b/gql/transport/aiohttp.py
+@@ -25,6 +25,7 @@ from graphql import ExecutionResult
+ from multidict import CIMultiDictProxy
+ 
+ from ..graphql_request import GraphQLRequest
++from ..incremental import ExecutionPatchResult
+ from .appsync_auth import AppSyncAuthentication
+ from .async_transport import AsyncTransport
+ from .common.aiohttp_closed_event import create_aiohttp_closed_event
+@@ -486,6 +487,129 @@ class AIOHTTPTransport(AsyncTransport):
+         except Exception as e:
+             raise TransportConnectionFailed(str(e)) from e
+ 
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++        *,
++        extra_args: Optional[Dict[str, Any]] = None,
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        """Execute a request which may contain @defer or @stream directives
++        and yield the payloads from the multipart response
++        (incremental delivery with deferSpec=20220824).
++
++        Don't call this method directly on the transport, instead use
++        :code:`execute_incremental` on a session.
++
++        :param request: GraphQL request to execute
++        :param extra_args: additional arguments to send to the aiohttp post method
++        :yields: ExecutionResult or ExecutionPatchResult objects
++        """
++        if self.session is None:
++            raise TransportClosed("Transport is not connected")
++
++        post_args = self._prepare_request(request, extra_args)
++
++        headers = post_args.get("headers", {})
++        headers.update(
++            {
++                "Content-Type": "application/json",
++                "Accept": (
++                    "multipart/mixed;boundary=graphql;"
++                    "deferSpec=20220824,application/json"
++                ),
++            }
++        )
++        post_args["headers"] = headers
++
++        try:
++            async with self.session.post(self.url, ssl=self.ssl, **post_args) as resp:
++                # Saving latest response headers in the transport
++                self.response_headers = resp.headers
++
++                content_type = resp.headers.get("Content-Type", "")
++
++                if "multipart/mixed" not in content_type:
++                    # Non-incremental response
++                    yield await self._prepare_result(resp)
++                    return
++
++                if resp.status >= 400:
++                    self._raise_transport_server_error_if_status_more_than_400(resp)
++
++                reader = MultipartReader.from_response(resp)
++
++                while True:
++                    try:
++                        part = await reader.next()
++                    except Exception:
++                        # See _parse_multipart_response
++                        if reader.at_eof():
++                            break
++                        raise  # pragma: no cover
++
++                    if part is None:
++                        break
++
++                    assert not isinstance(
++                        part, MultipartReader
++                    ), "Nested multipart parts are not supported"
++
++                    result = await self._parse_incremental_part(part)
++
++                    if result is None:
++                        continue
++
++                    yield result
++
++                    if not result.has_next:
++                        break
++
++        except TransportError:
++            raise
++        except Exception as e:
++            raise TransportConnectionFailed(str(e)) from e
++
++    async def _parse_incremental_part(
++        self, part: BodyPartReader
++    ) -> Optional[ExecutionPatchResult]:
++        """Parse a single part of an incremental delivery multipart response.
++
++        :param part: aiohttp BodyPartReader for the part
++        :return: ExecutionPatchResult or None if part is empty
++        """
++        content_type = part.headers.get(aiohttp.hdrs.CONTENT_TYPE, "application/json")
++        if not content_type.startswith("application/json"):
++            raise TransportProtocolError(
++                f"Unexpected part content-type: {content_type}. "
++                "Expected 'application/json'."
++            )
++
++        body = (await part.text()).strip()
++
++        if log.isEnabledFor(logging.DEBUG):
++            log.debug("<<< %s", ascii(body or "(empty body, skipping)"))
++
++        if not body:
++            return None
++
++        try:
++            payload = self.json_deserialize(body)
++        except Exception as e:
++            raise TransportProtocolError(
++                f"Server did not return a valid JSON part: {body[:100]}"
++            ) from e
++
++        if not isinstance(payload, dict):
++            raise TransportProtocolError(
++                f"Server did not return a valid GraphQL result: {body[:100]}"
++            )
++
++        if not payload:
++            log.debug("Received heartbeat, ignoring")
++            return None
++
++        return ExecutionPatchResult.from_payload(payload)
++
+     async def _parse_multipart_response(
+         self,
+         response: aiohttp.ClientResponse,
+diff --git a/gql/transport/async_transport.py b/gql/transport/async_transport.py
+index 526c97b..0273703 100644
+--- a/gql/transport/async_transport.py
++++ b/gql/transport/async_transport.py
+@@ -49,6 +49,24 @@ class AsyncTransport(abc.ABC):
+             "This Transport has not implemented the execute_batch method"
+         )  # pragma: no cover
+ 
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++        *args: Any,
++        **kwargs: Any,
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        """Execute a request which may contain @defer or @stream directives
++        and receive the successive payloads using an async generator.
++
++        Incremental payloads should be sent as
++        :class:`ExecutionPatchResult <gql.incremental.ExecutionPatchResult>`
++        objects.
++
++        By default, transports not supporting incremental delivery will
++        execute the request normally and yield a single result.
++        """
++        yield await self.execute(request, *args, **kwargs)
++
+     @abc.abstractmethod
+     def subscribe(
+         self,
+diff --git a/gql/transport/common/base.py b/gql/transport/common/base.py
+index 734c393..33c0c4b 100644
+--- a/gql/transport/common/base.py
++++ b/gql/transport/common/base.py
+@@ -355,6 +355,29 @@ class SubscriptionTransportBase(AsyncTransport):
+ 
+         return first_result
+ 
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        """Execute a request which may contain @defer or @stream directives
++        and yield each payload received from the server for this request
++        until the last payload (with hasNext false) or a 'complete' message
++        is received.
++
++        Don't call this method directly on the transport, instead use
++        :code:`execute_incremental` on a session.
++        """
++        generator = self.subscribe(request)
++
++        try:
++            async for result in generator:
++                yield result
++
++                if not getattr(result, "has_next", False):
++                    break
++        finally:
++            await generator.aclose()
++
+     async def connect(self) -> None:
+         """Coroutine which will:
+ 
+diff --git a/gql/transport/local_schema.py b/gql/transport/local_schema.py
+index f87854e..e9b25d7 100644
+--- a/gql/transport/local_schema.py
++++ b/gql/transport/local_schema.py
+@@ -1,12 +1,17 @@
+ import asyncio
+ from inspect import isawaitable
+-from typing import Any, AsyncGenerator, Awaitable, cast
++from typing import Any, AsyncGenerator, Awaitable, Dict, cast
+ 
+ from graphql import ExecutionResult, GraphQLSchema, execute, subscribe
++from graphql.execution import (
++    ExperimentalIncrementalExecutionResults,
++    experimental_execute_incrementally,
++)
+ 
+ from gql.transport import AsyncTransport
+ 
+ from ..graphql_request import GraphQLRequest
++from ..incremental import ExecutionPatchResult, IncrementalPayloadConverter
+ 
+ 
+ class LocalSchemaTransport(AsyncTransport):
+@@ -62,6 +67,54 @@ class LocalSchemaTransport(AsyncTransport):
+ 
+         return execution_result
+ 
++    async def execute_incremental(
++        self,
++        request: GraphQLRequest,
++        *args: Any,
++        **kwargs: Any,
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        """Execute the provided request, which may contain @defer or @stream
++        directives, on a local GraphQL Schema and yield the successive payloads.
++
++        The payloads are converted to the deferSpec=20220824 format.
++        """
++
++        inner_kwargs = {
++            "variable_values": request.variable_values,
++            "operation_name": request.operation_name,
++            **kwargs,
++        }
++
++        result = experimental_execute_incrementally(
++            self.schema,
++            request.document,
++            *args,
++            **inner_kwargs,
++        )
++
++        if isawaitable(result):
++            result = await result
++
++        if not isinstance(result, ExperimentalIncrementalExecutionResults):
++            yield cast(ExecutionResult, result)
++            return
++
++        converter = IncrementalPayloadConverter()
++
++        yield ExecutionPatchResult.from_payload(
++            converter.convert(cast(Dict[str, Any], result.initial_result.formatted))
++        )
++
++        subsequent_results = result.subsequent_results
++
++        try:
++            async for subsequent_result in subsequent_results:
++                yield ExecutionPatchResult.from_payload(
++                    converter.convert(cast(Dict[str, Any], subsequent_result.formatted))
++                )
++        finally:
++            await subsequent_results.aclose()
++
+     @staticmethod
+     async def _await_if_necessary(obj):
+         """This method is necessary to work with
+diff --git a/gql/transport/websockets_protocol.py b/gql/transport/websockets_protocol.py
+index 3b66a0c..baa8ed6 100644
+--- a/gql/transport/websockets_protocol.py
++++ b/gql/transport/websockets_protocol.py
+@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
+ from graphql import ExecutionResult
+ 
+ from ..graphql_request import GraphQLRequest
++from ..incremental import ExecutionPatchResult, is_incremental_payload
+ from .common.adapters.connection import AdapterConnection
+ from .common.base import SubscriptionTransportBase
+ from .exceptions import (
+@@ -19,6 +20,27 @@ from .exceptions import (
+ log = logging.getLogger("gql.transport.websockets")
+ 
+ 
++def parse_execution_result_payload(payload: Dict[str, Any]) -> ExecutionResult:
++    """Create an ExecutionResult from the payload of a data/next message.
++
++    Payloads of incremental delivery responses (@defer and @stream)
++    are returned as ExecutionPatchResult objects.
++
++    :raises ValueError: if the payload is not a valid GraphQL result
++    """
++    if is_incremental_payload(payload):
++        return ExecutionPatchResult.from_payload(payload)
++
++    if "errors" not in payload and "data" not in payload:
++        raise ValueError("payload does not contain 'data' or 'errors' fields")
++
++    return ExecutionResult(
++        errors=payload.get("errors"),
++        data=payload.get("data"),
++        extensions=payload.get("extensions"),
++    )
++
++
+ class WebsocketsProtocolTransportBase(SubscriptionTransportBase):
+     """:ref:`Async Transport <async_transports>` used to execute GraphQL queries on
+     remote servers with websocket connection.
+@@ -297,16 +319,7 @@ class WebsocketsProtocolTransportBase(SubscriptionTransportBase):
+                         if not isinstance(payload, dict):
+                             raise ValueError("payload is not a dict")
+ 
+-                        if "errors" not in payload and "data" not in payload:
+-                            raise ValueError(
+-                                "payload does not contain 'data' or 'errors' fields"
+-                            )
+-
+-                        execution_result = ExecutionResult(
+-                            errors=payload.get("errors"),
+-                            data=payload.get("data"),
+-                            extensions=payload.get("extensions"),
+-                        )
++                        execution_result = parse_execution_result_payload(payload)
+ 
+                         # Saving answer_type as 'data' to be understood with superclass
+                         answer_type = "data"
+@@ -368,16 +381,7 @@ class WebsocketsProtocolTransportBase(SubscriptionTransportBase):
+ 
+                     if answer_type == "data":
+ 
+-                        if "errors" not in payload and "data" not in payload:
+-                            raise ValueError(
+-                                "payload does not contain 'data' or 'errors' fields"
+-                            )
+-
+-                        execution_result = ExecutionResult(
+-                            errors=payload.get("errors"),
+-                            data=payload.get("data"),
+-                            extensions=payload.get("extensions"),
+-                        )
++                        execution_result = parse_execution_result_payload(payload)
+ 
+                     elif answer_type == "error":
+ 
+diff --git a/tests/test_incremental.py b/tests/test_incremental.py
+new file mode 100644
+index 0000000..54f7384
+--- /dev/null
++++ b/tests/test_incremental.py
+@@ -0,0 +1,641 @@
++import copy
++from typing import Any, AsyncGenerator, Dict, List
++
++import pytest
++from graphql import ExecutionResult, print_ast
++
++from gql import Client, gql
++from gql.dsl import (
++    DSLFragment,
++    DSLInlineFragment,
++    DSLQuery,
++    DSLSchema,
++    DSLVariableDefinitions,
++    dsl_gql,
++)
++from gql.graphql_request import GraphQLRequest
++from gql.incremental import (
++    ExecutionPatchResult,
++    IncrementalResultAccumulator,
++    merge_incremental_item,
++)
++from gql.transport import AsyncTransport
++from gql.transport.exceptions import TransportConnectionFailed
++
++from .starwars.schema import StarWarsSchema
++
++
++class FakeIncrementalTransport(AsyncTransport):
++    """Transport yielding the provided payloads as if received from a server."""
++
++    def __init__(self, payloads: List[Dict[str, Any]]):
++        self.payloads = payloads
++        self.requests: List[GraphQLRequest] = []
++
++    async def connect(self):
++        pass
++
++    async def close(self):
++        pass
++
++    async def execute(self, request: GraphQLRequest) -> ExecutionResult:
++        raise NotImplementedError  # pragma: no cover
++
++    def subscribe(self, request):
++        raise NotImplementedError  # pragma: no cover
++
++    async def execute_incremental(
++        self, request: GraphQLRequest
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        self.requests.append(request)
++        for payload in self.payloads:
++            yield ExecutionPatchResult.from_payload(payload)
++
++
++class FakeNonIncrementalTransport(FakeIncrementalTransport):
++    """Transport without execute_incremental support"""
++
++    execute_incremental = AsyncTransport.execute_incremental  # type: ignore
++
++    async def execute(
++        self, request: GraphQLRequest, extra_args=None
++    ) -> ExecutionResult:
++        self.extra_args = extra_args
++        return ExecutionResult(**self.payloads[0])
++
++
++async def run(payloads, query="{ hero { id } }", **client_kwargs):
++    transport = FakeIncrementalTransport(payloads)
++    async with Client(transport=transport, **client_kwargs) as session:
++        return [r async for r in session.execute_incremental(gql(query))]
++
++
++def accumulate(payloads):
++    acc = IncrementalResultAccumulator()
++    return [acc.add(ExecutionPatchResult.from_payload(p)) for p in payloads]
++
++
++@pytest.mark.asyncio
++async def test_incremental_defer_basic():
++    results = await run(
++        [
++            {"data": {"hero": {"id": "1"}}, "hasNext": True},
++            {
++                "incremental": [{"data": {"name": "R2-D2"}, "path": ["hero"]}],
++                "hasNext": False,
++            },
++        ]
++    )
++
++    assert len(results) == 2
++    assert results[0].data == {"hero": {"id": "1"}}
++    assert results[0].has_next is True
++    assert results[0].errors is None
++    assert results[1].data == {"hero": {"id": "1", "name": "R2-D2"}}
++    assert results[1].has_next is False
++
++
++def test_incremental_results_are_snapshots():
++    results = accumulate(
++        [
++            {"data": {"hero": {"id": "1"}}, "hasNext": True},
++            {
++                "incremental": [{"data": {"name": "R2-D2"}, "path": ["hero"]}],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert results[0].data == {"hero": {"id": "1"}}
++
++
++def test_incremental_stream_items():
++    results = accumulate(
++        [
++            {"data": {"hero": {"friends": [{"name": "Luke"}]}}, "hasNext": True},
++            {
++                "incremental": [
++                    {"items": [{"name": "Han"}], "path": ["hero", "friends", 1]}
++                ],
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    {
++                        "items": [{"name": "Leia"}, {"name": "C-3PO"}],
++                        "path": ["hero", "friends", 2],
++                    }
++                ],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert [r.data["hero"]["friends"] for r in results] == [
++        [{"name": "Luke"}],
++        [{"name": "Luke"}, {"name": "Han"}],
++        [{"name": "Luke"}, {"name": "Han"}, {"name": "Leia"}, {"name": "C-3PO"}],
++    ]
++
++
++@pytest.mark.parametrize(
++    "data, item, expected",
++    [
++        # Insertion at the provided start index
++        ({"l": [1, 2, 3]}, {"items": [9], "path": ["l", 1]}, {"l": [1, 9, 2, 3]}),
++        ({"l": [1]}, {"items": [2, 3], "path": ["l", 1]}, {"l": [1, 2, 3]}),
++        # Index past the end of the list: items are appended
++        ({"l": []}, {"items": [9], "path": ["l", 2]}, {"l": [9]}),
++        # Missing or null list: created
++        ({}, {"items": [1, 2], "path": ["l", 0]}, {"l": [1, 2]}),
++        ({"l": None}, {"items": [1], "path": ["l", 0]}, {"l": [1]}),
++        (None, {"items": [1], "path": ["l", 0]}, {"l": [1]}),
++    ],
++)
++def test_incremental_stream_insert_index(data, item, expected):
++    assert merge_incremental_item(data, item) == expected
++
++
++def test_incremental_nested_path_through_list():
++    results = accumulate(
++        [
++            {
++                "data": {"hero": {"friends": [{"id": "1"}, {"id": "2"}]}},
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    {"data": {"name": "Han"}, "path": ["hero", "friends", 1]},
++                    {"data": {"name": "Luke"}, "path": ["hero", "friends", 0]},
++                ],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert results[-1].data == {
++        "hero": {"friends": [{"id": "1", "name": "Luke"}, {"id": "2", "name": "Han"}]}
++    }
++
++
++def test_incremental_stream_nested_list_in_list():
++    results = accumulate(
++        [
++            {"data": {"a": [{"b": [1]}, {"b": []}]}, "hasNext": True},
++            {"incremental": [{"items": [5, 6], "path": ["a", 1, "b", 0]}]},
++        ]
++    )
++    assert results[-1].data == {"a": [{"b": [1]}, {"b": [5, 6]}]}
++    assert results[-1].has_next is False
++
++
++def test_incremental_root_merge_without_path():
++    results = accumulate(
++        [
++            {"data": {"a": 1}, "hasNext": True},
++            {"incremental": [{"data": {"b": 2}}], "hasNext": True},
++            {"incremental": [{"data": {"c": 3}, "path": []}], "hasNext": False},
++        ]
++    )
++    assert results[-1].data == {"a": 1, "b": 2, "c": 3}
++
++
++def test_incremental_root_merge_without_initial_data():
++    results = accumulate(
++        [
++            {"hasNext": True},
++            {"incremental": [{"data": {"b": 2}}], "hasNext": False},
++        ]
++    )
++    assert results[0].data is None
++    assert results[1].data == {"b": 2}
++
++
++def test_incremental_null_values_and_overwrites():
++    results = accumulate(
++        [
++            {
++                "data": {
++                    "hero": {"id": "1", "name": "old", "nested": None, "nullObj": None}
++                },
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    {"data": {"name": "new", "extra": None}, "path": ["hero"]},
++                    {"data": {"nested": {"x": 1}}, "path": ["hero"]},
++                ],
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    # Path to a missing object: created
++                    {"data": {"y": 2}, "path": ["hero", "missing"]},
++                    # Path to a null object: replaced
++                    {"data": {"z": 3}, "path": ["hero", "nullObj"]},
++                    # Null data (error in deferred fragment): ignored
++                    {"data": None, "path": ["hero"]},
++                    # Null items
++                    {"items": None, "path": ["hero", "list", 0]},
++                ],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert results[-1].data == {
++        "hero": {
++            "id": "1",
++            "name": "new",
++            "nested": {"x": 1},
++            "extra": None,
++            "missing": {"y": 2},
++            "nullObj": {"z": 3},
++        }
++    }
++
++
++def test_incremental_deep_merge_of_objects_and_lists():
++    results = accumulate(
++        [
++            {
++                "data": {"hero": {"friends": [{"id": "1"}], "info": {"a": 1}}},
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    {
++                        "data": {
++                            "friends": [{"name": "Luke"}, {"name": "Han"}],
++                            "info": {"b": 2},
++                        },
++                        "path": ["hero"],
++                    }
++                ],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert results[-1].data == {
++        "hero": {
++            "friends": [{"id": "1", "name": "Luke"}, {"name": "Han"}],
++            "info": {"a": 1, "b": 2},
++        }
++    }
++
++
++def test_incremental_concurrent_defer_and_stream():
++    results = accumulate(
++        [
++            {"data": {"hero": {"id": "1", "friends": []}}, "hasNext": True},
++            {
++                "incremental": [
++                    {"data": {"name": "R2"}, "path": ["hero"], "label": "D"},
++                    {"items": [{"id": "a"}], "path": ["hero", "friends", 0]},
++                    {"data": {"appearsIn": ["NEWHOPE"]}, "path": ["hero"]},
++                    {"items": [{"id": "b"}], "path": ["hero", "friends", 1]},
++                ],
++                "hasNext": False,
++            },
++        ]
++    )
++    assert results[-1].data == {
++        "hero": {
++            "id": "1",
++            "name": "R2",
++            "appearsIn": ["NEWHOPE"],
++            "friends": [{"id": "a"}, {"id": "b"}],
++        }
++    }
++    assert results[-1].incremental[0]["label"] == "D"
++
++
++@pytest.mark.parametrize(
++    "item",
++    [
++        # Streamed items without a list index at the end of the path
++        {"items": [1], "path": ["a"]},
++        {"items": [1], "path": []},
++        {"items": [1]},
++        # Streamed items into an object or a scalar
++        {"items": [1], "path": ["a", 0]},
++        {"items": [1], "path": ["a", "b", 0]},
++        # Negative index
++        {"items": [1], "path": ["l", -1]},
++        # List index out of range
++        {"data": {"x": 1}, "path": ["l", 5]},
++        # Deferred data into a scalar or a list
++        {"data": {"x": 1}, "path": ["a", "b"]},
++        {"data": {"x": 1}, "path": ["l"]},
++        # Field name into a list
++        {"data": {"x": 1}, "path": ["l", "b"]},
++        # Neither data nor items
++        {"path": ["a"]},
++    ],
++)
++def test_incremental_invalid_items_are_ignored(item):
++    data = {"a": {"b": 1}, "l": [1]}
++    expected = copy.deepcopy(data)
++    assert merge_incremental_item(data, item) == expected
++
++
++def test_incremental_accumulator_accepts_dicts():
++    acc = IncrementalResultAccumulator()
++    first = acc.add({"data": {"a": {"b": 1}}, "hasNext": True})
++    last = acc.add({"incremental": [{"data": {"c": 2}, "path": ["a"]}]})
++    assert first.has_next is True
++    assert last.data == {"a": {"b": 1, "c": 2}}
++    assert last.has_next is False
++
++
++def test_incremental_errors_and_extensions_per_payload():
++    results = accumulate(
++        [
++            {
++                "data": {"hero": {"id": "1"}},
++                "extensions": {"ext": 1},
++                "hasNext": True,
++            },
++            {
++                "incremental": [
++                    {
++                        "data": None,
++                        "path": ["hero"],
++                        "errors": [{"message": "deferred error"}],
++                    }
++                ],
++                "hasNext": True,
++            },
++            {
++                "incremental": [{"data": {"name": "R2"}, "path": ["hero"]}],
++                "errors": [{"message": "top error"}],
++                "extensions": {"ext": 3},
++                "hasNext": False,
++            },
++        ]
++    )
++
++    assert [r.extensions for r in results] == [{"ext": 1}, None, {"ext": 3}]
++    assert results[0].errors is None
++    assert results[1].errors == [{"message": "deferred error"}]
++    assert results[2].errors == [{"message": "top error"}]
++    assert results[2].data == {"hero": {"id": "1", "name": "R2"}}
++
++
++@pytest.mark.asyncio
++async def test_incremental_errors_do_not_halt():
++    results = await run(
++        [
++            {"data": None, "errors": [{"message": "e"}], "hasNext": True},
++            {"incremental": [{"data": {"a": 1}}], "hasNext": False},
++        ]
++    )
++    assert len(results) == 2
++    assert results[0].errors == [{"message": "e"}]
++    assert results[1].data == {"a": 1}
++
++
++def test_incremental_empty_incremental_and_has_next_only():
++    results = accumulate(
++        [
++            {"data": {"a": 1}, "hasNext": True},
++            {"incremental": [], "hasNext": True},
++            {"hasNext": False},
++        ]
++    )
++    assert len(results) == 3
++    assert [r.has_next for r in results] == [True, True, False]
++    assert all(r.data == {"a": 1} for r in results)
++
++
++@pytest.mark.asyncio
++async def test_incremental_non_incremental_response():
++    transport = FakeNonIncrementalTransport([{"data": {"hero": {"id": "1"}}}])
++    async with Client(transport=transport) as session:
++        results = [
++            r async for r in session.execute_incremental(gql("{ hero { id } }"))
++        ]
++
++    assert len(results) == 1
++    assert results[0].data == {"hero": {"id": "1"}}
++    assert results[0].has_next is False
++
++
++@pytest.mark.asyncio
++async def test_incremental_non_incremental_transport_extra_args():
++    transport = FakeNonIncrementalTransport([{"data": {"a": 1}}])
++    async with Client(transport=transport) as session:
++        query = gql("{ a }")
++        results = [
++            r async for r in session.execute_incremental(query, extra_args={"x": 1})
++        ]
++
++    assert transport.extra_args == {"x": 1}
++    assert results[0].data == {"a": 1}
++
++
++@pytest.mark.parametrize(
++    "initial, deferred, expected",
++    [
++        # Lists of scalars are overwritten
++        ([1, 2, 3], [9], [9]),
++        ([1], [7, 8], [7, 8]),
++        ([1, 2], [], []),
++        # Lists of objects are merged element by element
++        (
++            [{"id": 1}, {"id": 2}],
++            [{"n": "a"}, {"n": "b"}],
++            [{"id": 1, "n": "a"}, {"id": 2, "n": "b"}],
++        ),
++        # A null list is replaced, a list can be set to null
++        (None, [1], [1]),
++        ([1], None, None),
++    ],
++)
++def test_incremental_list_field_overwrite(initial, deferred, expected):
++    results = accumulate(
++        [
++            {"data": {"h": {"l": initial}}, "hasNext": True},
++            {"incremental": [{"data": {"l": deferred}, "path": ["h"]}]},
++        ]
++    )
++    assert results[-1].data == {"h": {"l": expected}}
++
++
++def test_incremental_plain_execution_result():
++    acc = IncrementalResultAccumulator()
++    result = acc.add(ExecutionResult(data={"a": 1}, extensions={"e": 1}))
++    assert result.data == {"a": 1}
++    assert result.has_next is False
++    assert result.extensions == {"e": 1}
++    result = acc.add(ExecutionResult(data={"b": 2}))
++    assert result.data == {"a": 1, "b": 2}
++    assert "has_next=False" in repr(result)
++    assert "has_next=False" in repr(ExecutionPatchResult())
++
++
++@pytest.mark.asyncio
++async def test_incremental_with_schema_validation():
++    query = """
++        query {
++          hero {
++            id
++            ... @defer(label: "d") { name }
++            friends @stream(initialCount: 1) { name }
++          }
++        }
++    """
++    payloads = [
++        {
++            "data": {"hero": {"id": "2001", "friends": [{"name": "Luke"}]}},
++            "hasNext": True,
++        },
++        {
++            "incremental": [
++                {"data": {"name": "R2-D2"}, "path": ["hero"], "label": "d"},
++                {"items": [{"name": "Han"}], "path": ["hero", "friends", 1]},
++            ],
++            "hasNext": False,
++        },
++    ]
++
++    results = await run(payloads, query, schema=StarWarsSchema)
++    assert results[-1].data == {
++        "hero": {
++            "id": "2001",
++            "name": "R2-D2",
++            "friends": [{"name": "Luke"}, {"name": "Han"}],
++        }
++    }
++
++    # Cached schema is reused
++    client = Client(schema=StarWarsSchema)
++    client.validate_incremental(gql(query))
++    first = client._get_incremental_schema()
++    assert client._get_incremental_schema() is first
++    assert first.get_directive("defer") is not None
++
++
++@pytest.mark.asyncio
++async def test_incremental_with_schema_invalid_query():
++    from graphql import GraphQLError
++
++    with pytest.raises(GraphQLError):
++        await run([], "{ hero { unknown } }", schema=StarWarsSchema)
++
++
++def test_incremental_dsl_defer_and_stream():
++    ds = DSLSchema(StarWarsSchema)
++    var = DSLVariableDefinitions()
++
++    frag = DSLFragment("HeroName").on(ds.Character).select(ds.Character.name)
++    query = DSLQuery(
++        ds.Query.hero.select(
++            ds.Character.id,
++            frag.defer(label="frag"),
++            DSLInlineFragment()
++            .on(ds.Droid)
++            .select(ds.Droid.primaryFunction)
++            .defer(label="inline", if_=var.cond),
++            ds.Character.friends.select(ds.Character.name).stream(
++                label="friends", initial_count=1
++            ),
++        ),
++        ds.Query.droid(id="2000").select(frag.spread().defer()),
++        ds.Query.human(id="1000").select(
++            ds.Human.friends.select(ds.Character.id).stream()
++        ),
++    )
++    query.variable_definitions = var
++
++    request = dsl_gql(query, frag)
++
++    assert print_ast(request.document).strip() == """query ($cond: Boolean!) {
++  hero {
++    id
++    ...HeroName @defer(label: "frag")
++    ... on Droid @defer(if: $cond, label: "inline") {
++      primaryFunction
++    }
++    friends @stream(label: "friends", initialCount: 1) {
++      name
++    }
++  }
++  droid(id: "2000") {
++    ...HeroName @defer
++  }
++  human(id: "1000") {
++    friends @stream {
++      id
++    }
++  }
++}
++
++fragment HeroName on Character {
++  name
++}"""
++
++    Client(schema=StarWarsSchema).validate_incremental(request)
++
++
++def test_incremental_dsl_stream_on_non_list_field():
++    from graphql import GraphQLError
++
++    ds = DSLSchema(StarWarsSchema)
++
++    with pytest.raises(GraphQLError, match="only be used on list fields"):
++        ds.Query.hero.stream()
++
++
++class FailingIncrementalTransport(FakeIncrementalTransport):
++    async def execute_incremental(
++        self, request: GraphQLRequest
++    ) -> AsyncGenerator[ExecutionResult, None]:
++        for payload in self.payloads:
++            yield ExecutionPatchResult.from_payload(payload)
++        raise TransportConnectionFailed("connection lost")
++
++
++@pytest.mark.asyncio
++async def test_incremental_reconnecting_session():
++    transport = FakeIncrementalTransport(
++        [
++            {"data": {"a": {"b": 1}}, "hasNext": True},
++            {"incremental": [{"data": {"c": 2}, "path": ["a"]}], "hasNext": False},
++        ]
++    )
++    client = Client(transport=transport)
++    session = await client.connect_async(
++        reconnecting=True, retry_connect=False, retry_execute=False
++    )
++
++    try:
++        results = [r async for r in session.execute_incremental(gql("{ a { b } }"))]
++        assert results[-1].data == {"a": {"b": 1, "c": 2}}
++    finally:
++        await client.close_async()
++
++
++@pytest.mark.asyncio
++async def test_incremental_reconnecting_session_connection_failed():
++    transport = FailingIncrementalTransport([{"data": {"a": 1}, "hasNext": True}])
++    client = Client(transport=transport)
++    session = await client.connect_async(
++        reconnecting=True, retry_connect=False, retry_execute=False
++    )
++
++    try:
++        results = []
++        with pytest.raises(TransportConnectionFailed):
++            async for result in session.execute_incremental(gql("{ a }")):
++                results.append(result)
++
++        assert [r.data for r in results] == [{"a": 1}]
++        assert session._reconnect_request_event.is_set()
++    finally:
++        await client.close_async()
++
++
++def test_incremental_result_is_an_execution_result():
++    acc = IncrementalResultAccumulator()
++    result = acc.add({"data": {"a": 1}, "extensions": {"e": 1}, "hasNext": True})
++
++    assert isinstance(result, ExecutionResult)
++    assert result == {"data": {"a": 1}, "extensions": {"e": 1}}
++    assert result.formatted == {"data": {"a": 1}, "extensions": {"e": 1}}
+diff --git a/tests/test_incremental_local.py b/tests/test_incremental_local.py
+new file mode 100644
+index 0000000..9be75c4
+--- /dev/null
++++ b/tests/test_incremental_local.py
+@@ -0,0 +1,217 @@
++import asyncio
++
++import pytest
++from graphql import build_schema
++
++from gql import Client, gql
++from gql.incremental import IncrementalPayloadConverter
++
++from .starwars.schema import StarWarsSchema
++
++schema = build_schema(
++    """
++    type Item {
++      id: ID!
++      bad: String
++    }
++
++    type Hero {
++      id: ID
++      name: String
++      bad: String!
++      items: [Item!]
++      info: Info
++    }
++
++    type Info {
++      a: Int
++      b: Int
++    }
++
++    type Query {
++      hero: Hero
++    }
++    """
++)
++
++
++def raise_error(*_):
++    raise Exception("boom")
++
++
++async def generate_items(*_):
++    yield {"id": 1, "bad": raise_error}
++    await asyncio.sleep(0)
++    yield {"id": 2, "bad": "ok"}
++
++
++root_value = {
++    "hero": {
++        "id": 1,
++        "name": "R2",
++        "bad": raise_error,
++        "items": generate_items,
++        "info": {"a": 1, "b": 2},
++    }
++}
++
++
++async def execute(query, client_schema=schema, **kwargs):
++    async with Client(schema=client_schema) as session:
++        return await asyncio.wait_for(
++            collect(session.execute_incremental(gql(query), **kwargs)), 5
++        )
++
++
++async def collect(generator):
++    return [result async for result in generator]
++
++
++@pytest.mark.asyncio
++async def test_local_schema_incremental_starwars():
++    query = """
++        query {
++          hero {
++            id
++            ... @defer(label: "heroName") { name }
++            friends @stream(initialCount: 1) {
++              name
++              ... @defer { id }
++            }
++          }
++        }
++    """
++
++    results = await execute(query, StarWarsSchema)
++
++    assert results[0].data == {
++        "hero": {"id": "2001", "friends": [{"name": "Luke Skywalker"}]}
++    }
++    assert [r.has_next for r in results][-1] is False
++    assert all(r.has_next for r in results[:-1])
++    assert all(r.errors is None for r in results)
++
++    assert results[-1].data == {
++        "hero": {
++            "id": "2001",
++            "name": "R2-D2",
++            "friends": [
++                {"name": "Luke Skywalker", "id": "1000"},
++                {"name": "Han Solo", "id": "1002"},
++                {"name": "Leia Organa", "id": "1003"},
++            ],
++        }
++    }
++
++    labels = [item.get("label") for r in results for item in (r.incremental or [])]
++    assert "heroName" in labels
++
++
++@pytest.mark.asyncio
++async def test_local_schema_incremental_non_incremental_query():
++    results = await execute("{ hero { name } }", StarWarsSchema)
++
++    assert len(results) == 1
++    assert results[0].data == {"hero": {"name": "R2-D2"}}
++    assert results[0].has_next is False
++
++
++@pytest.mark.asyncio
++async def test_local_schema_incremental_nested_defer():
++    query = """
++        {
++          hero {
++            id
++            ... @defer(label: "x") { info { a } name }
++            info { b ... @defer { a } }
++          }
++        }
++    """
++
++    results = await execute(query, root_value=root_value)
++
++    assert results[0].data == {"hero": {"id": "1", "info": {"b": 2}}}
++    assert results[-1].data == {
++        "hero": {"id": "1", "name": "R2", "info": {"a": 1, "b": 2}}
++    }
++    assert results[-1].has_next is False
++
++
++@pytest.mark.asyncio
++async def test_local_schema_incremental_error_in_deferred_fragment():
++    results = await execute(
++        "{ hero { id ... @defer { bad } ... @defer { name } } }",
++        root_value=root_value,
++    )
++
++    errors = [error for r in results for error in (r.errors or [])]
++    assert [error["message"] for error in errors] == ["boom"]
++    assert errors[0]["path"] == ["hero", "bad"]
++
++    # The other deferred fragment is still received
++    assert results[-1].data == {"hero": {"id": "1", "name": "R2"}}
++    assert results[-1].has_next is False
++
++
++@pytest.mark.asyncio
++async def test_local_schema_incremental_error_in_streamed_item():
++    results = await execute(
++        "{ hero { items @stream { id bad } } }", root_value=root_value
++    )
++
++    assert results[0].data == {"hero": {"items": []}}
++
++    errors = [error for r in results for error in (r.errors or [])]
++    assert [error["path"] for error in errors] == [["hero", "items", 0, "bad"]]
++
++    # The following items are still received
++    assert results[-1].data == {
++        "hero": {"items": [{"id": "1", "bad": None}, {"id": "2", "bad": "ok"}]}
++    }
++    assert results[-1].has_next is False
++
++
++def test_incremental_payload_converter():
++    converter = IncrementalPayloadConverter()
++
++    initial = converter.convert(
++        {
++            "data": {"a": {"list": [1]}},
++            "pending": [
++                {"id": "0", "path": ["a"], "label": "D"},
++                {"id": "1", "path": ["a", "list"]},
++            ],
++            "hasNext": True,
++        }
++    )
++    assert initial == {"data": {"a": {"list": [1]}}, "hasNext": True}
++
++    subsequent = converter.convert(
++        {
++            "incremental": [
++                {"id": "0", "data": {"c": 3}, "subPath": ["b"]},
++                {"id": "1", "items": [2, 3]},
++            ],
++            "completed": [{"id": "0", "errors": [{"message": "e"}]}],
++            "extensions": {"x": 1},
++            "hasNext": True,
++        }
++    )
++    assert subsequent == {
++        "incremental": [
++            {"data": {"c": 3}, "path": ["a", "b"], "label": "D"},
++            {"items": [2, 3], "path": ["a", "list", 1]},
++        ],
++        "errors": [{"message": "e"}],
++        "extensions": {"x": 1},
++        "hasNext": True,
++    }
++
++    last = converter.convert(
++        {"incremental": [{"id": "1", "items": [4]}], "hasNext": False}
++    )
++    assert last["incremental"] == [{"items": [4], "path": ["a", "list", 3]}]
++
++    # Items already in the deferSpec=20220824 format are not modified
++    item = {"data": {"z": 1}, "path": ["a"]}
++    assert converter.convert({"incremental": [item]})["incremental"] == [item]
+diff --git a/tests/test_incremental_transports.py b/tests/test_incremental_transports.py
+new file mode 100644
+index 0000000..1b1f411
+--- /dev/null
++++ b/tests/test_incremental_transports.py
+@@ -0,0 +1,437 @@
++import asyncio
++import json
++
++import pytest
++
++from gql import Client, gql
++from gql.transport.exceptions import (
++    TransportClosed,
++    TransportProtocolError,
++    TransportServerError,
++)
++
++from .conftest import WebSocketServerHelper
++from .starwars.schema import StarWarsSchema
++
++query_str = """
++    query {
++      hero {
++        id
++        ... @defer { name }
++        friends @stream(initialCount: 1) { name }
++      }
++    }
++"""
++
++payloads = [
++    {
++        "data": {"hero": {"id": "2001", "friends": [{"name": "Luke"}]}},
++        "hasNext": True,
++    },
++    {
++        "incremental": [{"data": {"name": "R2-D2"}, "path": ["hero"]}],
++        "extensions": {"p": 2},
++        "hasNext": True,
++    },
++    {
++        "incremental": [{"items": [{"name": "Han"}], "path": ["hero", "friends", 1]}],
++        "hasNext": True,
++    },
++    {"hasNext": False},
++]
++
++expected_data = [
++    {"hero": {"id": "2001", "friends": [{"name": "Luke"}]}},
++    {"hero": {"id": "2001", "name": "R2-D2", "friends": [{"name": "Luke"}]}},
++    {
++        "hero": {
++            "id": "2001",
++            "name": "R2-D2",
++            "friends": [{"name": "Luke"}, {"name": "Han"}],
++        }
++    },
++    {
++        "hero": {
++            "id": "2001",
++            "name": "R2-D2",
++            "friends": [{"name": "Luke"}, {"name": "Han"}],
++        }
++    },
++]
++
++
++def check_results(results):
++    assert [r.data for r in results] == expected_data
++    assert [r.has_next for r in results] == [True, True, True, False]
++    assert [r.extensions for r in results] == [None, {"p": 2}, None, None]
++
++
++async def collect(generator):
++    return [result async for result in generator]
++
++
++def create_multipart_body(parts_payloads):
++    separator = "\r\n"
++    parts = []
++    for payload in parts_payloads:
++        body = payload if isinstance(payload, str) else json.dumps(payload)
++        parts.append(
++            f"--graphql{separator}"
++            f"Content-Type: application/json; charset=utf-8{separator}"
++            f"{separator}"
++            f"{body}{separator}"
++        )
++    parts.append(f"--graphql--{separator}")
++    return parts
++
++
++@pytest.fixture
++def incremental_server(aiohttp_server):
++    from aiohttp import web
++
++    async def create_server(
++        parts,
++        *,
++        content_type='multipart/mixed; boundary="graphql"; deferSpec=20220824',
++        status=200,
++        request_handler=lambda *args: None,
++    ):
++        async def handler(request):
++            request_handler(request)
++            if not content_type.startswith("multipart"):
++                return web.Response(
++                    text=parts, content_type=content_type, status=status
++                )
++            response = web.StreamResponse(status=status)
++            response.headers["Content-Type"] = content_type
++            response.enable_chunked_encoding()
++            await response.prepare(request)
++            for part in parts:
++                await response.write(part.encode())
++                await asyncio.sleep(0)
++            await response.write_eof()
++            return response
++
++        app = web.Application()
++        app.router.add_route("POST", "/", handler)
++        return await aiohttp_server(app)
++
++    return create_server
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    def check_request(request):
++        accept = request.headers["accept"]
++        assert "multipart/mixed" in accept
++        assert "boundary=graphql" in accept
++        assert "deferSpec=20220824" in accept
++        assert "application/json" in accept
++
++    server = await incremental_server(
++        create_multipart_body(payloads), request_handler=check_request
++    )
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport, schema=StarWarsSchema) as session:
++        results = [r async for r in session.execute_incremental(gql(query_str))]
++
++    check_results(results)
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_parse_results(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    server = await incremental_server(create_multipart_body(payloads))
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(
++        transport=transport, schema=StarWarsSchema, parse_results=True
++    ) as session:
++        results = [r async for r in session.execute_incremental(gql(query_str))]
++
++    check_results(results)
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_empty_part(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    server = await incremental_server(
++        create_multipart_body([payloads[0], " ", "{}", *payloads[1:]])
++    )
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport) as session:
++        results = [r async for r in session.execute_incremental(gql(query_str))]
++
++    check_results(results)
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_non_incremental_response(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    server = await incremental_server(
++        json.dumps({"data": {"hero": {"id": "2001"}}, "extensions": {"a": 1}}),
++        content_type="application/json",
++    )
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport) as session:
++        results = [r async for r in session.execute_incremental(gql(query_str))]
++
++    assert len(results) == 1
++    assert results[0].data == {"hero": {"id": "2001"}}
++    assert results[0].has_next is False
++    assert results[0].extensions == {"a": 1}
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_server_error(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    server = await incremental_server(create_multipart_body(payloads), status=500)
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport) as session:
++        with pytest.raises(TransportServerError):
++            async for _ in session.execute_incremental(gql(query_str)):
++                pass
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++@pytest.mark.parametrize("bad_part", ["not json", "[1, 2]"])
++async def test_aiohttp_incremental_invalid_part(incremental_server, bad_part):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    server = await incremental_server(create_multipart_body([bad_part]))
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport) as session:
++        with pytest.raises(TransportProtocolError):
++            async for _ in session.execute_incremental(gql(query_str)):
++                pass
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_invalid_part_content_type(incremental_server):
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    parts = ["--graphql\r\nContent-Type: text/plain\r\n\r\nhello\r\n", "--graphql--"]
++    server = await incremental_server(parts)
++    transport = AIOHTTPTransport(url=server.make_url("/"))
++
++    async with Client(transport=transport) as session:
++        with pytest.raises(TransportProtocolError, match="part content-type"):
++            async for _ in session.execute_incremental(gql(query_str)):
++                pass
++
++
++@pytest.mark.aiohttp
++@pytest.mark.asyncio
++async def test_aiohttp_incremental_not_connected():
++    from gql.transport.aiohttp import AIOHTTPTransport
++
++    transport = AIOHTTPTransport(url="http://localhost/")
++
++    with pytest.raises(TransportClosed):
++        async for _ in transport.execute_incremental(gql(query_str)):
++            pass
++
++
++def ws_incremental_handler(protocol, answers=None, send_complete=True):
++    """Websocket server handler answering each query with the provided
++    payloads (by default, the incremental payloads above)."""
++
++    from websockets.exceptions import ConnectionClosed
++
++    data_type = "next" if protocol == "graphql-ws" else "data"
++    query_type = "subscribe" if protocol == "graphql-ws" else "start"
++
++    if answers is None:
++        answers = payloads
++
++    async def handler(ws):
++        await WebSocketServerHelper.send_connection_ack(ws)
++
++        try:
++            async for raw_message in ws:
++                message = json.loads(raw_message)
++
++                # Ignore the stop, complete and connection_terminate messages
++                if message["type"] != query_type:
++                    continue
++
++                query_id = message["id"]
++                assert "@defer" in message["payload"]["query"]
++
++                for payload in answers:
++                    await ws.send(
++                        json.dumps(
++                            {"type": data_type, "id": query_id, "payload": payload}
++                        )
++                    )
++                    await asyncio.sleep(0)
++
++                if send_complete:
++                    await WebSocketServerHelper.send_complete(ws, query_id)
++        except ConnectionClosed:
++            pass
++
++    return handler
++
++
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "graphqlws_server",
++    [
++        ws_incremental_handler("graphql-ws"),
++        ws_incremental_handler("graphql-ws", send_complete=False),
++    ],
++    indirect=True,
++)
++async def test_graphqlws_incremental(client_and_graphqlws_server):
++    session, _ = client_and_graphqlws_server
++
++    # Two requests on the same connection
++    for _ in range(2):
++        results = await asyncio.wait_for(
++            collect(session.execute_incremental(gql(query_str))), 5
++        )
++        check_results(results)
++
++
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "server",
++    [
++        ws_incremental_handler("apollo"),
++        ws_incremental_handler("apollo", send_complete=False),
++    ],
++    indirect=True,
++)
++async def test_websocket_apollo_incremental(client_and_server):
++    session, _ = client_and_server
++
++    for _ in range(2):
++        results = await asyncio.wait_for(
++            collect(session.execute_incremental(gql(query_str))), 5
++        )
++        check_results(results)
++
++
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "graphqlws_server",
++    [ws_incremental_handler("graphql-ws", answers=[{"data": {"hero": None}}])],
++    indirect=True,
++)
++async def test_graphqlws_incremental_non_incremental_response(
++    client_and_graphqlws_server,
++):
++    session, _ = client_and_graphqlws_server
++
++    results = await asyncio.wait_for(
++        collect(session.execute_incremental(gql(query_str))), 5
++    )
++
++    assert len(results) == 1
++    assert results[0].data == {"hero": None}
++    assert results[0].has_next is False
++
++
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "graphqlws_server",
++    [
++        ws_incremental_handler(
++            "graphql-ws",
++            answers=[
++                {"data": {"hero": {"id": "2001"}}, "hasNext": True},
++                {
++                    "incremental": [
++                        {
++                            "data": None,
++                            "path": ["hero"],
++                            "errors": [{"message": "deferred error"}],
++                        }
++                    ],
++                    "hasNext": True,
++                },
++                {"incremental": [], "hasNext": True},
++                {
++                    "incremental": [{"data": {"name": "R2-D2"}, "path": ["hero"]}],
++                    "hasNext": False,
++                },
++            ],
++        )
++    ],
++    indirect=True,
++)
++async def test_graphqlws_incremental_errors_do_not_halt(client_and_graphqlws_server):
++    session, _ = client_and_graphqlws_server
++
++    results = await asyncio.wait_for(
++        collect(session.execute_incremental(gql(query_str))), 5
++    )
++
++    assert [r.errors for r in results] == [
++        None,
++        [{"message": "deferred error"}],
++        None,
++        None,
++    ]
++    assert [r.has_next for r in results] == [True, True, True, False]
++    assert results[-1].data == {"hero": {"id": "2001", "name": "R2-D2"}}
++
++
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "graphqlws_server", [ws_incremental_handler("graphql-ws")], indirect=True
++)
++async def test_graphqlws_incremental_break_early(client_and_graphqlws_server):
++    session, _ = client_and_graphqlws_server
++
++    async for result in session.execute_incremental(gql(query_str)):
++        assert result.has_next is True
++        break
++
++    # The connection is still usable
++    results = await asyncio.wait_for(
++        collect(session.execute_incremental(gql(query_str))), 5
++    )
++    check_results(results)
++
++
++@pytest.mark.aiohttp
++@pytest.mark.websockets
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "graphqlws_server", [ws_incremental_handler("graphql-ws")], indirect=True
++)
++async def test_aiohttp_websocket_graphqlws_incremental(
++    client_and_aiohttp_websocket_graphql_server,
++):
++    session, _ = client_and_aiohttp_websocket_graphql_server
++
++    results = await asyncio.wait_for(
++        collect(session.execute_incremental(gql(query_str))), 5
++    )
++
++    check_results(results)

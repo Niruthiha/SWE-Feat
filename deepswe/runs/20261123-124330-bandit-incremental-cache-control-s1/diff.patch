@@ -1,0 +1,1567 @@
+diff --git a/bandit/cli/main.py b/bandit/cli/main.py
+index f489d45..cddfe03 100644
+--- a/bandit/cli/main.py
++++ b/bandit/cli/main.py
+@@ -5,16 +5,19 @@
+ """Bandit is a tool designed to find common security issues in Python code."""
+ import argparse
+ import fnmatch
++import json
+ import logging
+ import os
+ import sys
+ import textwrap
+ 
+ import bandit
++from bandit.core import cache as b_cache
+ from bandit.core import config as b_config
+ from bandit.core import constants
+ from bandit.core import manager as b_manager
+ from bandit.core import utils
++from bandit.formatters import utils as format_utils
+ 
+ BASE_CONFIG = "bandit.yaml"
+ LOG = logging.getLogger()
+@@ -131,6 +134,165 @@ def _log_info(args, profile):
+     LOG.info("cli exclude tests: %s", args.skips)
+ 
+ 
++def _non_negative_number(value):
++    try:
++        number = float(value)
++    except ValueError:
++        raise argparse.ArgumentTypeError(f"invalid number: {value!r}")
++    if number < 0:
++        raise argparse.ArgumentTypeError(f"must not be negative: {value!r}")
++    return int(number) if number.is_integer() else number
++
++
++def _get_cache_settings(args, b_conf):
++    """Resolve incremental analysis settings (command line wins)."""
++    enabled = args.incremental
++    if enabled is None:
++        enabled = bool(b_conf.get_option("incremental_analysis.enabled"))
++    if args.warm_cache:
++        enabled = True
++
++    cache_dir = args.cache_dir
++    if cache_dir is None:
++        cache_dir = b_conf.get_option("incremental_analysis.cache_directory")
++    if not cache_dir:
++        cache_dir = b_cache.DEFAULT_CACHE_DIR
++
++    expiry_days = b_conf.get_option("incremental_analysis.cache_expiry_days")
++    if expiry_days is None:
++        expiry_days = b_cache.DEFAULT_EXPIRY_DAYS
++    try:
++        expiry_days = float(expiry_days)
++        if expiry_days < 0:
++            raise ValueError
++    except (TypeError, ValueError):
++        raise utils.ConfigError(
++            "incremental_analysis.cache_expiry_days must be a non-negative "
++            "number",
++            args.config_file,
++        )
++
++    size_limit = args.cache_size_limit
++    if size_limit is None:
++        size_limit = b_conf.get_option("incremental_analysis.cache_size_limit")
++    if size_limit is not None:
++        try:
++            size_limit = float(size_limit)
++            if size_limit < 0:
++                raise ValueError
++        except (TypeError, ValueError):
++            raise utils.ConfigError(
++                "incremental_analysis.cache_size_limit must be a "
++                "non-negative number",
++                args.config_file,
++            )
++
++    return enabled, cache_dir, expiry_days, size_limit
++
++
++def _get_cache_key_options(args, b_conf, profile, extension_mgr):
++    """Everything that may influence the result of scanning a file."""
++    config = {
++        k: v
++        for k, v in (b_conf.config or {}).items()
++        if k != "incremental_analysis"
++    }
++    profile_content = None
++    if args.profile:
++        profile_content = (b_conf.get_option("profiles") or {}).get(
++            args.profile
++        )
++    return {
++        "tests": args.tests,
++        "skips": args.skips,
++        "severity": args.severity,
++        "confidence": args.confidence,
++        "profile_name": args.profile,
++        "profile_content": profile_content,
++        "profile": {
++            "include": sorted(profile.get("include") or []),
++            "exclude": sorted(profile.get("exclude") or []),
++        },
++        "config": config,
++        "ignore_nosec": bool(args.ignore_nosec),
++        "plugins": sorted(extension_mgr.plugins_by_id),
++    }
++
++
++def _run_cache_commands(args, cache):
++    """Run the cache maintenance commands that act before a scan."""
++    if args.clear_cache:
++        removed = cache.clear()
++        LOG.info("Cleared %i cache entries from %s", removed, cache.cache_dir)
++
++    if args.prune_cache is not None:
++        removed = cache.prune(args.prune_cache)
++        LOG.info("Pruned %i cache entries", removed)
++
++    if args.import_cache:
++        try:
++            with open(args.import_cache, encoding="utf-8") as f:
++                payload = json.load(f)
++        except (OSError, ValueError, UnicodeDecodeError) as e:
++            LOG.warning(
++                "Could not import cache from %s: %s", args.import_cache, e
++            )
++        else:
++            imported = cache.import_data(payload)
++            LOG.info(
++                "Imported %i cache entries from %s",
++                imported,
++                args.import_cache,
++            )
++
++
++def _cache_info_stream(args, scanned):
++    """Pick where to print cache information.
++
++    Formatters close the report file once written. When a machine readable
++    report went to stdout, cache information goes to stderr so the report
++    stays parseable.
++    """
++    if not scanned or args.output_file is not sys.stdout:
++        if not sys.stdout.closed:
++            return sys.stdout
++    elif args.output_format not in ("txt", "screen"):
++        return sys.stderr
++    try:
++        return open(1, "w", encoding="utf-8", closefd=False)
++    except OSError:
++        return sys.stderr
++
++
++def _report_cache_info(args, cache, scanned=False):
++    """Run the cache commands which report on the cache contents."""
++    if args.export_cache:
++        try:
++            with open(args.export_cache, "w", encoding="utf-8") as f:
++                json.dump(cache.export(), f, indent=2, sort_keys=True)
++        except OSError as e:
++            LOG.error(
++                "Could not export cache to %s: %s", args.export_cache, e
++            )
++            sys.exit(2)
++        LOG.info("Cache exported to %s", args.export_cache)
++
++    if not (args.list_cached_files or args.cache_summary or args.cache_stats):
++        return
++
++    lines = []
++    if args.list_cached_files:
++        lines.extend(cache.list_files())
++    if args.cache_summary:
++        lines.append(f"Cached files: {cache.count()}")
++    if args.cache_stats:
++        lines.append(json.dumps(cache.stats(), indent=2, sort_keys=True))
++
++    stream = _cache_info_stream(args, scanned)
++    stream.write("\n".join(lines) + "\n")
++    stream.flush()
++
++
+ def main():
+     """Bandit CLI."""
+     # bring our logging stuff up as early as possible
+@@ -371,6 +533,102 @@ def main():
+         default=False,
+         help="exit with 0, " "even with results found",
+     )
++    cache_group = parser.add_argument_group("incremental analysis")
++    incremental = cache_group.add_mutually_exclusive_group(required=False)
++    incremental.add_argument(
++        "--incremental",
++        dest="incremental",
++        action="store_true",
++        default=None,
++        help="cache scan results and skip unchanged files on later runs "
++        "(disabled by default)",
++    )
++    incremental.add_argument(
++        "--no-incremental",
++        dest="incremental",
++        action="store_false",
++        help="disable incremental analysis",
++    )
++    cache_group.add_argument(
++        "--cache-dir",
++        dest="cache_dir",
++        action="store",
++        default=None,
++        help="directory used to store the cache (default: "
++        f"{b_cache.DEFAULT_CACHE_DIR}); created if missing",
++    )
++    cache_group.add_argument(
++        "--cache-size-limit",
++        dest="cache_size_limit",
++        action="store",
++        default=None,
++        type=_non_negative_number,
++        metavar="MB",
++        help="maximum cache size in megabytes, oldest entries are evicted",
++    )
++    cache_group.add_argument(
++        "--clear-cache",
++        dest="clear_cache",
++        action="store_true",
++        help="remove all cache entries before doing anything else",
++    )
++    cache_group.add_argument(
++        "--force-rescan",
++        dest="force_rescan",
++        action="store_true",
++        help="ignore cached results but still store new ones "
++        "(requires --incremental)",
++    )
++    cache_group.add_argument(
++        "--warm-cache",
++        dest="warm_cache",
++        action="store_true",
++        help="populate the cache without reporting issues "
++        "(implies --incremental)",
++    )
++    cache_group.add_argument(
++        "--cache-summary",
++        dest="cache_summary",
++        action="store_true",
++        help="print the number of cached files",
++    )
++    cache_group.add_argument(
++        "--cache-stats",
++        dest="cache_stats",
++        action="store_true",
++        help="print cache statistics in JSON format",
++    )
++    cache_group.add_argument(
++        "--list-cached-files",
++        dest="list_cached_files",
++        action="store_true",
++        help="print the paths of cached files, one per line",
++    )
++    cache_group.add_argument(
++        "--export-cache",
++        dest="export_cache",
++        action="store",
++        default=None,
++        metavar="FILE",
++        help="export the cache to a JSON file",
++    )
++    cache_group.add_argument(
++        "--import-cache",
++        dest="import_cache",
++        action="store",
++        default=None,
++        metavar="FILE",
++        help="merge a cache previously written with --export-cache",
++    )
++    cache_group.add_argument(
++        "--prune-cache",
++        dest="prune_cache",
++        action="store",
++        default=None,
++        type=_non_negative_number,
++        metavar="DAYS",
++        help="remove cache entries older than DAYS days",
++    )
+     python_ver = sys.version.replace("\n", "")
+     parser.add_argument(
+         "--version",
+@@ -603,6 +861,35 @@ def main():
+         LOG.error(e)
+         sys.exit(2)
+ 
++    try:
++        (
++            incremental,
++            cache_dir,
++            expiry_days,
++            size_limit,
++        ) = _get_cache_settings(args, b_conf)
++    except utils.ConfigError as e:
++        LOG.error(e)
++        sys.exit(2)
++
++    cache = b_cache.AnalysisCache(
++        cache_dir, expiry_days=expiry_days, size_limit=size_limit
++    )
++    _run_cache_commands(args, cache)
++
++    cache_only_command = (
++        args.clear_cache
++        or args.prune_cache is not None
++        or args.import_cache
++        or args.export_cache
++        or args.cache_summary
++        or args.cache_stats
++        or args.list_cached_files
++    )
++    if not args.targets and cache_only_command:
++        _report_cache_info(args, cache)
++        sys.exit(0)
++
+     if not args.targets:
+         parser.print_usage()
+         sys.exit(2)
+@@ -627,6 +914,18 @@ def main():
+         LOG.error(e)
+         sys.exit(2)
+ 
++    if incremental:
++        cache.config_hash = b_cache.compute_config_hash(
++            _get_cache_key_options(args, b_conf, profile, extension_mgr)
++        )
++        try:
++            cache.ensure_dir()
++        except OSError as e:
++            LOG.error("Could not create cache directory %s: %s", cache_dir, e)
++            sys.exit(2)
++    elif args.force_rescan:
++        LOG.warning("--force-rescan has no effect without --incremental")
++
+     b_mgr = b_manager.BanditManager(
+         b_conf,
+         args.agg_type,
+@@ -635,6 +934,8 @@ def main():
+         verbose=args.verbose,
+         quiet=args.quiet,
+         ignore_nosec=args.ignore_nosec,
++        cache=cache if incremental else None,
++        force_rescan=args.force_rescan,
+     )
+ 
+     if args.baseline is not None:
+@@ -676,6 +977,21 @@ def main():
+     LOG.debug(b_mgr.b_ma)
+     LOG.debug(b_mgr.metrics)
+ 
++    if incremental:
++        info = b_mgr.get_cache_info()
++        LOG.debug(
++            "Files cached: %i, Files scanned: %i",
++            info["cache_hits"],
++            info["cache_misses"],
++        )
++        if args.verbose and args.output_format not in ("txt", "screen"):
++            for line in format_utils.get_cache_details(b_mgr):
++                LOG.info(line)
++
++    if args.warm_cache:
++        # the cache is populated, but nothing is reported
++        b_mgr.results = []
++
+     # trigger output of results by Bandit Manager
+     sev_level = constants.RANKING[args.severity - 1]
+     conf_level = constants.RANKING[args.confidence - 1]
+@@ -688,6 +1004,11 @@ def main():
+         args.msg_template,
+     )
+ 
++    _report_cache_info(args, cache, scanned=True)
++
++    if args.warm_cache:
++        sys.exit(0)
++
+     if (
+         b_mgr.results_count(sev_filter=sev_level, conf_filter=conf_level) > 0
+         and not args.exit_zero
+diff --git a/bandit/core/cache.py b/bandit/core/cache.py
+new file mode 100644
+index 0000000..380422a
+--- /dev/null
++++ b/bandit/core/cache.py
+@@ -0,0 +1,408 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++"""Incremental analysis cache.
++
++The cache stores the results of scanning individual files so that files which
++have not changed since a previous run (and which are scanned with the same
++analysis options) do not have to be scanned again.
++
++Each file has a single entry stored as a JSON document in the cache
++directory. Entries carry a checksum so that corrupted entries can be detected
++and discarded on load. Bandit analyses every file in isolation (imports are
++never followed), so there is no dependency graph to walk and circular imports
++cannot cause the cache to loop.
++"""
++import datetime
++import hashlib
++import json
++import logging
++import os
++import time
++
++import bandit
++from bandit.core import constants
++from bandit.core import issue
++
++LOG = logging.getLogger(__name__)
++
++CACHE_FORMAT_VERSION = 1
++DEFAULT_CACHE_DIR = ".bandit_cache"
++DEFAULT_EXPIRY_DAYS = 30
++ENTRY_SUFFIX = ".json"
++ENTRIES_DIR = "entries"
++SECONDS_PER_DAY = 86400
++
++# invalidation reasons
++FILE_CHANGED = "file_changed"
++CONFIG_CHANGED = "config_changed"
++EXPIRED = "expired"
++NOT_CACHED = "not_cached"
++INVALIDATION_REASONS = (FILE_CHANGED, CONFIG_CHANGED, EXPIRED, NOT_CACHED)
++
++_REQUIRED_ENTRY_FIELDS = {
++    "path": str,
++    "file_hash": str,
++    "config_hash": str,
++    "timestamp": (int, float),
++    "issues": list,
++    "metrics": dict,
++}
++
++
++def _canonical(data):
++    return json.dumps(data, sort_keys=True, separators=(",", ":"))
++
++
++def _checksum(data):
++    return hashlib.sha256(_canonical(data).encode("utf-8")).hexdigest()
++
++
++def hash_bytes(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def compute_config_hash(options):
++    """Build the part of the cache key derived from analysis options.
++
++    :param options: JSON serializable description of everything that affects
++        the result of scanning a file (selected tests, severity and
++        confidence levels, profile, config file contents, ...)
++    """
++    key = {
++        "bandit_version": bandit.__version__,
++        "format_version": CACHE_FORMAT_VERSION,
++        "options": options,
++    }
++    return hashlib.sha256(
++        json.dumps(key, sort_keys=True, default=_json_default).encode("utf-8")
++    ).hexdigest()
++
++
++def _json_default(obj):
++    if isinstance(obj, (set, frozenset)):
++        return sorted(obj, key=str)
++    return str(obj)
++
++
++def serialize_issue(iss):
++    data = iss.as_dict(with_code=False)
++    data["ident"] = iss.ident
++    return data
++
++
++def deserialize_issue(data):
++    if data["issue_severity"] not in constants.RANKING:
++        raise ValueError(f"invalid severity {data['issue_severity']!r}")
++    if data["issue_confidence"] not in constants.RANKING:
++        raise ValueError(f"invalid confidence {data['issue_confidence']!r}")
++    iss = issue.Issue(severity=data["issue_severity"])
++    iss.from_dict(dict(data, code=None))
++    iss.ident = data.get("ident")
++    return iss
++
++
++def validate_entry(entry):
++    """Return the entry payload if it is intact, otherwise None."""
++    if not isinstance(entry, dict):
++        return None
++    data = entry.get("data")
++    if not isinstance(data, dict) or entry.get("checksum") != _checksum(data):
++        return None
++    for field, ftype in _REQUIRED_ENTRY_FIELDS.items():
++        if not isinstance(data.get(field), ftype):
++            return None
++    skipped = data.get("skipped")
++    if skipped is not None and not isinstance(skipped, str):
++        return None
++    if not all(
++        isinstance(v, int) and not isinstance(v, bool)
++        for v in data["metrics"].values()
++    ):
++        return None
++    if skipped is None and not _valid_score(data.get("score")):
++        return None
++    try:
++        for item in data["issues"]:
++            deserialize_issue(item)
++    except Exception:
++        return None
++    return data
++
++
++def _valid_score(score):
++    if not isinstance(score, dict):
++        return False
++    for criteria, _ in constants.CRITERIA:
++        values = score.get(criteria)
++        if not isinstance(values, list) or len(values) != len(
++            constants.RANKING
++        ):
++            return False
++        if not all(isinstance(v, int) for v in values):
++            return False
++    return True
++
++
++class AnalysisCache:
++    """File based store of per-file scan results."""
++
++    def __init__(
++        self,
++        cache_dir=DEFAULT_CACHE_DIR,
++        config_hash="",
++        expiry_days=DEFAULT_EXPIRY_DAYS,
++        size_limit=None,
++    ):
++        """Set up the cache.
++
++        :param cache_dir: directory holding the cache
++        :param config_hash: hash of the analysis options (see
++            compute_config_hash)
++        :param expiry_days: entries older than this many days are treated as
++            invalid; None disables expiry and 0 expires every entry
++        :param size_limit: maximum total size of the cache in megabytes,
++            None for unlimited
++        """
++        self.cache_dir = cache_dir
++        self.entries_dir = os.path.join(cache_dir, ENTRIES_DIR)
++        self.config_hash = config_hash
++        self.expiry_days = expiry_days
++        self.size_limit = size_limit
++
++    # -- storage helpers ---------------------------------------------------
++
++    @staticmethod
++    def _key(path):
++        return hashlib.sha256(
++            os.path.abspath(path).encode("utf-8", "surrogateescape")
++        ).hexdigest()
++
++    def _entry_path(self, path):
++        return os.path.join(self.entries_dir, self._key(path) + ENTRY_SUFFIX)
++
++    def _entry_files(self):
++        if not os.path.isdir(self.entries_dir):
++            return []
++        return [
++            os.path.join(self.entries_dir, name)
++            for name in sorted(os.listdir(self.entries_dir))
++            if name.endswith(ENTRY_SUFFIX)
++        ]
++
++    def ensure_dir(self):
++        os.makedirs(self.entries_dir, exist_ok=True)
++
++    @staticmethod
++    def _remove(fpath):
++        try:
++            os.remove(fpath)
++        except OSError:
++            pass
++
++    def _read_entry_file(self, fpath):
++        """Read and validate an entry file, discarding it if corrupted."""
++        try:
++            with open(fpath, encoding="utf-8") as f:
++                entry = json.load(f)
++        except FileNotFoundError:
++            return None
++        except (OSError, ValueError, UnicodeDecodeError):
++            entry = None
++        data = validate_entry(entry)
++        if data is None:
++            LOG.debug("Discarding corrupted cache entry %s", fpath)
++            self._remove(fpath)
++        return data
++
++    def _write_entry(self, data):
++        self.ensure_dir()
++        fpath = self._entry_path(data["path"])
++        tmp = f"{fpath}.{os.getpid()}.tmp"
++        try:
++            with open(tmp, "w", encoding="utf-8") as f:
++                json.dump({"checksum": _checksum(data), "data": data}, f)
++            os.replace(tmp, fpath)
++        except (OSError, TypeError, ValueError) as e:
++            LOG.debug("Unable to write cache entry for %s: %s", fpath, e)
++            self._remove(tmp)
++
++    def iter_entries(self):
++        for fpath in self._entry_files():
++            data = self._read_entry_file(fpath)
++            if data is not None:
++                yield data
++
++    # -- scan time API -----------------------------------------------------
++
++    def lookup(self, path, file_hash):
++        """Look up cached results for a file.
++
++        :return: tuple of (entry, None) on a hit or (None, reason) on a miss
++        """
++        data = self._read_entry_file(self._entry_path(path))
++        if data is None:
++            return None, NOT_CACHED
++        if self.expiry_days is not None:
++            age = time.time() - data["timestamp"]
++            if age >= self.expiry_days * SECONDS_PER_DAY:
++                return None, EXPIRED
++        if data["file_hash"] != file_hash:
++            return None, FILE_CHANGED
++        if data["config_hash"] != self.config_hash:
++            return None, CONFIG_CHANGED
++        try:
++            # record the access so size limit eviction is least recently used
++            os.utime(self._entry_path(path))
++        except OSError:
++            pass
++        return data, None
++
++    def discard(self, path):
++        """Remove the entry for a file."""
++        self._remove(self._entry_path(path))
++
++    def store(self, path, file_hash, issues, metrics, score, skipped=None):
++        data = {
++            "path": path,
++            "abspath": os.path.abspath(path),
++            "file_hash": file_hash,
++            "config_hash": self.config_hash,
++            "timestamp": time.time(),
++            "bandit_version": bandit.__version__,
++            "issues": [serialize_issue(i) for i in issues],
++            "metrics": dict(metrics or {}),
++            "score": score,
++            "skipped": skipped,
++        }
++        self._write_entry(data)
++
++    def enforce_size_limit(self):
++        """Evict the oldest entries until the cache fits in size_limit."""
++        if self.size_limit is None:
++            return 0
++        limit = int(self.size_limit * 1024 * 1024)
++        files = []
++        for fpath in self._entry_files():
++            try:
++                st = os.stat(fpath)
++            except OSError:
++                continue
++            files.append((st.st_mtime, st.st_size, fpath))
++        total = sum(f[1] for f in files)
++        removed = 0
++        for _, size, fpath in sorted(files):
++            if total <= limit:
++                break
++            self._remove(fpath)
++            total -= size
++            removed += 1
++        return removed
++
++    # -- management API ----------------------------------------------------
++
++    def clear(self):
++        """Remove every entry; a missing directory is not an error."""
++        removed = 0
++        for fpath in self._entry_files():
++            self._remove(fpath)
++            removed += 1
++        try:
++            os.rmdir(self.entries_dir)
++        except OSError:
++            pass
++        return removed
++
++    def prune(self, days):
++        """Remove entries older than the given number of days."""
++        cutoff = time.time() - days * SECONDS_PER_DAY
++        removed = 0
++        for fpath in self._entry_files():
++            data = self._read_entry_file(fpath)
++            if data is None:
++                removed += 1
++            elif data["timestamp"] < cutoff:
++                self._remove(fpath)
++                removed += 1
++        return removed
++
++    def list_files(self):
++        return sorted(data["path"] for data in self.iter_entries())
++
++    def count(self):
++        return sum(1 for _ in self.iter_entries())
++
++    def size_bytes(self):
++        total = 0
++        for fpath in self._entry_files():
++            try:
++                total += os.path.getsize(fpath)
++            except OSError:
++                pass
++        return total
++
++    def stats(self):
++        entries = list(self.iter_entries())
++        timestamps = [e["timestamp"] for e in entries]
++
++        def _fmt(ts):
++            return datetime.datetime.fromtimestamp(
++                ts, datetime.timezone.utc
++            ).strftime("%Y-%m-%dT%H:%M:%SZ")
++
++        return {
++            "cache_directory": os.path.abspath(self.cache_dir),
++            "format_version": CACHE_FORMAT_VERSION,
++            "total_entries": len(entries),
++            "cache_file_size_bytes": self.size_bytes(),
++            "total_issues": sum(len(e["issues"]) for e in entries),
++            "oldest_entry": _fmt(min(timestamps)) if timestamps else None,
++            "newest_entry": _fmt(max(timestamps)) if timestamps else None,
++        }
++
++    def export(self):
++        return {
++            "format_version": CACHE_FORMAT_VERSION,
++            "bandit_version": bandit.__version__,
++            "exported_at": time.time(),
++            "entries": [
++                {"checksum": _checksum(data), "data": data}
++                for data in self.iter_entries()
++            ],
++        }
++
++    def import_data(self, payload):
++        """Merge previously exported entries into the cache.
++
++        Entries already in the cache are only replaced by newer ones.
++        Incompatible or malformed input is discarded.
++
++        :return: number of entries imported
++        """
++        if not isinstance(payload, dict):
++            LOG.warning("Ignoring cache import: malformed data")
++            return 0
++        if payload.get("format_version") != CACHE_FORMAT_VERSION:
++            LOG.warning(
++                "Ignoring cache import: incompatible format_version %r "
++                "(expected %d)",
++                payload.get("format_version"),
++                CACHE_FORMAT_VERSION,
++            )
++            return 0
++        entries = payload.get("entries")
++        if not isinstance(entries, list):
++            LOG.warning("Ignoring cache import: malformed data")
++            return 0
++
++        imported = 0
++        for entry in entries:
++            data = validate_entry(entry)
++            if data is None:
++                LOG.debug("Discarding corrupted imported cache entry")
++                continue
++            existing = self._read_entry_file(self._entry_path(data["path"]))
++            if existing and existing["timestamp"] > data["timestamp"]:
++                continue
++            self._write_entry(data)
++            imported += 1
++        return imported
+diff --git a/bandit/core/manager.py b/bandit/core/manager.py
+index ffc13ca..1c15d6a 100644
+--- a/bandit/core/manager.py
++++ b/bandit/core/manager.py
+@@ -15,6 +15,7 @@ import traceback
+ 
+ from rich import progress
+ 
++from bandit.core import cache as b_cache
+ from bandit.core import constants as b_constants
+ from bandit.core import extension_loader
+ from bandit.core import issue
+@@ -41,6 +42,8 @@ class BanditManager:
+         quiet=False,
+         profile=None,
+         ignore_nosec=False,
++        cache=None,
++        force_rescan=False,
+     ):
+         """Get logger, config, AST handler, and result store ready
+ 
+@@ -52,6 +55,9 @@ class BanditManager:
+         :param quiet: Whether to only show output in the case of an error
+         :param profile_name: Optional name of profile to use (from cmd line)
+         :param ignore_nosec: Whether to ignore #nosec or not
++        :param cache: Optional AnalysisCache used for incremental analysis
++        :param force_rescan: Scan every file even if cached results exist
++            (results are still stored in the cache)
+         :return:
+         """
+         self.debug = debug
+@@ -71,6 +77,25 @@ class BanditManager:
+         self.metrics = metrics.Metrics()
+         self.b_ts = b_test_set.BanditTestSet(config, profile)
+         self.scores = []
++        self.cache = cache
++        self.force_rescan = force_rescan
++        self.cache_hits = 0
++        self.cache_misses = 0
++        self.cached_files = []
++        self.invalidations = []  # list of (fname, reason)
++
++    def get_cache_info(self):
++        """Summary of cache usage for the last run."""
++        counts = {reason: 0 for reason in b_cache.INVALIDATION_REASONS}
++        for _, reason in self.invalidations:
++            counts[reason] = counts.get(reason, 0) + 1
++        return {
++            "enabled": self.cache is not None,
++            "total_files": self.cache_hits + self.cache_misses,
++            "cache_hits": self.cache_hits,
++            "cache_misses": self.cache_misses,
++            "invalidation_counts": counts,
++        }
+ 
+     def get_skipped(self):
+         ret = []
+@@ -277,6 +302,10 @@ class BanditManager:
+         for count, fname in enumerate(files):
+             LOG.debug("working on file : %s", fname)
+ 
++            if self.cache is None or fname == "-":
++                # without a usable cache every file is scanned
++                self.cache_misses += 1
++
+             try:
+                 if fname == "-":
+                     open_fd = os.fdopen(sys.stdin.fileno(), "rb", 0)
+@@ -285,6 +314,9 @@ class BanditManager:
+                         "<stdin>" if x == "-" else x for x in new_files_list
+                     ]
+                     self._parse_file("<stdin>", fdata, new_files_list)
++                elif self.cache is not None:
++                    with open(fname, "rb") as fdata:
++                        self._parse_file_cached(fname, fdata, new_files_list)
+                 else:
+                     with open(fname, "rb") as fdata:
+                         self._parse_file(fname, fdata, new_files_list)
+@@ -295,8 +327,75 @@ class BanditManager:
+         # reflect any files which may have been skipped
+         self.files_list = new_files_list
+ 
++        if self.cache is not None:
++            self.cache.enforce_size_limit()
++
+         # do final aggregation of metrics
+         self.metrics.aggregate()
++        self.metrics.data["_totals"]["cache_hits"] = self.cache_hits
++        self.metrics.data["_totals"]["cache_misses"] = self.cache_misses
++
++    def _parse_file_cached(self, fname, fdata, new_files_list):
++        """Use cached results for a file if possible, else scan and store"""
++        data = fdata.read()
++        file_hash = b_cache.hash_bytes(data)
++
++        if not self.force_rescan:
++            entry, reason = self.cache.lookup(fname, file_hash)
++            if entry is not None:
++                try:
++                    self._apply_cache_entry(fname, entry, new_files_list)
++                except Exception as e:  # treat bad entries as a miss
++                    LOG.debug("Unusable cache entry for %s: %s", fname, e)
++                    self.cache.discard(fname)
++                    reason = b_cache.NOT_CACHED
++                else:
++                    LOG.debug("cache hit for file : %s", fname)
++                    self.cache_hits += 1
++                    self.cached_files.append(fname)
++                    return
++            self.invalidations.append((fname, reason))
++            LOG.debug("cache miss for file %s (%s)", fname, reason)
++
++        self.cache_misses += 1
++        results_before = len(self.results)
++        scores_before = len(self.scores)
++        skipped_before = len(self.skipped)
++
++        fdata.seek(0)
++        self._parse_file(fname, fdata, new_files_list)
++
++        skipped = None
++        if len(self.skipped) > skipped_before:
++            skipped = self.skipped[-1][1]
++            if "exception" in skipped:
++                # don't cache unexpected failures, they may be transient
++                return
++        score = (
++            self.scores[-1] if len(self.scores) > scores_before else None
++        )
++        self.cache.store(
++            fname,
++            file_hash,
++            self.results[results_before:],
++            self.metrics.data.get(fname, {}),
++            score,
++            skipped=skipped,
++        )
++
++    def _apply_cache_entry(self, fname, entry, new_files_list):
++        issues = [b_cache.deserialize_issue(i) for i in entry["issues"]]
++        for iss in issues:
++            iss.fname = fname
++        if entry.get("skipped") is not None:
++            self.skipped.append((fname, entry["skipped"]))
++            new_files_list.remove(fname)
++            self.metrics.data[fname] = dict(entry["metrics"])
++            return
++        self.metrics.data[fname] = dict(entry["metrics"])
++        self.metrics.current = self.metrics.data[fname]
++        self.results.extend(issues)
++        self.scores.append(entry["score"])
+ 
+     def _parse_file(self, fname, fdata, new_files_list):
+         try:
+diff --git a/bandit/formatters/json.py b/bandit/formatters/json.py
+index 3a954a4..7cedefb 100644
+--- a/bandit/formatters/json.py
++++ b/bandit/formatters/json.py
+@@ -83,6 +83,7 @@ import sys
+ 
+ from bandit.core import docs_utils
+ from bandit.core import test_properties
++from bandit.formatters import utils
+ 
+ LOG = logging.getLogger(__name__)
+ 
+@@ -134,7 +135,11 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
+             collector, key=itemgetter("filename")
+         )
+ 
+-    machine_output["metrics"] = manager.metrics.data
++    cache_info = utils.get_cache_info(manager)
++    machine_output["metrics"] = dict(manager.metrics.data)
++    machine_output["metrics"]["cache_hits"] = cache_info["cache_hits"]
++    machine_output["metrics"]["cache_misses"] = cache_info["cache_misses"]
++    machine_output["cache_info"] = cache_info
+ 
+     # timezone agnostic format
+     TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+diff --git a/bandit/formatters/screen.py b/bandit/formatters/screen.py
+index 7421c3e..27ab66f 100644
+--- a/bandit/formatters/screen.py
++++ b/bandit/formatters/screen.py
+@@ -39,6 +39,7 @@ import sys
+ from bandit.core import constants
+ from bandit.core import docs_utils
+ from bandit.core import test_properties
++from bandit.formatters import utils
+ 
+ IS_WIN_PLATFORM = sys.platform.startswith("win32")
+ COLORAMA = False
+@@ -82,6 +83,7 @@ def get_verbose_details(manager):
+     )
+     bits.append(header("Files excluded (%i):", len(manager.excluded_files)))
+     bits.extend([f"\t{fname}" for fname in manager.excluded_files])
++    bits.extend(utils.get_cache_details(manager))
+     return "\n".join([str(bit) for bit in bits])
+ 
+ 
+diff --git a/bandit/formatters/text.py b/bandit/formatters/text.py
+index 9324918..87df5cf 100644
+--- a/bandit/formatters/text.py
++++ b/bandit/formatters/text.py
+@@ -56,6 +56,7 @@ def get_verbose_details(manager):
+     )
+     bits.append(f"Files excluded ({len(manager.excluded_files)}):")
+     bits.extend([f"\t{fname}" for fname in manager.excluded_files])
++    bits.extend(utils.get_cache_details(manager))
+     return "\n".join([bit for bit in bits])
+ 
+ 
+diff --git a/bandit/formatters/utils.py b/bandit/formatters/utils.py
+index ebe9f92..f41a3d9 100644
+--- a/bandit/formatters/utils.py
++++ b/bandit/formatters/utils.py
+@@ -4,6 +4,8 @@
+ """Utility functions for formatting plugins for Bandit."""
+ import io
+ 
++from bandit.core import cache as b_cache
++
+ 
+ def wrap_file_object(fileobj):
+     """If the fileobj passed in cannot handle text, use TextIOWrapper
+@@ -12,3 +14,49 @@ def wrap_file_object(fileobj):
+     if isinstance(fileobj, io.TextIOBase):
+         return fileobj
+     return io.TextIOWrapper(fileobj)
++
++
++def get_cache_info(manager):
++    """Cache usage of the last run, safe for any manager-like object."""
++    counts = {reason: 0 for reason in b_cache.INVALIDATION_REASONS}
++    info = {
++        "enabled": False,
++        "total_files": 0,
++        "cache_hits": 0,
++        "cache_misses": 0,
++        "invalidation_counts": counts,
++    }
++    get_info = getattr(manager, "get_cache_info", None)
++    data = get_info() if callable(get_info) else None
++    if isinstance(data, dict):
++        for key in ("enabled", "total_files", "cache_hits", "cache_misses"):
++            if isinstance(data.get(key), (bool, int)):
++                info[key] = data[key]
++        if isinstance(data.get("invalidation_counts"), dict):
++            counts.update(
++                (k, v)
++                for k, v in data["invalidation_counts"].items()
++                if isinstance(v, int)
++            )
++    return info
++
++
++def get_cache_details(manager):
++    """Lines describing incremental cache usage (empty if caching is off)."""
++    if not isinstance(getattr(manager, "cache", None), b_cache.AnalysisCache):
++        return []
++    info = get_cache_info(manager)
++    bits = [
++        "Files cached: %i, Files scanned: %i"
++        % (info["cache_hits"], info["cache_misses"])
++    ]
++    invalidations = list(getattr(manager, "invalidations", None) or [])
++    if invalidations:
++        bits.append("Cache invalidation reasons:")
++        bits.extend(
++            f"\t{reason}: {count}"
++            for reason, count in info["invalidation_counts"].items()
++            if count
++        )
++        bits.extend(f"\t{fname} ({reason})" for fname, reason in invalidations)
++    return bits
+diff --git a/doc/source/config.rst b/doc/source/config.rst
+index 185d6ae..bfbb597 100644
+--- a/doc/source/config.rst
++++ b/doc/source/config.rst
+@@ -244,6 +244,34 @@ Note that command line options `-t`/`-s` can still be used in conjunction with
+ `tests` and `skips` given in a config. The result is to concatenate `-t` with
+ `tests` and likewise for `-s` and `skips` before working out the tests to run.
+ 
++Incremental Analysis
++--------------------
++
++Bandit can cache the results of scanning each file so that later runs only
++scan files that changed. Caching is disabled by default and is enabled with
++``--incremental`` (or disabled explicitly with ``--no-incremental``), or in the
++config file:
++
++.. code-block:: yaml
++
++    incremental_analysis:
++      enabled: true
++      cache_directory: .bandit_cache  # created if missing
++      cache_expiry_days: 30           # 0 expires every entry
++
++A cached result is reused only if the file content is unchanged and the
++analysis options (``-t``/``-s``, ``-l``, ``-i``, the profile name and content
++and the rest of the config file) are the same. Corrupted cache entries are
++discarded. The command line options ``--cache-dir`` and ``--cache-size-limit``
++(in megabytes) override the config file. ``--force-rescan`` ignores cached
++results but still stores new ones, and ``--warm-cache`` populates the cache
++without reporting any issues.
++
++The cache can be managed with ``--clear-cache``, ``--prune-cache DAYS``,
++``--cache-summary``, ``--cache-stats``, ``--list-cached-files``,
++``--export-cache FILE`` and ``--import-cache FILE``. These may be used without
++any targets.
++
+ Suppressing Individual Lines
+ ----------------------------
+ 
+diff --git a/doc/source/man/bandit.rst b/doc/source/man/bandit.rst
+index 23215f8..f5abc3f 100644
+--- a/doc/source/man/bandit.rst
++++ b/doc/source/man/bandit.rst
+@@ -11,6 +11,11 @@ bandit [-h] [-r] [-a {file,vuln}] [-n CONTEXT_LINES] [-c CONFIG_FILE]
+             [--msg-template MSG_TEMPLATE] [-o [OUTPUT_FILE]] [-v] [-d] [-q]
+             [--ignore-nosec] [-x EXCLUDED_PATHS] [-b BASELINE]
+             [--ini INI_PATH] [--exit-zero] [--version]
++            [--incremental | --no-incremental] [--cache-dir CACHE_DIR]
++            [--cache-size-limit MB] [--clear-cache] [--force-rescan]
++            [--warm-cache] [--cache-summary] [--cache-stats]
++            [--list-cached-files] [--export-cache FILE]
++            [--import-cache FILE] [--prune-cache DAYS]
+             [targets [targets ...]]
+ 
+ DESCRIPTION
+@@ -78,6 +83,28 @@ OPTIONS
+   --exit-zero           exit with 0, even with results found
+   --version             show program's version number and exit
+ 
++incremental analysis:
++  --incremental         cache scan results and skip unchanged files on later
++                        runs (disabled by default)
++  --no-incremental      disable incremental analysis
++  --cache-dir CACHE_DIR
++                        directory used to store the cache (default:
++                        .bandit_cache); created if missing
++  --cache-size-limit MB
++                        maximum cache size in megabytes, oldest entries are
++                        evicted
++  --clear-cache         remove all cache entries before doing anything else
++  --force-rescan        ignore cached results but still store new ones
++                        (requires --incremental)
++  --warm-cache          populate the cache without reporting issues (implies
++                        --incremental)
++  --cache-summary       print the number of cached files
++  --cache-stats         print cache statistics in JSON format
++  --list-cached-files   print the paths of cached files, one per line
++  --export-cache FILE   export the cache to a JSON file
++  --import-cache FILE   merge a cache previously written with --export-cache
++  --prune-cache DAYS    remove cache entries older than DAYS days
++
+ CUSTOM FORMATTING
+ -----------------
+ 
+diff --git a/tests/functional/test_incremental.py b/tests/functional/test_incremental.py
+new file mode 100644
+index 0000000..3ac50aa
+--- /dev/null
++++ b/tests/functional/test_incremental.py
+@@ -0,0 +1,194 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++import json
++import os
++import subprocess
++import sys
++
++import fixtures
++import testtools
++
++VULN = "import subprocess\nsubprocess.call('ls', shell=True)\n"
++
++
++class IncrementalCLITests(testtools.TestCase):
++    def setUp(self):
++        super().setUp()
++        self.tmp = self.useFixture(fixtures.TempDir()).path
++        self.src = os.path.join(self.tmp, "src")
++        os.mkdir(self.src)
++        self.cache_dir = os.path.join(self.tmp, "cache")
++        self.write("a.py", "import b\n" + VULN)
++        self.write("b.py", "import a\npassword = 'secret'\n")
++
++    def write(self, name, content):
++        path = os.path.join(self.src, name)
++        with open(path, "w") as f:
++            f.write(content)
++        return path
++
++    def bandit(self, *args):
++        proc = subprocess.run(
++            [sys.executable, "-m", "bandit", *args],
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            cwd=self.tmp,
++        )
++        return proc.returncode, proc.stdout.decode(), proc.stderr.decode()
++
++    def scan_json(self, *args):
++        rc, out, _ = self.bandit(
++            "-r", self.src, "-f", "json", "--cache-dir", self.cache_dir, *args
++        )
++        return rc, json.loads(out)
++
++    def test_disabled_by_default(self):
++        _, data = self.scan_json()
++        self.assertFalse(os.path.exists(self.cache_dir))
++        self.assertEqual(0, data["cache_info"]["cache_hits"])
++        self.assertEqual(2, data["metrics"]["_totals"]["cache_misses"])
++
++    def test_cache_hits_and_info(self):
++        _, first = self.scan_json("--incremental")
++        self.assertTrue(os.path.isdir(self.cache_dir))
++        info = first["cache_info"]
++        self.assertEqual(2, info["total_files"])
++        self.assertEqual(2, info["invalidation_counts"]["not_cached"])
++
++        _, second = self.scan_json("--incremental")
++        self.assertEqual(2, second["cache_info"]["cache_hits"])
++        self.assertEqual(2, second["metrics"]["_totals"]["cache_hits"])
++        self.assertEqual(0, second["metrics"]["_totals"]["cache_misses"])
++        self.assertEqual(first["results"], second["results"])
++
++        _, third = self.scan_json("--incremental", "-ll")
++        self.assertEqual(
++            2, third["cache_info"]["invalidation_counts"]["config_changed"]
++        )
++
++        _, fourth = self.scan_json("--no-incremental")
++        self.assertEqual(0, fourth["cache_info"]["cache_hits"])
++
++    def test_verbose_output(self):
++        args = ["-r", self.src, "-v", "--incremental"]
++        args += ["--cache-dir", self.cache_dir]
++        self.bandit(*args)
++        self.write("b.py", "x = 1\n")
++        _, out, _ = self.bandit(*args)
++        self.assertIn("Files cached: 1, Files scanned: 1", out)
++        self.assertIn("file_changed", out)
++
++    def test_config_file(self):
++        cfg = os.path.join(self.tmp, "bandit.yaml")
++        with open(cfg, "w") as f:
++            f.write(
++                "incremental_analysis:\n"
++                "  enabled: true\n"
++                f"  cache_directory: {self.cache_dir}\n"
++                "  cache_expiry_days: 0\n"
++            )
++        self.scan_json("-c", cfg)
++        self.assertTrue(os.path.isdir(self.cache_dir))
++        _, data = self.scan_json("-c", cfg)
++        self.assertEqual(
++            2, data["cache_info"]["invalidation_counts"]["expired"]
++        )
++
++    def test_force_rescan(self):
++        _, data = self.scan_json("--force-rescan")
++        self.assertFalse(os.path.exists(self.cache_dir))
++        _, data = self.scan_json("--incremental", "--force-rescan")
++        self.assertEqual(0, data["cache_info"]["cache_hits"])
++        _, data = self.scan_json("--incremental")
++        self.assertEqual(2, data["cache_info"]["cache_hits"])
++
++    def test_warm_cache_and_management(self):
++        rc, data = self.scan_json("--warm-cache")
++        self.assertEqual(0, rc)
++        self.assertEqual([], data["results"])
++
++        cache_args = ["--cache-dir", self.cache_dir]
++        rc, out, _ = self.bandit(*cache_args, "--cache-summary")
++        self.assertEqual(0, rc)
++        self.assertIn("Cached files: 2", out)
++
++        rc, out, _ = self.bandit(*cache_args, "--list-cached-files")
++        self.assertEqual(2, len(out.splitlines()))
++
++        rc, out, _ = self.bandit(*cache_args, "--cache-stats")
++        self.assertGreater(json.loads(out)["cache_file_size_bytes"], 0)
++
++        export = os.path.join(self.tmp, "export.json")
++        rc, _, _ = self.bandit(*cache_args, "--export-cache", export)
++        self.assertEqual(0, rc)
++        with open(export) as f:
++            self.assertIn("format_version", json.load(f))
++
++        other = ["--cache-dir", os.path.join(self.tmp, "other")]
++        rc, _, _ = self.bandit(*other, "--import-cache", export)
++        self.assertEqual(0, rc)
++        _, out, _ = self.bandit(*other, "--cache-summary")
++        self.assertIn("Cached files: 2", out)
++
++        bad = os.path.join(self.tmp, "bad.json")
++        for content in ("not json", '{"format_version": 999}'):
++            with open(bad, "w") as f:
++                f.write(content)
++            rc, _, _ = self.bandit(*other, "--import-cache", bad)
++            self.assertEqual(0, rc)
++
++        rc, _, _ = self.bandit(*cache_args, "--prune-cache", "0")
++        self.assertEqual(0, rc)
++        _, out, _ = self.bandit(*cache_args, "--cache-summary")
++        self.assertIn("Cached files: 0", out)
++
++        rc, _, _ = self.bandit(*cache_args, "--clear-cache")
++        self.assertEqual(0, rc)
++        missing = os.path.join(self.tmp, "missing")
++        rc, _, _ = self.bandit("--cache-dir", missing, "--clear-cache")
++        self.assertEqual(0, rc)
++        self.assertFalse(os.path.exists(missing))
++
++    def test_cache_commands_with_scan(self):
++        # formatters close stdout, cache info must still be printed and must
++        # not corrupt a machine readable report
++        rc, out, err = self.bandit(
++            "-r", self.src, "-f", "json", "--incremental",
++            "--cache-dir", self.cache_dir, "--cache-summary", "--cache-stats",
++            "--list-cached-files",
++        )  # fmt: skip
++        self.assertNotIn("Traceback", err)
++        self.assertEqual(2, json.loads(out)["cache_info"]["cache_misses"])
++        self.assertIn("Cached files: 2", err)
++        self.assertIn("cache_file_size_bytes", err)
++
++        rc, out, err = self.bandit(
++            "-r", self.src, "--incremental", "--cache-dir", self.cache_dir,
++            "--cache-summary",
++        )  # fmt: skip
++        self.assertNotIn("Traceback", err)
++        self.assertIn("Cached files: 2", out)
++
++    def test_metrics_cache_counts(self):
++        self.scan_json("--incremental")
++        _, data = self.scan_json("--incremental")
++        self.assertEqual(2, data["metrics"]["cache_hits"])
++        self.assertEqual(0, data["metrics"]["cache_misses"])
++
++    def test_profile_in_cache_key(self):
++        cfg = os.path.join(self.tmp, "bandit.yaml")
++
++        def write_profile(tests):
++            with open(cfg, "w") as f:
++                f.write(f"profiles:\n  p1:\n    include: [{tests}]\n")
++
++        write_profile("B602")
++        self.scan_json("--incremental", "-c", cfg, "-p", "p1")
++        _, data = self.scan_json("--incremental", "-c", cfg, "-p", "p1")
++        self.assertEqual(2, data["cache_info"]["cache_hits"])
++        write_profile("B602, B105")
++        _, data = self.scan_json("--incremental", "-c", cfg, "-p", "p1")
++        self.assertEqual(
++            2, data["cache_info"]["invalidation_counts"]["config_changed"]
++        )
++        self.assertIn("B105", [r["test_id"] for r in data["results"]])
+diff --git a/tests/unit/core/test_cache.py b/tests/unit/core/test_cache.py
+new file mode 100644
+index 0000000..d6889e2
+--- /dev/null
++++ b/tests/unit/core/test_cache.py
+@@ -0,0 +1,198 @@
++#
++# SPDX-License-Identifier: Apache-2.0
++import json
++import os
++import time
++from unittest import mock
++
++import fixtures
++import testtools
++
++from bandit.core import cache as b_cache
++from bandit.core import config
++from bandit.core import constants
++from bandit.core import manager
++
++VULN = b"import subprocess\nsubprocess.call('ls', shell=True)\n"
++
++
++class AnalysisCacheTests(testtools.TestCase):
++    def setUp(self):
++        super().setUp()
++        self.tmp = self.useFixture(fixtures.TempDir()).path
++        self.cache_dir = os.path.join(self.tmp, "cache")
++        self.files = {}
++        self.write("a.py", VULN)
++        self.write("b.py", b"import a\nx = 1\n")
++        self.write("c.py", b"import b\nimport a\n")
++
++    def write(self, name, data):
++        path = os.path.join(self.tmp, name)
++        with open(path, "wb") as f:
++            f.write(data)
++        self.files[name] = path
++        return path
++
++    def make_cache(self, config_hash="cfg", **kwargs):
++        return b_cache.AnalysisCache(
++            self.cache_dir, config_hash=config_hash, **kwargs
++        )
++
++    def run_scan(self, cache, force_rescan=False):
++        b_mgr = manager.BanditManager(
++            config.BanditConfig(),
++            "file",
++            cache=cache,
++            force_rescan=force_rescan,
++        )
++        b_mgr.discover_files([self.tmp], True)
++        b_mgr.run_tests()
++        return b_mgr
++
++    def test_unchanged_files_use_cache(self):
++        first = self.run_scan(self.make_cache())
++        self.assertEqual(0, first.cache_hits)
++        self.assertEqual(3, first.cache_misses)
++
++        second = self.run_scan(self.make_cache())
++        self.assertEqual(3, second.cache_hits)
++        self.assertEqual(0, second.cache_misses)
++        self.assertEqual(
++            [str(i) for i in first.results], [str(i) for i in second.results]
++        )
++        self.assertEqual(first.scores, second.scores)
++        totals = second.metrics.data["_totals"]
++        self.assertEqual(first.metrics.data["_totals"]["loc"], totals["loc"])
++        self.assertEqual(3, totals["cache_hits"])
++        self.assertEqual(0, totals["cache_misses"])
++
++    def test_circular_imports(self):
++        # a imports nothing local, b imports a, c imports b and a, and a/b
++        # importing each other must not matter either
++        self.write("a.py", b"import b\n" + VULN)
++        self.run_scan(self.make_cache())
++        b_mgr = self.run_scan(self.make_cache())
++        self.assertEqual(3, b_mgr.cache_hits)
++
++    def test_invalidation_reasons(self):
++        self.run_scan(self.make_cache())
++        self.write("b.py", b"x = 2\n")
++        self.write("d.py", b"y = 1\n")
++        b_mgr = self.run_scan(self.make_cache())
++        counts = b_mgr.get_cache_info()["invalidation_counts"]
++        self.assertEqual(1, counts["file_changed"])
++        self.assertEqual(1, counts["not_cached"])
++
++        b_mgr = self.run_scan(self.make_cache(config_hash="other"))
++        counts = b_mgr.get_cache_info()["invalidation_counts"]
++        self.assertEqual(4, counts["config_changed"])
++
++        b_mgr = self.run_scan(self.make_cache("other", expiry_days=0))
++        counts = b_mgr.get_cache_info()["invalidation_counts"]
++        self.assertEqual(4, counts["expired"])
++
++    def test_force_rescan_stores_results(self):
++        b_mgr = self.run_scan(self.make_cache(), force_rescan=True)
++        self.assertEqual(3, b_mgr.cache_misses)
++        self.assertEqual(3, self.make_cache().count())
++        b_mgr = self.run_scan(self.make_cache(), force_rescan=True)
++        self.assertEqual(0, b_mgr.cache_hits)
++
++    def test_corrupted_entry_discarded(self):
++        first = self.run_scan(self.make_cache())
++        cache = self.make_cache()
++        entry = cache._entry_path(self.files["a.py"])
++        with open(entry) as f:
++            data = json.load(f)
++        data["data"]["issues"] = []
++        with open(entry, "w") as f:
++            json.dump(data, f)
++
++        b_mgr = self.run_scan(cache)
++        self.assertEqual(2, b_mgr.cache_hits)
++        self.assertEqual(len(first.results), len(b_mgr.results))
++
++    def test_syntax_error_cached(self):
++        self.write("bad.py", b"def (:\n")
++        self.run_scan(self.make_cache())
++        b_mgr = self.run_scan(self.make_cache())
++        self.assertEqual(4, b_mgr.cache_hits)
++        self.assertEqual(1, len(b_mgr.skipped))
++        self.assertNotIn(self.files["bad.py"], b_mgr.files_list)
++
++    def test_export_import(self):
++        self.run_scan(self.make_cache())
++        exported = self.make_cache().export()
++        self.assertEqual(
++            b_cache.CACHE_FORMAT_VERSION, exported["format_version"]
++        )
++
++        other = b_cache.AnalysisCache(os.path.join(self.tmp, "other"))
++        self.assertEqual(3, other.import_data(exported))
++        self.assertEqual(3, other.count())
++
++        self.assertEqual(0, other.import_data({"format_version": -1}))
++        self.assertEqual(0, other.import_data(["nope"]))
++        bad = dict(exported, entries=[{"checksum": "x", "data": {}}])
++        self.assertEqual(0, other.import_data(bad))
++
++    def test_clear_prune_stats(self):
++        missing = b_cache.AnalysisCache(os.path.join(self.tmp, "missing"))
++        self.assertEqual(0, missing.clear())
++        self.assertFalse(os.path.exists(missing.cache_dir))
++
++        self.run_scan(self.make_cache())
++        cache = self.make_cache()
++        stats = cache.stats()
++        self.assertEqual(3, stats["total_entries"])
++        self.assertGreater(stats["cache_file_size_bytes"], 0)
++        self.assertEqual(3, len(cache.list_files()))
++
++        self.assertEqual(0, cache.prune(1))
++        old = time.time() - 3 * b_cache.SECONDS_PER_DAY
++        for fpath in cache._entry_files()[:1]:
++            with open(fpath) as f:
++                data = json.load(f)["data"]
++            data["timestamp"] = old
++            cache._write_entry(data)
++        self.assertEqual(1, cache.prune(2))
++        self.assertEqual(2, cache.count())
++        self.assertEqual(2, cache.clear())
++        self.assertEqual(0, cache.count())
++
++    def test_size_limit(self):
++        self.run_scan(self.make_cache(size_limit=0))
++        self.assertEqual(0, self.make_cache().count())
++
++    def test_formatters_without_cache(self):
++        from bandit.formatters import utils as format_utils
++
++        b_mgr = self.run_scan(None)
++        self.assertEqual([], format_utils.get_cache_details(b_mgr))
++        info = format_utils.get_cache_info(mock.MagicMock())
++        self.assertEqual(0, info["cache_hits"])
++        self.assertFalse(info["enabled"])
++
++    def test_issue_round_trip(self):
++        b_mgr = self.run_scan(None)
++        iss = b_mgr.results[0]
++        restored = b_cache.deserialize_issue(b_cache.serialize_issue(iss))
++        restored.fname = iss.fname
++        self.assertEqual(iss, restored)
++        self.assertEqual(iss.as_dict(), restored.as_dict())
++        self.assertIn(iss.severity, constants.RANKING)
++
++    def test_structurally_invalid_entry_discarded(self):
++        self.run_scan(self.make_cache())
++        cache = self.make_cache()
++        fpath = cache._entry_path(self.files["a.py"])
++        with open(fpath) as f:
++            data = json.load(f)["data"]
++        data["issues"][0]["issue_severity"] = "BOGUS"
++        data["metrics"]["loc"] = "many"
++        # a matching checksum alone is not enough
++        cache._write_entry(data)
++
++        b_mgr = self.run_scan(cache)
++        self.assertEqual(2, b_mgr.cache_hits)
++        self.assertEqual(1, b_mgr.cache_misses)

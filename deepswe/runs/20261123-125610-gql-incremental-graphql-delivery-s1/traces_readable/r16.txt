@@ -1,0 +1,168 @@
+TOOL CALL [Bash]: {"command": "git status --short; git diff --stat; git log --oneline -1"} 
+
+TOOL RESULT: 99202ce Fix a race in the tests checking that payloads are received early 
+
+TOOL CALL [Bash]: {"command": "cat > /tmp/explicit_end.py <<'EOF'\nimport asyncio\nfrom gql import Client, gql\nfrom gql.transport.common.multipart import iter_incremental_results\n\nasync def chunks(data):\n    yield data\n\nasync def main():\n    body = (b'--graphql\\r\\ncontent-type: application/json\\r\\n\\r\\n{\"data\":{\"a\":1},\"hasNext\":true}\\r\\n'\n            b'--graphql\\r\\ncontent-type: application/json\\r\\n\\r\\n{\"incremental\":[],\"hasNext\":true}\\r\\n--graphql--\\r\\n')\n    results = []\n    try:\n        async for r in iter_incremental_results(chunks(body), \"multipart/mixed; boundary=graphql\"):\n            results.append(r)\n        print(\"ended normally with\", len(results), \"results\")\n    except Exception as e:\n        print(f\"{type(e).__name__} after {len(results)} results: {e}\")\nasyncio.run(main())\nEOF\npython /tmp/explicit_end.py"} 
+
+TOOL RESULT: TransportProtocolError after 2 results: The multipart response ended before the last payload was received (the last payload received had hasNext: true) 
+
+TOOL CALL [Bash]: {"command": "sed -n '/^async def iter_incremental_results/,$p' gql/transport/common/multipart.py | sed -n 20,70p"} 
+
+TOOL RESULT:             f"Missing boundary in content-type: {content_type}"
+        )
+
+    parser = MultipartStreamParser(boundary)
+
+    # Last payload received, to detect an incomplete response
+    last_result: Optional[ExecutionPatchResult] = None
+
+    async for chunk in chunks:
+        for headers, body in parser.feed(chunk):
+            result = parse_incremental_part(headers, body, json_deserialize)
+
+            if result is not None:
+                last_result = result
+                yield result
+
+                if result.is_final:
+                    return
+
+        if parser.finished:
+            break
+
+    for headers, body in parser.close():
+        result = parse_incremental_part(headers, body, json_deserialize)
+
+        if result is not None:
+            last_result = result
+            yield result
+
+    if last_result is None:
+        raise TransportProtocolError(
+            "The server returned a multipart response without any payload"
+        )
+
+    if last_result.has_next:
+        raise TransportProtocolError(
+            "The multipart response ended before the last payload was received "
+            "(the last payload received had hasNext: true)"
+        ) 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/transport/common/multipart.py'\ns=open(p).read()\nold='''        if parser.finished:\n            break\n\n    for headers, body in parser.close():\n        result = parse_incremental_part(headers, body, json_deserialize)\n\n        if result is not None:\n            last_result = result\n            yield result\n\n    if last_result is None:\n        raise TransportProtocolError(\n            \"The server returned a multipart response without any payload\"\n        )\n\n    if last_result.has_next:\n        raise TransportProtocolError(\n            \"The multipart response ended before the last payload was received \"\n            \"(the last payload received had hasNext: true)\"\n        )\n'''\nnew='''        if parser.finished:\n            break\n\n    # True if the server ended the response explicitly with a closing delimiter\n    closing_delimiter_received = parser.finished\n\n    for headers, body in parser.close():\n        result = parse_incremental_part(headers, body, json_deserialize)\n\n        if result is not None:\n            last_result = result\n            yield result\n\n    if last_result is None:\n        raise TransportProtocolError(\n            \"The server returned a multipart response without any payload\"\n        )\n\n    if last_result.has_next:\n        if not closing_delimiter_received:\n            # The response was truncated\n            raise TransportProtocolError(\n                \"The multipart response ended before the last payload was \"\n                \"received (the last payload received had hasNext: true)\"\n            )\n\n        # The server ended the response explicitly: accepted\n        log.warning(\n            \"The server ended the multipart response \"\n            \"but the last payload received had hasNext: true\"\n        )\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\n\np='/app/gql/transport/common/base.py'\ns=open(p).read()\nold='''                    if incomplete:\n                        raise TransportProtocolError(\n                            \"The server completed the operation before sending \"\n                            \"the last payload (the last payload had hasNext: true)\"\n                        )\n\n                    break\n'''\nnew='''                    if incomplete:\n                        # The server ended the operation explicitly: accepted\n                        log.warning(\n                            \"The server completed the operation \"\n                            \"but the last payload received had hasNext: true\"\n                        )\n\n                    break\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython /tmp/explicit_end.py; grep -n \"TransportProtocolError\" gql/transport/common/base.py | head -3"} 
+
+TOOL RESULT: The server ended the multipart response but the last payload received had hasNext: true
+ended normally with 2 results
+17:    TransportProtocolError,
+153:        # Can raise TransportConnectionFailed or TransportProtocolError
+216:                except (TransportConnectionFailed, TransportProtocolError) as e: 
+
+TOOL CALL [Bash]: {"command": "grep -n \"async def test_http_incremental_incomplete_response\" -B16 tests/test_incremental_transports.py | head -20; grep -n \"def test_graphqlws_incremental_completed_before_last_payload\\|def test_websocket_apollo_incremental_completed_before_last_payload\" tests/test_incremental_transports.py"} 
+
+TOOL RESULT: 949-
+950-
+951-@pytest.mark.asyncio
+952-@pytest.mark.parametrize("transport_name", http_transport_names)
+953-@pytest.mark.parametrize(
+954-    "parts",
+955-    [
+956-        # Closing delimiter after a payload with hasNext: true
+957-        create_multipart_body(payloads[:2]),
+958-        # End of the body without closing delimiter
+959-        create_multipart_body(payloads[:2])[:-1],
+960-        # No payload
+961-        create_multipart_body([]),
+962-        create_multipart_body(["{}"]),
+963-    ],
+964-)
+965:async def test_http_incremental_incomplete_response(
+1106:async def test_graphqlws_incremental_completed_before_last_payload(
+1136:async def test_websocket_apollo_incremental_completed_before_last_payload( 
+
+TOOL CALL [Bash]: {"command": "sed -n 1095,1160p tests/test_incremental_transports.py"} 
+
+TOOL RESULT:     with pytest.raises(TransportConnectionFailed):
+        await asyncio.wait_for(task, TIMEOUT)
+
+
+@pytest.mark.websockets
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "graphqlws_server",
+    [ws_incremental_handler("graphql-ws", answers=payloads[:2])],
+    indirect=True,
+)
+async def test_graphqlws_incremental_completed_before_last_payload(
+    client_and_graphqlws_server,
+):
+    session, _ = client_and_graphqlws_server
+
+    results = []
+
+    with pytest.raises(TransportProtocolError, match="hasNext"):
+        async for result in session.execute_incremental(gql(query_str)):
+            results.append(result)
+
+    assert len(results) == 2
+
+    # The session is still usable: the same error for the next query
+    with pytest.raises(TransportProtocolError, match="hasNext"):
+        await asyncio.wait_for(
+            collect(session.execute_incremental(gql(query_str))), TIMEOUT
+        )
+
+
+@pytest.mark.websockets
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [
+        ws_incremental_handler("apollo", answers=payloads[:2]),
+        ws_incremental_handler("apollo", answers=[]),
+    ],
+    indirect=True,
+)
+async def test_websocket_apollo_incremental_completed_before_last_payload(
+    client_and_server,
+):
+    from gql.transport.exceptions import TransportQueryError
+
+    session, _ = client_and_server
+
+    # TransportProtocolError if some payloads were received,
+    # TransportQueryError (like for execute) if no payload was received
+    with pytest.raises((Tr... [492 more chars] 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/tests/test_incremental_transports.py'\ns=open(p).read()\n\n# HTTP: split explicit end (accepted) from truncation (error)\nold='''@pytest.mark.asyncio\n@pytest.mark.parametrize(\"transport_name\", http_transport_names)\n@pytest.mark.parametrize(\n    \"parts\",\n    [\n        # Closing delimiter after a payload with hasNext: true\n        create_multipart_body(payloads[:2]),\n        # End of the body without closing delimiter\n        create_multipart_body(payloads[:2])[:-1],\n        # No payload\n        create_multipart_body([]),\n        create_multipart_body([\"{}\"]),\n    ],\n)\nasync def test_http_incremental_incomplete_response('''\nnew='''@pytest.mark.asyncio\n@pytest.mark.parametrize(\"transport_name\", http_transport_names)\nasync def test_http_incremental_closing_delimiter_before_last_payload(\n    incremental_server, transport_name, caplog\n):\n    \"\"\"The server ends the response explicitly with a closing delimiter\n    although the last payload had hasNext: true: accepted with a warning.\"\"\"\n\n    server = await incremental_server(create_multipart_body(payloads[:2]))\n    transport = http_transport(transport_name, server.make_url(\"/\"))\n\n    async with Client(transport=transport) as session:\n        results = [r async for r in session.execute_incremental(gql(query_str))]\n\n    assert [r.data for r in results] == expected_data[:2]\n    assert results[-1].has_next is True\n    assert \"hasNext: true\" in caplog.text\n\n\n@pytest.mark.asyncio\n@pytest.mark.parametrize(\"transport_name\", http_transport_names)\n@pytest.mark.parametrize(\n    \"parts\",\n    [\n        # End of the body without closing delimiter (truncated response)\n        create_multipart_body(payloads[:2])[:-1],\n        # No payload\n        create_multipart_body([]),\n        create_multipart_body([\"{}\"]),\n    ],\n)\nasync def test_http_incremental_incomplete_response('''\nassert old in s; s=s.replace(old,new)\n\nold='''async def test_graphqlws_incremental_completed_before_last_payload(\n    client_and_graphqlws_server,\n):\n    session, _ = client_and_graphqlws_server\n\n    results = []\n\n    with pytest.raises(TransportProtocolError, match=\"hasNext\"):\n        async for result in session.execute_incremental(gql(query_str)):\n            results.append(result)\n\n    assert len(results) == 2\n\n    # The session is still usable: the same error for the next query\n    with pytest.raises(TransportProtocolError, match=\"hasNext\"):\n        await asyncio.wait_for(\n            collect(session.execute_incremental(gql(query_str))), TIMEOUT\n        )\n'''\nnew='''async def test_graphqlws_incremental_completed_before_last_payload(\n    client_and_graphqlws_server, caplog\n):\n    \"\"\"The server completes the operation explicitly although the last payload\n    had hasNext: true: accepted with a warning.\"\"\"\n\n    session, _ = client_and_graphqlws_server\n\n    for _ in range(2):\n        results = await asyn... [1883 more chars] 
+
+TOOL RESULT: 54 passed in 3.11s 
+
+ASSISTANT: All 54 pass. The usage docs and the `execute_incremental` docstring describe the old strict behaviour, so I'll update both: 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/docs/usage/incremental_delivery.rst'\ns=open(p).read()\nold='''- :code:`TransportProtocolError` for an invalid response, or a response which\n  ended before the last payload (the last payload received had\n  :code:`hasNext: true`)\n'''\nnew='''- :code:`TransportProtocolError` for an invalid response, or an HTTP response\n  which was truncated (it ended without its closing delimiter while the last\n  payload received had :code:`hasNext: true`).\n  If the server ends the response explicitly (closing delimiter of the\n  multipart response, or :code:`complete` message on websockets) while the\n  last payload had :code:`hasNext: true`, the iteration ends normally and a\n  warning is logged.\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\n\np='/app/gql/client.py'\ns=open(p).read()\nold='''        The ``has_next`` attribute is False for the last payload.\n'''\nnew='''        The ``has_next`` attribute is False for the last payload (unless the\n        server ends the response explicitly before sending a payload with\n        hasNext false: the iteration then ends normally and a warning is logged).\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython /tmp/lint.py gql/client.py gql/transport/common/multipart.py gql/transport/common/base.py; python /tmp/joincheck.py gql/client.py gql/transport/common/multipart.py gql/transport/common/base.py; timeout 580 python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E \"^(FAILED|ERROR)|passed|failed\" | tail -3", "timeout": 600000} 
+
+TOOL RESULT: 991 passed, 30 skipped in 21.76s 
+
+ASSISTANT: 991 passed, 30 skipped. The count went down by one because two strict WebSocket tests were consolidated into one. Committing: 
+
+TOOL CALL [Bash]: {"command": "git add -A && git commit -q -F - <<'EOF'\nAccept an explicit end of the response before hasNext false\n\nA server ending the response explicitly (closing delimiter of the\nmultipart response, or complete message on websockets) while the last\npayload received had hasNext: true was reported as a\nTransportProtocolError. This is an explicit end of the operation by the\nserver, not an incomplete response, and raising prevented getting the\nresults (for example with a last payload with an empty incremental list\nand hasNext: true, which must still yield a result).\n\nThe iteration now ends normally in that case, with a warning logged.\nA TransportProtocolError is still raised for an HTTP response which is\ntruncated (ended without closing delimiter while the last payload had\nhasNext: true) or without any payload, and a TransportQueryError for a\nwebsockets operation completed without any payload (like for execute).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -2; git status --short"} 
+
+TOOL RESULT: 2d91528 Accept an explicit end of the response before hasNext false
+99202ce Fix a race in the tests checking that payloads are received early 
+
+ASSISTANT: I loosened a rule I'd made too strict in round 12. When the server deliberately ends a response early, gql now accepts it instead of raising an error. It's committed as `2d91528` on `feature/defer-stream`, and the full suite passes (991 passed, 30 skipped). The count is one lower than before because I merged two WebSocket tests into one.
+
+**The problem:** in round 12 I made `execute_incremental` raise whenever a response ended while the last payload still said `hasNext: true`. That treated two different situations as the same error:
+- **The server ends the operation on purpose**, with the closing `--graphql--` marker over HTTP or a `complete` message over WebSocket. This is a deliberate signal, and many servers and hand-written test servers send it without a final `{"hasNext": false}`. Raising there threw away results the spec says must be delivered. For example, the spec says a last payload of `{"incremental": [], "hasNext": true}` must still yield a result, but anyone collecting results got an exception instead.
+- **The response is actually cut off**: the HTTP body ends with no closing marker, or the connection drops. That one really is an error.
+
+**Now:**
+- **Deliberate end:** iteration finishes normally and a warning is logged.
+- **Cut-off HTTP response, or one with no payload at all:** still raises `TransportProtocolError`.
+- **WebSocket operation completed without any payload:** raises `TransportQueryError`, the same as `execute()`.
+
+The tests, the usage docs and the `execute_incremental` docstring are updated to match.
+
+This is round fifteen, and recent rounds have mostly been refining edge cases. The remaining open questions are interpretations of the spec that only you can settle. They're the four I listed last time: how streamed items are inserted, what happens to data under a `null` parent, the exact `Accept` header, and whether `errors` is per payload. If you tell me what you're seeing — a failing test, an error message, or the behaviour you expected — I can fix that directly. 
+
+== RESULT: cost_usd=37.2340568 turns=10 subtype=success
+

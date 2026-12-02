@@ -1,0 +1,3064 @@
+diff --git a/core/engine/src/builtins/async_generator/mod.rs b/core/engine/src/builtins/async_generator/mod.rs
+index 7569b712..b7a9a03e 100644
+--- a/core/engine/src/builtins/async_generator/mod.rs
++++ b/core/engine/src/builtins/async_generator/mod.rs
+@@ -476,7 +476,13 @@ impl AsyncGenerator {
+         generator.borrow_mut().data_mut().context = Some(generator_context);
+ 
+         // 8. Assert: result is never an abrupt completion.
+-        assert!(!result.is_throw_completion());
++        //
++        // The only exception are uncatchable errors (e.g. the evaluation was cancelled), which
++        // skip the handlers of the generator body.
++        if let CompletionRecord::Throw(err) = result {
++            debug_assert!(!err.is_catchable());
++            return Self::abort(generator, err, context);
++        }
+ 
+         // 9. Assert: When we return here, genContext has already been removed from the execution context stack and
+         //    callerContext is the currently running execution context.
+@@ -484,6 +490,45 @@ impl AsyncGenerator {
+         Ok(())
+     }
+ 
++    /// Aborts the execution of `generator` after its body was stopped by an uncatchable error.
++    ///
++    /// If the body was stopped by a cancellation checkpoint, the generator is completed: the
++    /// pending request is rejected with the cancellation reason, and the remaining requests are
++    /// settled as if the generator had completed. Other uncatchable errors are propagated.
++    pub(crate) fn abort(
++        generator: &JsObject<AsyncGenerator>,
++        err: JsError,
++        context: &mut Context,
++    ) -> JsResult<()> {
++        let err = context.cancellation_into_reason(err);
++        if !err.is_catchable() {
++            return Err(err);
++        }
++
++        {
++            let mut generator = generator.borrow_mut();
++            let generator = generator.data_mut();
++            generator.state = AsyncGeneratorState::Completed;
++            generator.context = None;
++        }
++
++        let mut completion = Err(err);
++        while !generator.borrow().data().queue.is_empty() {
++            context.without_evaluation(|context| {
++                Self::complete_step(generator, completion, true, None, context)
++            })?;
++            completion = match generator.borrow().data().queue.front() {
++                Some(next) => match &next.completion {
++                    CompletionRecord::Throw(err) => Err(err.clone()),
++                    CompletionRecord::Return(value) => Ok(value.clone()),
++                    CompletionRecord::Normal(_) => Ok(JsValue::undefined()),
++                },
++                None => break,
++            };
++        }
++        Ok(())
++    }
++
+     /// `AsyncGeneratorAwaitReturn ( generator )`
+     ///
+     /// More information:
+@@ -599,13 +644,17 @@ impl AsyncGenerator {
+         .build();
+ 
+         // 15. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+-        Promise::perform_promise_then(
+-            &promise,
+-            Some(on_fulfilled),
+-            Some(on_rejected),
+-            None,
+-            context,
+-        );
++        // These reactions settle the generator's requests, so they must run even if the
++        // current evaluation gets cancelled.
++        context.observing(|context| {
++            Promise::perform_promise_then(
++                &promise,
++                Some(on_fulfilled),
++                Some(on_rejected),
++                None,
++                context,
++            );
++        });
+ 
+         // 16. Return unused.
+         Ok(())
+diff --git a/core/engine/src/builtins/iterable/async_from_sync_iterator.rs b/core/engine/src/builtins/iterable/async_from_sync_iterator.rs
+index 56b198e8..76d8d33d 100644
+--- a/core/engine/src/builtins/iterable/async_from_sync_iterator.rs
++++ b/core/engine/src/builtins/iterable/async_from_sync_iterator.rs
+@@ -411,13 +411,17 @@ impl AsyncFromSyncIterator {
+         };
+ 
+         // 14. Perform PerformPromiseThen(valueWrapper, onFulfilled, undefined, promiseCapability).
+-        Promise::perform_promise_then(
+-            &value_wrapper,
+-            Some(on_fulfilled),
+-            on_rejected,
+-            Some(promise_capability.clone()),
+-            context,
+-        );
++        // These reactions settle `promiseCapability`, so they must run even if the current
++        // evaluation gets cancelled.
++        context.observing(|context| {
++            Promise::perform_promise_then(
++                &value_wrapper,
++                Some(on_fulfilled),
++                on_rejected,
++                Some(promise_capability.clone()),
++                context,
++            );
++        });
+ 
+         // 15. Return promiseCapability.[[Promise]].
+         Ok(promise_capability.promise().clone().into())
+diff --git a/core/engine/src/builtins/promise/mod.rs b/core/engine/src/builtins/promise/mod.rs
+index e8d09fc3..a58f10a4 100644
+--- a/core/engine/src/builtins/promise/mod.rs
++++ b/core/engine/src/builtins/promise/mod.rs
+@@ -14,7 +14,10 @@ use crate::property::PropertyKey;
+ use crate::{
+     Context, JsArgs, JsError, JsExpect, JsResult, JsString,
+     builtins::{Array, BuiltInObject},
+-    context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
++    context::{
++        EvaluationHandle,
++        intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
++    },
+     error::JsNativeError,
+     job::{JobCallback, PromiseJob},
+     js_string,
+@@ -206,6 +209,14 @@ pub(crate) struct ReactionRecord {
+ 
+     /// The `[[Handler]]` field.
+     handler: Option<JobCallback>,
++
++    /// The evaluation handle that was running when the reaction was registered.
++    ///
++    /// The reaction job belongs to the code that registered the reaction (like the incumbent
++    /// captured by `HostMakeJobCallback`), so it gets associated with this handle, and not with
++    /// the one running when the promise settles. If there is none, the job is not associated
++    /// with any handle.
++    evaluation: Option<EvaluationHandle>,
+ }
+ 
+ /// The `[[Type]]` field values of a `PromiseReaction` record.
+@@ -2208,6 +2219,7 @@ impl Promise {
+             promise_capability: result_capability.clone(),
+             reaction_type: ReactionType::Fulfill,
+             handler: on_fulfilled_job_callback,
++            evaluation: context.evaluation.clone(),
+         };
+ 
+         // 8. Let rejectReaction be the PromiseReaction { [[Capability]]: resultCapability, [[Type]]: Reject, [[Handler]]: onRejectedJobCallback }.
+@@ -2215,6 +2227,7 @@ impl Promise {
+             promise_capability: result_capability,
+             reaction_type: ReactionType::Reject,
+             handler: on_rejected_job_callback,
++            evaluation: context.evaluation.clone(),
+         };
+ 
+         let (state, handled) = {
+@@ -2239,13 +2252,12 @@ impl Promise {
+             //   a. Let value be promise.[[PromiseResult]].
+             PromiseState::Fulfilled(ref value) => {
+                 //   b. Let fulfillJob be NewPromiseReactionJob(fulfillReaction, value).
++                let evaluation = fulfill_reaction.evaluation.clone();
+                 let fulfill_job =
+                     new_promise_reaction_job(fulfill_reaction, value.clone(), context);
+ 
+                 //   c. Perform HostEnqueuePromiseJob(fulfillJob.[[Job]], fulfillJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(fulfill_job.into(), context);
++                context.enqueue_job_with_optional_evaluation(fulfill_job.into(), evaluation);
+             }
+ 
+             // 11. Else,
+@@ -2262,12 +2274,11 @@ impl Promise {
+                 }
+ 
+                 //   d. Let rejectJob be NewPromiseReactionJob(rejectReaction, reason).
++                let evaluation = reject_reaction.evaluation.clone();
+                 let reject_job = new_promise_reaction_job(reject_reaction, reason.clone(), context);
+ 
+                 //   e. Perform HostEnqueuePromiseJob(rejectJob.[[Job]], rejectJob.[[Realm]]).
+-                context
+-                    .job_executor()
+-                    .enqueue_job(reject_job.into(), context);
++                context.enqueue_job_with_optional_evaluation(reject_job.into(), evaluation);
+             }
+         }
+ 
+@@ -2337,10 +2348,11 @@ impl Promise {
+             // 1. For each element reaction of reactions, do
+             for reaction in reactions {
+                 // a. Let job be NewPromiseReactionJob(reaction, argument).
++                let evaluation = reaction.evaluation.clone();
+                 let job = new_promise_reaction_job(reaction, argument.clone(), context);
+ 
+                 // b. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
+-                context.job_executor().enqueue_job(job.into(), context);
++                context.enqueue_job_with_optional_evaluation(job.into(), evaluation);
+             }
+             // 2. Return unused.
+         }
+@@ -2529,7 +2541,7 @@ impl Promise {
+                     );
+ 
+                     // 15. Perform HostEnqueuePromiseJob(job.[[Job]], job.[[Realm]]).
+-                    context.job_executor().enqueue_job(job.into(), context);
++                    context.enqueue_job(job.into());
+ 
+                     // 16. Return undefined.
+                     Ok(JsValue::undefined())
+diff --git a/core/engine/src/context/evaluation.rs b/core/engine/src/context/evaluation.rs
+new file mode 100644
+index 00000000..03b7cef3
+--- /dev/null
++++ b/core/engine/src/context/evaluation.rs
+@@ -0,0 +1,508 @@
++//! Cooperative cancellation of evaluations.
++//!
++//! An [`EvaluationHandle`] represents a cancellable unit of work in a [`Context`]. Handles form
++//! a tree: cancelling a handle also cancels all of its descendants, but cancelling a child never
++//! affects its parent.
++//!
++//! The engine checks for cancellation at a number of checkpoints:
++//!
++//! - Before starting an evaluation (scripts, modules and module phases).
++//! - Before executing each VM instruction of code running under a handle.
++//! - Before starting each job associated with a handle.
++//!
++//! Cancelling an evaluation never discards the [`Context`]; it can be reused afterwards.
++
++use std::{borrow::Borrow, cell::Cell};
++
++use boa_gc::{Finalize, Gc, GcRefCell, Trace};
++use boa_macros::JsData;
++
++use crate::{
++    Context, JsError, JsObject, JsResult, JsValue,
++    builtins::{
++        error::{Error, ErrorKind},
++        generator::GeneratorContext,
++        promise::{PromiseState, ResolvingFunctions},
++    },
++    error::EngineError,
++    js_string,
++    object::builtins::JsPromise,
++    property::PropertyDescriptor,
++};
++
++#[derive(Debug, Trace, Finalize)]
++struct EvaluationState {
++    parent: Option<Gc<EvaluationState>>,
++    #[unsafe_ignore_trace]
++    cancelled: Cell<bool>,
++    /// The cancellation reason. `None` while cancelled means that the default reason
++    /// has not been materialized yet.
++    reason: GcRefCell<Option<JsValue>>,
++}
++
++impl EvaluationState {
++    /// Returns the nearest cancelled state in the lineage of `this` (including itself).
++    fn cancelled_ancestor(this: &Gc<Self>) -> Option<Gc<Self>> {
++        let mut current = Some(this);
++        while let Some(state) = current {
++            if state.cancelled.get() {
++                return Some(state.clone());
++            }
++            current = state.parent.as_ref();
++        }
++        None
++    }
++}
++
++/// A handle used to cancel an evaluation, and every evaluation nested within it.
++///
++/// Clones of a handle share the same cancellation state.
++///
++/// # Examples
++///
++/// ```
++/// use boa_engine::{Context, Source};
++///
++/// let context = &mut Context::default();
++/// let parent = context.new_evaluation_handle();
++/// let child = parent.child();
++///
++/// assert!(parent.cancel());
++/// assert!(child.is_cancelled());
++///
++/// assert!(
++///     context
++///         .eval_with_evaluation(Source::from_bytes("1 + 1"), &child)
++///         .is_err()
++/// );
++/// ```
++#[derive(Debug, Clone, Trace, Finalize, JsData)]
++pub struct EvaluationHandle {
++    inner: Gc<EvaluationState>,
++    /// Whether jobs associated with this view of the handle are skipped when the handle
++    /// is cancelled.
++    ///
++    /// Engine-internal continuations (e.g. resuming an async function after an `await`) are
++    /// associated with a non-skippable view, so they still run after a cancellation: the
++    /// cancellation checkpoints then stop the user code, and the continuation settles the
++    /// corresponding promises with the cancellation reason instead of leaving them pending.
++    #[unsafe_ignore_trace]
++    skippable: bool,
++}
++
++impl EvaluationHandle {
++    fn with_parent(parent: Option<Gc<EvaluationState>>) -> Self {
++        Self {
++            inner: Gc::new(EvaluationState {
++                parent,
++                cancelled: Cell::new(false),
++                reason: GcRefCell::new(None),
++            }),
++            skippable: true,
++        }
++    }
++
++    /// Gets a view of this handle whose associated jobs are not skipped on cancellation.
++    pub(crate) fn observer(&self) -> Self {
++        Self {
++            inner: self.inner.clone(),
++            skippable: false,
++        }
++    }
++
++    /// Gets the regular view of this handle, whose associated jobs are skipped on cancellation.
++    pub(crate) fn skippable(&self) -> Self {
++        Self {
++            inner: self.inner.clone(),
++            skippable: true,
++        }
++    }
++
++    /// Returns `true` if a job associated with this handle must be skipped.
++    pub(crate) fn skips_jobs(&self) -> bool {
++        self.skippable && self.is_cancelled()
++    }
++
++    pub(crate) fn new_root() -> Self {
++        Self::with_parent(None)
++    }
++
++    /// Creates a new child handle, which will be cancelled whenever this handle is cancelled.
++    #[must_use]
++    pub fn child(&self) -> Self {
++        Self::with_parent(Some(self.inner.clone()))
++    }
++
++    /// Cancels this handle and all its descendants, using an `AbortError` as the reason.
++    ///
++    /// Returns `true` if this call performed the first effective cancellation of this handle.
++    #[allow(clippy::must_use_candidate)]
++    pub fn cancel(&self) -> bool {
++        self.cancel_inner(None)
++    }
++
++    /// Cancels this handle and all its descendants, using `reason` as the cancellation reason.
++    ///
++    /// Returns `true` if this call performed the first effective cancellation of this handle.
++    pub fn cancel_with_reason<V: Into<JsValue>>(&self, reason: V) -> bool {
++        self.cancel_inner(Some(reason.into()))
++    }
++
++    fn cancel_inner(&self, reason: Option<JsValue>) -> bool {
++        if self.is_cancelled() {
++            return false;
++        }
++        *self.inner.reason.borrow_mut() = reason;
++        self.inner.cancelled.set(true);
++        true
++    }
++
++    /// Returns `true` if this handle, or any of its ancestors, has been cancelled.
++    #[must_use]
++    pub fn is_cancelled(&self) -> bool {
++        let mut current = Some(&self.inner);
++        while let Some(state) = current {
++            if state.cancelled.get() {
++                return true;
++            }
++            current = state.parent.as_ref();
++        }
++        false
++    }
++
++    /// Gets the reason of the cancellation, or `None` if this handle is not cancelled.
++    ///
++    /// If this handle was cancelled through one of its ancestors, the reason of the
++    /// nearest cancelled ancestor is returned.
++    #[must_use]
++    pub fn cancellation_reason(&self, context: &Context) -> Option<JsValue> {
++        let state = EvaluationState::cancelled_ancestor(&self.inner)?;
++        if let Some(reason) = state.reason.borrow().clone() {
++            return Some(reason);
++        }
++        let reason = abort_error(context);
++        *state.reason.borrow_mut() = Some(reason.clone());
++        Some(reason)
++    }
++
++    /// Returns `true` if both handles share the same cancellation state.
++    #[must_use]
++    pub fn ptr_eq(&self, other: &Self) -> bool {
++        Gc::ptr_eq(&self.inner, &other.inner)
++    }
++
++    /// Gets the cancellation reason as a [`JsError`].
++    pub(crate) fn cancellation_error(&self, context: &Context) -> JsError {
++        self.cancellation_reason(context)
++            .map_or_else(|| EngineError::Cancelled.into(), JsError::from_opaque)
++    }
++
++    /// Returns an error if this handle is cancelled.
++    pub(crate) fn check(&self, context: &mut Context) -> JsResult<()> {
++        if self.is_cancelled() {
++            return Err(self.cancellation_error(context));
++        }
++        Ok(())
++    }
++
++    /// Creates a promise rejected with the cancellation reason of this handle.
++    pub(crate) fn rejected_promise(&self, context: &mut Context) -> JsPromise {
++        let reason = self.cancellation_reason(context).unwrap_or_default();
++        let (promise, functions) = JsPromise::new_pending(context);
++        functions
++            .reject
++            .call(&JsValue::undefined(), &[reason], context)
++            .expect("rejecting a new promise cannot fail");
++        promise
++    }
++
++    /// Maps the errors produced by cancellation checkpoints into the cancellation reason.
++    pub(crate) fn map_error(&self, err: JsError, context: &Context) -> JsError {
++        if self.is_cancelled() && is_cancellation(&err) {
++            return self.cancellation_error(context);
++        }
++        err
++    }
++}
++
++/// Returns `true` if `err` was produced by a cancellation checkpoint.
++pub(crate) fn is_cancellation(err: &JsError) -> bool {
++    matches!(err.as_engine(), Some(EngineError::Cancelled))
++}
++
++/// Creates the default cancellation reason.
++///
++/// This is an `Error` instance whose `name` is `AbortError`.
++fn abort_error(context: &Context) -> JsValue {
++    let error = JsObject::from_proto_and_data_with_shared_shape(
++        context.root_shape(),
++        context.intrinsics().constructors().error().prototype(),
++        Error::new(ErrorKind::Error),
++    )
++    .upcast();
++    for (key, value) in [
++        (
++            js_string!("message"),
++            js_string!("AbortError: the evaluation was cancelled"),
++        ),
++        (js_string!("name"), js_string!("AbortError")),
++    ] {
++        error.insert_property(
++            key,
++            PropertyDescriptor::builder()
++                .value(value)
++                .writable(true)
++                .enumerable(false)
++                .configurable(true),
++        );
++    }
++    error.into()
++}
++
++/// An async context suspended on an `await` while running under an evaluation handle.
++pub(crate) struct SuspendedAwait {
++    handle: EvaluationHandle,
++    captures: Gc<Cell<Option<GeneratorContext>>>,
++    resume: JsObject,
++}
++
++impl std::fmt::Debug for SuspendedAwait {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("SuspendedAwait")
++            .field("handle", &self.handle)
++            .finish_non_exhaustive()
++    }
++}
++
++impl SuspendedAwait {
++    /// Returns `true` if the async context hasn't been resumed yet.
++    fn is_suspended(&self) -> bool {
++        let generator = self.captures.take();
++        let suspended = generator.is_some();
++        self.captures.set(generator);
++        suspended
++    }
++}
++
++/// A promise that must be rejected when its associated handle gets cancelled.
++#[derive(Debug)]
++pub(crate) struct CancellationListener {
++    handle: EvaluationHandle,
++    promise: JsPromise,
++    functions: ResolvingFunctions,
++}
++
++impl Context {
++    /// Creates a new root [`EvaluationHandle`].
++    #[must_use]
++    pub fn new_evaluation_handle(&self) -> EvaluationHandle {
++        EvaluationHandle::new_root()
++    }
++
++    /// Creates a new [`EvaluationHandle`] that is a child of `parent`.
++    #[must_use]
++    ///
++    /// `parent` can be passed either by reference or by value.
++    pub fn new_child_evaluation_handle<P: Borrow<EvaluationHandle>>(
++        &self,
++        parent: P,
++    ) -> EvaluationHandle {
++        parent.borrow().child()
++    }
++
++    /// Gets the evaluation handle of the code that is currently running, if any.
++    #[must_use]
++    pub fn current_evaluation_handle(&self) -> Option<&EvaluationHandle> {
++        self.evaluation.as_ref()
++    }
++
++    /// Sets the current evaluation handle, returning the previous one.
++    pub(crate) fn swap_evaluation(
++        &mut self,
++        handle: Option<EvaluationHandle>,
++    ) -> Option<EvaluationHandle> {
++        std::mem::replace(&mut self.evaluation, handle)
++    }
++
++    /// Runs `f` with `handle` as the current evaluation handle.
++    pub(crate) fn with_evaluation<R>(
++        &mut self,
++        handle: &EvaluationHandle,
++        f: impl FnOnce(&mut Self) -> R,
++    ) -> R {
++        let previous = self.swap_evaluation(Some(handle.clone()));
++        let result = f(self);
++        self.swap_evaluation(previous);
++        result
++    }
++
++    /// Converts an error produced by a cancellation checkpoint into the cancellation reason of
++    /// the running evaluation handle. Other errors are returned unchanged.
++    pub(crate) fn cancellation_into_reason(&self, err: JsError) -> JsError {
++        match &self.evaluation {
++            Some(handle) => handle.map_error(err, self),
++            None => err,
++        }
++    }
++
++    /// Runs `f` under a non-skippable view of the current evaluation handle, if any.
++    ///
++    /// Promise reactions registered inside `f` are engine-internal continuations which must
++    /// run even if the handle gets cancelled, in order to settle their promises.
++    pub(crate) fn observing<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
++        match self.evaluation.as_ref().map(EvaluationHandle::observer) {
++            Some(observer) => self.with_evaluation(&observer, f),
++            None => f(self),
++        }
++    }
++
++    /// Runs `f` without any current evaluation handle.
++    ///
++    /// Used when settling promises on behalf of a cancelled evaluation, so that reactions
++    /// registered by unrelated code don't get associated with the cancelled handle.
++    pub(crate) fn without_evaluation<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
++        let previous = self.swap_evaluation(None);
++        let result = f(self);
++        self.swap_evaluation(previous);
++        result
++    }
++
++    /// Runs `f` under a fresh handle that is never cancelled.
++    ///
++    /// This is used for engine bookkeeping (e.g. promise reactions that propagate results to
++    /// the host) that must never be skipped because some other handle was cancelled.
++    pub(crate) fn detached<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
++        self.with_evaluation(&EvaluationHandle::new_root(), f)
++    }
++
++    /// Returns a promise that follows `promise`, but that is rejected with the cancellation
++    /// reason of `handle` as soon as the engine observes that `handle` was cancelled.
++    pub(crate) fn guard_promise(
++        &mut self,
++        handle: &EvaluationHandle,
++        promise: &JsPromise,
++    ) -> JsPromise {
++        if !matches!(promise.state(), PromiseState::Pending) {
++            if handle.is_cancelled() {
++                return handle.rejected_promise(self);
++            }
++            return promise.clone();
++        }
++
++        let (outer, functions) = JsPromise::new_pending(self);
++
++        // Settling `promise` may happen inside a job associated with `handle`, so its reactions
++        // could be skipped on cancellation. The listener covers that case.
++        self.evaluation_listeners.push(CancellationListener {
++            handle: handle.clone(),
++            promise: outer.clone(),
++            functions: functions.clone(),
++        });
++
++        self.detached(|context| {
++            promise
++                .then(
++                    Some(functions.resolve.clone()),
++                    Some(functions.reject.clone()),
++                    context,
++                )
++                .expect("`then` cannot fail for a native `JsPromise`")
++        });
++
++        self.flush_cancelled_evaluations();
++        outer
++    }
++
++    /// Remembers an async context suspended on an `await` under `handle`.
++    pub(crate) fn track_suspended_await(
++        &mut self,
++        handle: &EvaluationHandle,
++        captures: Gc<Cell<Option<GeneratorContext>>>,
++        resume: JsObject,
++    ) {
++        // Forget about resumed contexts from time to time to bound the memory usage.
++        let len = self.suspended_awaits.len();
++        if len >= 64 && len.is_power_of_two() {
++            self.suspended_awaits.retain(SuspendedAwait::is_suspended);
++        }
++        self.suspended_awaits.push(SuspendedAwait {
++            handle: handle.skippable(),
++            captures,
++            resume,
++        });
++    }
++
++    /// Settles everything that depends on evaluations whose handle was cancelled:
++    ///
++    /// - Async contexts suspended under a cancelled handle are resumed under that handle, which
++    ///   stops them at the first cancellation checkpoint and rejects their promise (or module
++    ///   evaluation) with the cancellation reason, instead of leaving them suspended forever.
++    /// - Pending promises returned by the `*_with_evaluation` APIs are rejected with the
++    ///   cancellation reason.
++    pub(crate) fn flush_cancelled_evaluations(&mut self) {
++        if !self.suspended_awaits.is_empty() {
++            let suspended = std::mem::take(&mut self.suspended_awaits);
++            let mut to_resume = Vec::new();
++            let mut kept = Vec::new();
++            for entry in suspended {
++                if !entry.is_suspended() {
++                    continue;
++                }
++                if entry.handle.is_cancelled() {
++                    to_resume.push(entry);
++                } else {
++                    kept.push(entry);
++                }
++            }
++            for entry in to_resume {
++                // The async context could have been resumed by a previous entry.
++                if entry.is_suspended() {
++                    // Errors were already handled when resuming the async context.
++                    drop(self.with_evaluation(&entry.handle, |context| {
++                        entry
++                            .resume
++                            .call(&JsValue::undefined(), &[JsValue::undefined()], context)
++                    }));
++                }
++            }
++            // Contexts suspended while resuming were tracked in the meantime.
++            kept.append(&mut self.suspended_awaits);
++            self.suspended_awaits = kept;
++        }
++
++        if self.evaluation_listeners.is_empty() {
++            return;
++        }
++
++        let listeners = std::mem::take(&mut self.evaluation_listeners);
++        let mut to_reject = Vec::new();
++        for listener in listeners {
++            if !matches!(listener.promise.state(), PromiseState::Pending) {
++                continue;
++            }
++            if listener.handle.is_cancelled() {
++                to_reject.push(listener);
++            } else {
++                self.evaluation_listeners.push(listener);
++            }
++        }
++
++        if to_reject.is_empty() {
++            return;
++        }
++
++        let previous = self.swap_evaluation(None);
++        for listener in to_reject {
++            let reason = listener
++                .handle
++                .cancellation_reason(self)
++                .unwrap_or_default();
++            listener
++                .functions
++                .reject
++                .call(&JsValue::undefined(), &[reason], self)
++                .expect("rejecting a pending promise cannot fail");
++        }
++        self.swap_evaluation(previous);
++    }
++}
+diff --git a/core/engine/src/context/mod.rs b/core/engine/src/context/mod.rs
+index b9791334..f4fbd6c3 100644
+--- a/core/engine/src/context/mod.rs
++++ b/core/engine/src/context/mod.rs
+@@ -5,6 +5,8 @@ use std::{cell::Cell, path::Path, rc::Rc};
+ use boa_ast::StatementList;
+ use boa_interner::Interner;
+ use boa_parser::source::ReadChar;
++pub use evaluation::EvaluationHandle;
++pub(crate) use evaluation::{CancellationListener, SuspendedAwait};
+ pub use hooks::{DefaultHooks, HostHooks};
+ #[cfg(feature = "intl")]
+ pub use icu::IcuError;
+@@ -39,6 +41,7 @@ pub mod time;
+ use crate::context::time::StdClock;
+ pub use time::Clock;
+ 
++pub(crate) mod evaluation;
+ mod hooks;
+ #[cfg(feature = "intl")]
+ pub(crate) mod icu;
+@@ -130,6 +133,15 @@ pub struct Context {
+     parser_identifier: u32,
+ 
+     data: HostDefined,
++
++    /// The evaluation handle of the code that is currently running.
++    pub(crate) evaluation: Option<EvaluationHandle>,
++
++    /// Promises that must be rejected when their evaluation handle gets cancelled.
++    pub(crate) evaluation_listeners: Vec<CancellationListener>,
++
++    /// Async contexts suspended on an `await` under an evaluation handle.
++    pub(crate) suspended_awaits: Vec<SuspendedAwait>,
+ }
+ 
+ impl std::fmt::Debug for Context {
+@@ -205,6 +217,23 @@ impl Context {
+         Script::parse(src, None, self)?.evaluate(self)
+     }
+ 
++    /// Evaluates the given source by parsing and executing it under the evaluation `handle`.
++    ///
++    /// Fails without running any code if `handle` is already cancelled. If `handle` gets
++    /// cancelled while the code is running, execution stops at the next cancellation
++    /// checkpoint and the cancellation reason is returned as the error.
++    ///
++    /// Jobs enqueued by the evaluated code are associated with `handle`, and will be
++    /// skipped if `handle` is cancelled before they start.
++    pub fn eval_with_evaluation<R: ReadChar>(
++        &mut self,
++        src: Source<'_, R>,
++        handle: &EvaluationHandle,
++    ) -> JsResult<JsValue> {
++        handle.check(self)?;
++        Script::parse(src, None, self)?.evaluate_with_evaluation(handle, self)
++    }
++
+     /// Applies optimizations to the [`StatementList`] inplace.
+     pub fn optimize_statement_list(
+         &mut self,
+@@ -488,15 +517,77 @@ impl Context {
+     }
+ 
+     /// Enqueues a [`Job`] on the [`JobExecutor`].
++    ///
++    /// If this is called while running code under an [`EvaluationHandle`], the job
++    /// gets associated with that handle.
+     #[inline]
+     pub fn enqueue_job(&mut self, job: Job) {
++        let job = match &self.evaluation {
++            Some(handle) => job.with_evaluation(handle.clone()),
++            None => job,
++        };
++        self.job_executor().enqueue_job(job, self);
++    }
++
++    /// Enqueues a [`Job`] on the [`JobExecutor`], associating it with exactly `handle`,
++    /// regardless of the currently running evaluation handle. If `handle` is `None`, the job is
++    /// not associated with any handle.
++    pub(crate) fn enqueue_job_with_optional_evaluation(
++        &mut self,
++        job: Job,
++        handle: Option<EvaluationHandle>,
++    ) {
++        let job = match handle {
++            Some(handle) => job.with_evaluation(handle),
++            None => job,
++        };
+         self.job_executor().enqueue_job(job, self);
+     }
+ 
++    /// Enqueues a [`Job`] on the [`JobExecutor`], associating it with `handle`.
++    ///
++    /// The job will be skipped if `handle` is cancelled before it starts. Jobs spawned
++    /// by the job are also associated with `handle`.
++    ///
++    /// # Errors
++    ///
++    /// Fails without enqueueing the job if `handle` is already cancelled.
++    pub fn enqueue_job_with_evaluation(
++        &mut self,
++        job: Job,
++        handle: &EvaluationHandle,
++    ) -> JsResult<()> {
++        handle.check(self)?;
++        let job = job.with_evaluation(handle.clone());
++        self.job_executor().enqueue_job(job, self);
++        Ok(())
++    }
++
+     /// Runs all the jobs with the provided job executor.
+     #[inline]
+     pub fn run_jobs(&mut self) -> JsResult<()> {
+-        self.job_executor().run_jobs(self)
++        self.flush_cancelled_evaluations();
++        let result = self.job_executor().run_jobs(self);
++        self.flush_cancelled_evaluations();
++        result
++    }
++
++    /// Runs all the jobs with the provided job executor, gated by the evaluation `handle`.
++    ///
++    /// Each job keeps the handle it was associated with when it was enqueued (if any), and is
++    /// skipped if that handle is cancelled before the job starts.
++    ///
++    /// # Errors
++    ///
++    /// Fails without running any job if `handle` is already cancelled.
++    pub fn run_jobs_with_evaluation(&mut self, handle: &EvaluationHandle) -> JsResult<()> {
++        // Settle the promises of cancelled evaluations even if this call fails, without
++        // draining any queued job.
++        self.flush_cancelled_evaluations();
++        handle.check(self)?;
++        let result = self.job_executor().run_jobs(self);
++        self.flush_cancelled_evaluations();
++        result
+     }
+ 
+     /// Abstract operation [`ClearKeptObjects`][clear].
+@@ -1254,6 +1345,9 @@ impl ContextBuilder {
+             parser_identifier: 0,
+             can_block: self.can_block,
+             data: HostDefined::default(),
++            evaluation: None,
++            evaluation_listeners: Vec::new(),
++            suspended_awaits: Vec::new(),
+         };
+ 
+         builtins::set_default_global_bindings(&mut context)?;
+diff --git a/core/engine/src/error/mod.rs b/core/engine/src/error/mod.rs
+index 3b8cce86..3d63ad20 100644
+--- a/core/engine/src/error/mod.rs
++++ b/core/engine/src/error/mod.rs
+@@ -378,6 +378,11 @@ pub enum EngineError {
+     /// Error thrown when an internal panic condition is encountered.
+     #[error("EnginePanic: {0}")]
+     Panic(#[from] PanicError),
++
++    /// Error thrown when the running evaluation was cancelled through an
++    /// [`EvaluationHandle`][crate::context::EvaluationHandle].
++    #[error("AbortError: the evaluation was cancelled")]
++    Cancelled,
+ }
+ 
+ impl EngineError {
+@@ -391,6 +396,7 @@ impl EngineError {
+             #[cfg(feature = "fuzz")]
+             EngineError::NoInstructionsRemain => ErasedEngineError::NoInstructionsRemain,
+             EngineError::RuntimeLimit(err) => ErasedEngineError::RuntimeLimit(err),
++            EngineError::Cancelled => ErasedEngineError::Cancelled,
+             EngineError::Panic(err) => ErasedEngineError::Panic(ErasedPanicError {
+                 message: err.message,
+                 source: err.source.map(|err| Box::new(err.into_erased(context))),
+@@ -1650,6 +1656,10 @@ pub enum ErasedEngineError {
+     /// Error thrown when an internal panic condition is encountered.
+     #[error("EnginePanic: {0}")]
+     Panic(#[from] ErasedPanicError),
++
++    /// Error thrown when the running evaluation was cancelled.
++    #[error("AbortError: the evaluation was cancelled")]
++    Cancelled,
+ }
+ 
+ /// Erased version of [`JsError`].
+diff --git a/core/engine/src/job.rs b/core/engine/src/job.rs
+index 297a1e9b..ff7b8cfd 100644
+--- a/core/engine/src/job.rs
++++ b/core/engine/src/job.rs
+@@ -30,6 +30,8 @@
+ //! [JobCallback]: https://tc39.es/ecma262/#sec-jobcallback-records
+ //! [`Gc`]: boa_gc::Gc
+ 
++use crate::context::EvaluationHandle;
++use crate::context::evaluation::is_cancellation;
+ use crate::context::time::{JsDuration, JsInstant};
+ use crate::sys::time;
+ use crate::{
+@@ -48,6 +50,7 @@ use std::mem;
+ use std::rc::Rc;
+ use std::sync::Arc;
+ use std::sync::atomic::Ordering;
++use std::task::Poll;
+ use std::{cell::RefCell, collections::VecDeque, fmt::Debug, future::Future, pin::Pin};
+ 
+ /// An ECMAScript [Job Abstract Closure].
+@@ -62,6 +65,7 @@ pub struct NativeJob {
+     #[allow(clippy::type_complexity)]
+     f: Box<dyn FnOnce(&mut Context) -> JsResult<JsValue>>,
+     realm: Option<Realm>,
++    evaluation: Option<EvaluationHandle>,
+ }
+ 
+ impl Debug for NativeJob {
+@@ -79,6 +83,7 @@ impl NativeJob {
+         Self {
+             f: Box::new(f),
+             realm: None,
++            evaluation: None,
+         }
+     }
+ 
+@@ -90,6 +95,7 @@ impl NativeJob {
+         Self {
+             f: Box::new(f),
+             realm: Some(realm),
++            evaluation: None,
+         }
+     }
+ 
+@@ -99,30 +105,84 @@ impl NativeJob {
+         self.realm.as_ref()
+     }
+ 
++    /// Gets the evaluation handle this job is associated with, if any.
++    #[must_use]
++    pub const fn evaluation(&self) -> Option<&EvaluationHandle> {
++        self.evaluation.as_ref()
++    }
++
++    /// Associates this job with the evaluation `handle`.
++    pub(crate) fn with_evaluation(mut self, handle: EvaluationHandle) -> Self {
++        self.evaluation = Some(handle);
++        self
++    }
++
+     /// Calls the native job with the specified [`Context`].
+     ///
+     /// # Note
+     ///
+     /// If the native job has an execution realm defined, this sets the running execution
+     /// context to the realm's before calling the inner closure, and resets it after execution.
++    ///
++    /// If the job is associated with an [`EvaluationHandle`], the job is skipped if the handle
++    /// is cancelled, and runs with the handle as the current evaluation handle otherwise.
++    /// Jobs that are not associated with any handle run without a current evaluation handle.
+     pub fn call(self, context: &mut Context) -> JsResult<JsValue> {
++        let Some(handle) = self.evaluation else {
++            let (f, realm) = (self.f, self.realm);
++            if context.evaluation.is_none() {
++                return Self::call_in_realm(f, realm, context);
++            }
++            return context.without_evaluation(|context| Self::call_in_realm(f, realm, context));
++        };
++
++        // Cancellation checkpoint before the job starts.
++        if handle.skips_jobs() {
++            context.flush_cancelled_evaluations();
++            return Ok(JsValue::undefined());
++        }
++
++        // Code run by the job must always use the regular view of the handle.
++        let handle = handle.skippable();
++        let (f, realm) = (self.f, self.realm);
++        let result =
++            context.with_evaluation(&handle, |context| Self::call_in_realm(f, realm, context));
++
++        if handle.is_cancelled() {
++            context.flush_cancelled_evaluations();
++            // The job was stopped by a cancellation checkpoint; this is not a job failure.
++            if let Err(err) = &result
++                && is_cancellation(err)
++            {
++                return Ok(JsValue::undefined());
++            }
++        }
++        result
++    }
++
++    #[allow(clippy::type_complexity)]
++    fn call_in_realm(
++        f: Box<dyn FnOnce(&mut Context) -> JsResult<JsValue>>,
++        realm: Option<Realm>,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
+         // If realm is not null, each time job is invoked the implementation must perform
+         // implementation-defined steps such that execution is prepared to evaluate ECMAScript
+         // code at the time of job's invocation.
+-        if let Some(realm) = self.realm {
++        if let Some(realm) = realm {
+             let old_realm = context.enter_realm(realm);
+ 
+             // Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is
+             // invoked. If realm is not null, each time job is invoked the implementation must
+             // perform implementation-defined steps such that scriptOrModule is the active script or
+             // module at the time of job's invocation.
+-            let result = (self.f)(context);
++            let result = f(context);
+ 
+             context.enter_realm(old_realm);
+ 
+             result
+         } else {
+-            (self.f)(context)
++            f(context)
+         }
+     }
+ }
+@@ -296,6 +356,7 @@ pub type BoxedFuture<'a> = Pin<Box<dyn Future<Output = JsResult<JsValue>> + 'a>>
+ pub struct NativeAsyncJob {
+     f: Box<dyn for<'a> FnOnce(&'a RefCell<&mut Context>) -> BoxedFuture<'a>>,
+     realm: Option<Realm>,
++    evaluation: Option<EvaluationHandle>,
+ }
+ 
+ impl Debug for NativeAsyncJob {
+@@ -315,6 +376,7 @@ impl NativeAsyncJob {
+         Self {
+             f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
+             realm: None,
++            evaluation: None,
+         }
+     }
+ 
+@@ -326,6 +388,7 @@ impl NativeAsyncJob {
+         Self {
+             f: Box::new(move |ctx| Box::pin(async move { f(ctx).await })),
+             realm: Some(realm),
++            evaluation: None,
+         }
+     }
+ 
+@@ -335,51 +398,145 @@ impl NativeAsyncJob {
+         self.realm.as_ref()
+     }
+ 
++    /// Gets the evaluation handle this job is associated with, if any.
++    #[must_use]
++    pub const fn evaluation(&self) -> Option<&EvaluationHandle> {
++        self.evaluation.as_ref()
++    }
++
++    /// Associates this job with the evaluation `handle`.
++    pub(crate) fn with_evaluation(mut self, handle: EvaluationHandle) -> Self {
++        self.evaluation = Some(handle);
++        self
++    }
++
+     /// Calls the native async job with the specified [`Context`].
+     ///
+     /// # Note
+     ///
+     /// If the native async job has an execution realm defined, this sets the running execution
+     /// context to the realm's before calling the inner closure, and resets it after execution.
++    ///
++    /// If the job is associated with an [`EvaluationHandle`], the job is skipped if the handle
++    /// is cancelled before it starts, and its future is polled with the handle as the current
++    /// evaluation handle.
+     pub fn call<'a, 'b>(
+         self,
+         context: &'a RefCell<&'b mut Context>,
+         // We can make our users assume `Unpin` because `self.f` is already boxed, so we shouldn't
+         // need pin at all.
+     ) -> impl Future<Output = JsResult<JsValue>> + Unpin + use<'a, 'b> {
++        let realm = self.realm;
++        let associated = self.evaluation;
++        // Code run by the job must always use the regular view of the handle.
++        let handle = associated.as_ref().map(EvaluationHandle::skippable);
++
++        // Prepares the context to run the job, returning the state to restore afterwards.
++        //
+         // If realm is not null, each time job is invoked the implementation must perform
+         // implementation-defined steps such that execution is prepared to evaluate ECMAScript
+         // code at the time of job's invocation.
+-        let realm = self.realm;
+-
+-        let mut future = if let Some(realm) = &realm {
+-            let old_realm = context.borrow_mut().enter_realm(realm.clone());
+-
+-            // Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is
+-            // invoked. If realm is not null, each time job is invoked the implementation must
+-            // perform implementation-defined steps such that scriptOrModule is the active script or
+-            // module at the time of job's invocation.
+-            let result = (self.f)(context);
++        //
++        // Jobs that are not associated with any handle run without a current evaluation handle.
++        let enter = {
++            let realm = realm.clone();
++            let handle = handle.clone();
++            move || -> (Option<Realm>, Option<Option<EvaluationHandle>>) {
++                if realm.is_none() && handle.is_none() {
++                    // Don't require borrowing the context when there is nothing to prepare,
++                    // since the job could be holding a borrow of the context across an await.
++                    let Ok(mut context) = context.try_borrow_mut() else {
++                        return (None, None);
++                    };
++                    if context.evaluation.is_none() {
++                        return (None, None);
++                    }
++                    return (None, Some(context.swap_evaluation(None)));
++                }
++                let mut context = context.borrow_mut();
++                let old_realm = realm.clone().map(|realm| context.enter_realm(realm));
++                let old_evaluation = context.swap_evaluation(handle.clone());
++                (old_realm, Some(old_evaluation))
++            }
++        };
++        let exit = move |(old_realm, old_evaluation): (
++            Option<Realm>,
++            Option<Option<EvaluationHandle>>,
++        )| {
++            if old_realm.is_none() && old_evaluation.is_none() {
++                return;
++            }
++            let mut context = context.borrow_mut();
++            if let Some(old_evaluation) = old_evaluation {
++                context.swap_evaluation(old_evaluation);
++            }
++            if let Some(old_realm) = old_realm {
++                context.enter_realm(old_realm);
++            }
++        };
+ 
+-            context.borrow_mut().enter_realm(old_realm);
+-            result
+-        } else {
+-            (self.f)(context)
++        let mut f = Some(self.f);
++        let mut future = None;
++        let mut create = {
++            let enter = enter.clone();
++            move || {
++                let f = f.take().expect("the job future must only be created once");
++                // Let scriptOrModule be GetActiveScriptOrModule() at the time HostEnqueuePromiseJob is
++                // invoked. If realm is not null, each time job is invoked the implementation must
++                // perform implementation-defined steps such that scriptOrModule is the active script or
++                // module at the time of job's invocation.
++                let state = enter();
++                let future = f(context);
++                exit(state);
++                future
++            }
+         };
+ 
++        // Jobs that are not associated with any handle start immediately. Jobs associated with
++        // a handle start on their first poll, so that the cancellation checkpoint observes
++        // cancellations performed by jobs that ran after this one was handed to the executor.
++        if associated.is_none() {
++            future = Some(create());
++        }
++        let mut skipped = false;
++
+         std::future::poll_fn(move |cx| {
++            if skipped {
++                return Poll::Ready(Ok(JsValue::undefined()));
++            }
++            if future.is_none() {
++                // Cancellation checkpoint before the job starts.
++                if associated
++                    .as_ref()
++                    .is_some_and(EvaluationHandle::skips_jobs)
++                {
++                    skipped = true;
++                    context.borrow_mut().flush_cancelled_evaluations();
++                    return Poll::Ready(Ok(JsValue::undefined()));
++                }
++                future = Some(create());
++            }
++            let future = future.as_mut().expect("the job future was created above");
++
+             // We need to do the same dance again since the inner code could assume we're still
+             // on the same realm.
+-            if let Some(realm) = &realm {
+-                let old_realm = context.borrow_mut().enter_realm(realm.clone());
+-
+-                let poll_result = future.as_mut().poll(cx);
++            let state = enter();
++            let poll = future.as_mut().poll(cx);
++            exit(state);
+ 
+-                context.borrow_mut().enter_realm(old_realm);
+-                poll_result
+-            } else {
+-                future.as_mut().poll(cx)
++            if poll.is_ready()
++                && let Some(handle) = &handle
++                && handle.is_cancelled()
++            {
++                context.borrow_mut().flush_cancelled_evaluations();
++                // The job was stopped by a cancellation checkpoint; this is not a job failure.
++                if let Poll::Ready(Err(err)) = &poll
++                    && is_cancellation(err)
++                {
++                    return Poll::Ready(Ok(JsValue::undefined()));
++                }
+             }
++            poll
+         })
+     }
+ }
+@@ -537,6 +694,25 @@ pub enum Job {
+     GenericJob(GenericJob),
+ }
+ 
++impl Job {
++    /// Associates this job with the evaluation `handle`.
++    pub(crate) fn with_evaluation(self, handle: EvaluationHandle) -> Self {
++        match self {
++            Job::PromiseJob(PromiseJob(job)) => {
++                Job::PromiseJob(PromiseJob(job.with_evaluation(handle)))
++            }
++            Job::AsyncJob(job) => Job::AsyncJob(job.with_evaluation(handle)),
++            Job::TimeoutJob(job) => Job::TimeoutJob(TimeoutJob {
++                job: job.job.with_evaluation(handle),
++                ..job
++            }),
++            Job::GenericJob(GenericJob(job)) => {
++                Job::GenericJob(GenericJob(job.with_evaluation(handle)))
++            }
++        }
++    }
++}
++
+ impl From<NativeAsyncJob> for Job {
+     fn from(native_async_job: NativeAsyncJob) -> Self {
+         Job::AsyncJob(native_async_job)
+diff --git a/core/engine/src/lib.rs b/core/engine/src/lib.rs
+index 37558607..fd6891c1 100644
+--- a/core/engine/src/lib.rs
++++ b/core/engine/src/lib.rs
+@@ -118,7 +118,7 @@ mod tests;
+ pub mod prelude {
+     pub use crate::{
+         bigint::JsBigInt,
+-        context::Context,
++        context::{Context, EvaluationHandle},
+         error::{EngineError, JsError, JsNativeError, JsNativeErrorKind, RuntimeLimitError},
+         host_defined::HostDefined,
+         interop::{IntoJsFunctionCopied, UnsafeIntoJsFunction},
+diff --git a/core/engine/src/module/mod.rs b/core/engine/src/module/mod.rs
+index af74f3c1..0f903973 100644
+--- a/core/engine/src/module/mod.rs
++++ b/core/engine/src/module/mod.rs
+@@ -50,6 +50,7 @@ use crate::{
+     Context, HostDefined, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction,
+     builtins,
+     builtins::promise::{PromiseCapability, PromiseState},
++    context::EvaluationHandle,
+     environments::DeclarativeEnvironment,
+     object::{JsObject, JsPromise},
+     realm::Realm,
+@@ -678,6 +679,85 @@ impl Module {
+             .expect("`then` cannot fail for a native `JsPromise`")
+     }
+ 
++    /// Evaluates this module under the evaluation `handle`, returning a promise for the result
++    /// of the evaluation of this module and its dependencies.
++    ///
++    /// If `handle` is already cancelled, no code runs and the returned promise is rejected
++    /// with the cancellation reason. If `handle` gets cancelled during the evaluation
++    /// (including asynchronous continuations of the evaluation), the returned promise is
++    /// rejected with the cancellation reason.
++    ///
++    /// # Note
++    ///
++    /// This must only be called if the [`Module::link`] method finished successfully.
++    pub fn evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsResult<JsPromise> {
++        if handle.is_cancelled() {
++            return Ok(handle.rejected_promise(context));
++        }
++
++        let promise = match context.with_evaluation(handle, |context| self.evaluate(context)) {
++            Ok(promise) => promise,
++            Err(err) => {
++                if handle.is_cancelled() {
++                    return Ok(handle.rejected_promise(context));
++                }
++                return Err(err);
++            }
++        };
++
++        Ok(context.guard_promise(handle, &promise))
++    }
++
++    /// Loads, links and evaluates this module under the evaluation `handle`, returning a
++    /// promise that will resolve after the module finishes its lifecycle.
++    ///
++    /// Cancellation is checked before each phase (load, link and evaluate). If `handle` is
++    /// cancelled at any point, the returned promise is rejected with the cancellation reason,
++    /// and the phases that haven't started yet are not run.
++    #[allow(dropping_copy_types)]
++    pub fn load_link_evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsPromise {
++        if handle.is_cancelled() {
++            return handle.rejected_promise(context);
++        }
++
++        let loaded = context.with_evaluation(handle, |context| self.load(context));
++
++        // The phase boundary reactions must not be associated with `handle`, since they need to
++        // run in order to observe the cancellation and reject the promise.
++        let promise = context
++            .detached(|context| {
++                loaded.then(
++                    Some(
++                        NativeFunction::from_copy_closure_with_captures(
++                            |_, _, (module, handle), context| {
++                                handle.check(context)?;
++                                context
++                                    .with_evaluation(handle, |context| module.link(context))
++                                    .map_err(|err| handle.map_error(err, context))?;
++                                handle.check(context)?;
++                                Ok(module.evaluate_with_evaluation(handle, context)?.into())
++                            },
++                            (self.clone(), handle.clone()),
++                        )
++                        .to_js_function(context.realm()),
++                    ),
++                    None,
++                    context,
++                )
++            })
++            .expect("`then` cannot fail for a native `JsPromise`");
++
++        context.guard_promise(handle, &promise)
++    }
++
+     /// Abstract operation [`GetModuleNamespace ( module )`][spec].
+     ///
+     /// Gets the [**Module Namespace Object**][ns] that represents this module's exports.
+diff --git a/core/engine/src/module/source.rs b/core/engine/src/module/source.rs
+index c8827ee2..bd4e1f49 100644
+--- a/core/engine/src/module/source.rs
++++ b/core/engine/src/module/source.rs
+@@ -1482,13 +1482,17 @@ impl SourceTextModule {
+         .build();
+ 
+         // 8. Perform PerformPromiseThen(capability.[[Promise]], onFulfilled, onRejected).
+-        Promise::perform_promise_then(
+-            &promise,
+-            Some(on_fulfilled),
+-            Some(on_rejected),
+-            None,
+-            context,
+-        );
++        // These reactions keep the module records up to date, so they must run even if the
++        // current evaluation gets cancelled.
++        context.observing(|context| {
++            Promise::perform_promise_then(
++                &promise,
++                Some(on_fulfilled),
++                Some(on_rejected),
++                None,
++                context,
++            );
++        });
+ 
+         // 9. Perform ! module.ExecuteModule(capability).
+         // 10. Return unused.
+@@ -1967,7 +1971,7 @@ impl SourceTextModule {
+             .vm
+             .push_frame_with_stack(callframe, JsValue::undefined(), JsValue::null());
+ 
+-        if let Some(capability) = capability {
++        if let Some(capability) = capability.clone() {
+             context.vm.set_promise_capability(capability)?;
+         }
+ 
+@@ -1986,6 +1990,21 @@ impl SourceTextModule {
+ 
+         //     f. If result is an abrupt completion, then
+         if let CompletionRecord::Throw(err) = result {
++            // If the evaluation was cancelled, use the cancellation reason as the evaluation
++            // error, which keeps the module records consistent.
++            let err = context.cancellation_into_reason(err);
++            if let Some(capability) = capability
++                && err.is_catchable()
++            {
++                // The cancellation error skipped the handlers of `AsyncBlockStart`, so
++                // reject the capability with the cancellation reason here.
++                capability.reject().call(
++                    &JsValue::undefined(),
++                    &[err.into_opaque(context)?],
++                    context,
++                )?;
++                return Ok(());
++            }
+             //    i. Return ? result.
+             Err(err)
+         } else {
+diff --git a/core/engine/src/script.rs b/core/engine/src/script.rs
+index ceba9c24..f38838b5 100644
+--- a/core/engine/src/script.rs
++++ b/core/engine/src/script.rs
+@@ -18,6 +18,7 @@ use boa_parser::{Parser, Source, source::ReadChar};
+ use crate::{
+     Context, HostDefined, JsResult, JsString, JsValue, Module, SpannedSourceText,
+     bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
++    context::EvaluationHandle,
+     environments::EnvironmentStack,
+     js_string,
+     realm::Realm,
+@@ -182,6 +183,25 @@ impl Script {
+         record.consume()
+     }
+ 
++    /// Evaluates this script under the evaluation `handle` and returns its result.
++    ///
++    /// Fails without running any code if `handle` is already cancelled. If `handle` gets
++    /// cancelled while the script is running, execution stops at the next cancellation
++    /// checkpoint and the cancellation reason is returned as the error.
++    ///
++    /// Jobs enqueued by the script are associated with `handle`, and will be skipped if
++    /// `handle` is cancelled before they start.
++    pub fn evaluate_with_evaluation(
++        &self,
++        handle: &EvaluationHandle,
++        context: &mut Context,
++    ) -> JsResult<JsValue> {
++        handle.check(context)?;
++        context
++            .with_evaluation(handle, |context| self.evaluate(context))
++            .map_err(|err| handle.map_error(err, context))
++    }
++
+     /// Evaluates this script and returns its result, periodically yielding to the executor
+     /// in order to avoid blocking the current thread.
+     ///
+diff --git a/core/engine/src/tests/evaluation.rs b/core/engine/src/tests/evaluation.rs
+new file mode 100644
+index 00000000..57dc9266
+--- /dev/null
++++ b/core/engine/src/tests/evaluation.rs
+@@ -0,0 +1,1306 @@
++use std::{
++    cell::{Cell, RefCell},
++    rc::Rc,
++};
++
++use crate::{
++    Context, JsError, JsResult, JsValue, Module, NativeFunction, Script, Source,
++    builtins::promise::PromiseState,
++    context::{ContextBuilder, EvaluationHandle},
++    job::{Job, PromiseJob},
++    js_string,
++    module::{MapModuleLoader, ModuleLoader, ModuleRequest, Referrer},
++    object::builtins::JsPromise,
++    property::Attribute,
++};
++
++fn register_cancel(context: &mut Context, handle: &EvaluationHandle) {
++    let cancel = NativeFunction::from_copy_closure_with_captures(
++        |_, args, handle: &EvaluationHandle, _| {
++            match args.first() {
++                Some(reason) => handle.cancel_with_reason(reason.clone()),
++                None => handle.cancel(),
++            };
++            Ok(JsValue::undefined())
++        },
++        handle.clone(),
++    )
++    .to_js_function(context.realm());
++    context
++        .register_global_property(js_string!("cancel"), cancel, Attribute::all())
++        .unwrap();
++}
++
++fn global(context: &mut Context, name: &str) -> JsValue {
++    context
++        .global_object()
++        .get(js_string!(name), context)
++        .unwrap()
++}
++
++fn counter_job(counter: &Rc<Cell<u32>>) -> Job {
++    let counter = counter.clone();
++    PromiseJob::new(move |_| {
++        counter.set(counter.get() + 1);
++        Ok(JsValue::undefined())
++    })
++    .into()
++}
++
++#[test]
++fn cascade_and_first_wins() {
++    let context = &mut Context::default();
++    let parent = context.new_evaluation_handle();
++    let child = context.new_child_evaluation_handle(&parent);
++    let grandchild = child.child();
++    let sibling = parent.child();
++
++    assert!(child.cancellation_reason(context).is_none());
++
++    // Child cancellation doesn't cancel the parent.
++    assert!(child.cancel_with_reason(js_string!("child")));
++    assert!(child.is_cancelled());
++    assert!(grandchild.is_cancelled());
++    assert!(!parent.is_cancelled());
++    assert!(!sibling.is_cancelled());
++
++    // First wins.
++    assert!(!child.cancel_with_reason(js_string!("again")));
++    assert!(!child.clone().cancel());
++    assert_eq!(
++        child.cancellation_reason(context),
++        Some(js_string!("child").into())
++    );
++    assert_eq!(
++        grandchild.cancellation_reason(context),
++        Some(js_string!("child").into())
++    );
++
++    // Parent cascades but doesn't override the child's reason.
++    assert!(parent.clone().cancel_with_reason(js_string!("parent")));
++    assert!(sibling.is_cancelled());
++    assert!(!sibling.cancel());
++    assert_eq!(
++        sibling.cancellation_reason(context),
++        Some(js_string!("parent").into())
++    );
++    assert_eq!(
++        child.cancellation_reason(context),
++        Some(js_string!("child").into())
++    );
++}
++
++#[test]
++fn default_reason_is_abort_error() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    let child = handle.child();
++    assert!(handle.cancel());
++    let reason = handle.cancellation_reason(context).unwrap();
++    let string = reason.to_string(context).unwrap().to_std_string_escaped();
++    assert!(string.contains("AbortError"), "{string}");
++    assert_eq!(child.cancellation_reason(context), Some(reason.clone()));
++    assert_eq!(handle.cancellation_reason(context), Some(reason));
++}
++
++#[test]
++fn script_already_cancelled() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    handle.cancel_with_reason(js_string!("stop"));
++    let err = context
++        .eval_with_evaluation(Source::from_bytes("globalThis.ran = true;"), &handle)
++        .unwrap_err();
++    assert_eq!(err.into_opaque(context).unwrap(), js_string!("stop").into());
++    assert!(global(context, "ran").is_undefined());
++}
++
++#[test]
++fn script_cancelled_during_execution() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    register_cancel(context, &handle);
++
++    let err = context
++        .eval_with_evaluation(
++            Source::from_bytes(
++                "globalThis.before = true;
++                 try { cancel('mid'); globalThis.after = true; } catch (e) { globalThis.caught = true; }
++                 globalThis.after2 = true;",
++            ),
++            &handle,
++        )
++        .unwrap_err();
++    assert_eq!(err.into_opaque(context).unwrap(), js_string!("mid").into());
++    assert_eq!(global(context, "before"), JsValue::from(true));
++    assert!(global(context, "after").is_undefined());
++    assert!(global(context, "caught").is_undefined());
++    assert!(global(context, "after2").is_undefined());
++
++    // The context is still usable.
++    assert_eq!(
++        context.eval(Source::from_bytes("1 + 2")).unwrap(),
++        JsValue::from(3)
++    );
++    let other = context.new_evaluation_handle();
++    assert_eq!(
++        context
++            .eval_with_evaluation(Source::from_bytes("(() => 40 + 2)()"), &other)
++            .unwrap(),
++        JsValue::from(42)
++    );
++}
++
++#[test]
++fn script_evaluate_with_evaluation_nested_function() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    register_cancel(context, &handle);
++    let script = Script::parse(
++        Source::from_bytes(
++            "function f() { cancel(); globalThis.inner = true; }
++             for (let i = 0; i < 10; i++) { if (i === 3) f(); globalThis.i = i; }",
++        ),
++        None,
++        context,
++    )
++    .unwrap();
++    let err = script
++        .evaluate_with_evaluation(&handle, context)
++        .unwrap_err();
++    let reason = handle.cancellation_reason(context).unwrap();
++    assert_eq!(err.into_opaque(context).unwrap(), reason);
++    assert!(global(context, "inner").is_undefined());
++    assert_eq!(global(context, "i"), JsValue::from(2));
++}
++
++#[test]
++fn enqueue_and_run_with_cancelled_handle() {
++    let context = &mut Context::default();
++    let counter = Rc::new(Cell::new(0));
++    let handle = context.new_evaluation_handle();
++    handle.cancel();
++
++    assert!(
++        context
++            .enqueue_job_with_evaluation(counter_job(&counter), &handle)
++            .is_err()
++    );
++
++    context.enqueue_job(counter_job(&counter));
++    assert!(context.run_jobs_with_evaluation(&handle).is_err());
++    assert_eq!(counter.get(), 0);
++
++    context.run_jobs().unwrap();
++    assert_eq!(counter.get(), 1);
++}
++
++#[test]
++fn jobs_skipped_when_handle_cancelled() {
++    let context = &mut Context::default();
++    let counter = Rc::new(Cell::new(0));
++    let parent = context.new_evaluation_handle();
++    let child = parent.child();
++    let other = context.new_evaluation_handle();
++
++    context
++        .enqueue_job_with_evaluation(counter_job(&counter), &child)
++        .unwrap();
++    context
++        .enqueue_job_with_evaluation(counter_job(&counter), &other)
++        .unwrap();
++    parent.cancel();
++    context.run_jobs_with_evaluation(&other).unwrap();
++    assert_eq!(counter.get(), 1);
++}
++
++#[test]
++fn mid_drain_cancellation() {
++    let context = &mut Context::default();
++    let counter = Rc::new(Cell::new(0));
++    let handle = context.new_evaluation_handle();
++
++    {
++        let captured = handle.clone();
++        let counter = counter.clone();
++        context
++            .enqueue_job_with_evaluation(
++                PromiseJob::new(move |_| {
++                    captured.cancel();
++                    counter.set(counter.get() + 10);
++                    Ok(JsValue::undefined())
++                })
++                .into(),
++                &handle,
++            )
++            .unwrap();
++    }
++    context
++        .enqueue_job_with_evaluation(counter_job(&counter), &handle)
++        .unwrap();
++    context
++        .enqueue_job_with_evaluation(counter_job(&counter), &handle)
++        .unwrap();
++    context.enqueue_job(counter_job(&counter));
++
++    context.run_jobs().unwrap();
++    // Started job completed, later ones skipped, unrelated ran.
++    assert_eq!(counter.get(), 11);
++}
++
++#[test]
++fn spawned_jobs_inherit_handle() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    register_cancel(context, &handle);
++
++    context
++        .eval_with_evaluation(
++            Source::from_bytes(
++                "globalThis.steps = [];
++                 Promise.resolve().then(() => { steps.push(1); cancel('r'); steps.push(2); })
++                     .then(() => steps.push(3));
++                 Promise.resolve().then(() => steps.push(4));",
++            ),
++            &handle,
++        )
++        .unwrap();
++    context.run_jobs().unwrap();
++    let steps = context
++        .eval(Source::from_bytes("steps.join(',')"))
++        .unwrap()
++        .to_string(context)
++        .unwrap()
++        .to_std_string_escaped();
++    assert_eq!(steps, "1");
++
++    // Jobs spawned by an associated job are associated too.
++    let handle = context.new_evaluation_handle();
++    let counter = Rc::new(Cell::new(0));
++    {
++        let counter = counter.clone();
++        context
++            .enqueue_job_with_evaluation(
++                PromiseJob::new(move |ctx| {
++                    ctx.enqueue_job(counter_job(&counter));
++                    Ok(JsValue::undefined())
++                })
++                .into(),
++                &handle,
++            )
++            .unwrap();
++    }
++    {
++        let handle = handle.clone();
++        context.enqueue_job(
++            PromiseJob::new(move |_| {
++                handle.cancel();
++                Ok(JsValue::undefined())
++            })
++            .into(),
++        );
++    }
++    context.run_jobs().unwrap();
++    assert_eq!(counter.get(), 0);
++}
++
++#[test]
++fn module_already_cancelled() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    let module = Module::parse(
++        Source::from_bytes("globalThis.moduleRan = true;"),
++        None,
++        context,
++    )
++    .unwrap();
++    module.load(context);
++    context.run_jobs().unwrap();
++    module.link(context).unwrap();
++
++    handle.cancel_with_reason(js_string!("nope"));
++    let promise = module.evaluate_with_evaluation(&handle, context).unwrap();
++    context.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("nope").into())
++    );
++    assert!(global(context, "moduleRan").is_undefined());
++
++    let promise = module.load_link_evaluate_with_evaluation(&handle, context);
++    context.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("nope").into())
++    );
++    assert!(global(context, "moduleRan").is_undefined());
++}
++
++#[test]
++fn module_cancelled_during_evaluation() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    register_cancel(context, &handle);
++    let module = Module::parse(
++        Source::from_bytes(
++            "globalThis.a = true;
++             await null;
++             cancel('async');
++             globalThis.b = true;",
++        ),
++        None,
++        context,
++    )
++    .unwrap();
++    let promise = module.load_link_evaluate_with_evaluation(&handle, context);
++    context.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("async").into())
++    );
++    assert_eq!(global(context, "a"), JsValue::from(true));
++    assert!(global(context, "b").is_undefined());
++
++    let handle = context.new_evaluation_handle();
++    register_cancel(context, &handle);
++    let module = Module::parse(
++        Source::from_bytes("cancel('sync'); globalThis.c = true;"),
++        None,
++        context,
++    )
++    .unwrap();
++    module.load(context);
++    context.run_jobs().unwrap();
++    module.link(context).unwrap();
++    let promise = module.evaluate_with_evaluation(&handle, context).unwrap();
++    context.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("sync").into())
++    );
++    assert!(global(context, "c").is_undefined());
++}
++
++#[test]
++fn module_cancelled_between_phases() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    let module = Module::parse(
++        Source::from_bytes("globalThis.loaded = true;"),
++        None,
++        context,
++    )
++    .unwrap();
++    let promise = module.load_link_evaluate_with_evaluation(&handle, context);
++    handle.cancel();
++    context.run_jobs().unwrap();
++    let reason = handle.cancellation_reason(context).unwrap();
++    assert_eq!(promise.state(), PromiseState::Rejected(reason));
++    assert!(global(context, "loaded").is_undefined());
++}
++
++#[test]
++fn module_success() {
++    let context = &mut Context::default();
++    let handle = context.new_evaluation_handle();
++    let module = Module::parse(
++        Source::from_bytes("await null; globalThis.done = true;"),
++        None,
++        context,
++    )
++    .unwrap();
++    let promise = module.load_link_evaluate_with_evaluation(&handle, context);
++    context.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Fulfilled(JsValue::undefined())
++    );
++    assert_eq!(global(context, "done"), JsValue::from(true));
++}
++
++fn register_cancel_r(context: &mut Context, handle: &EvaluationHandle) {
++    let cancel = NativeFunction::from_copy_closure_with_captures(
++        |_, _, handle: &EvaluationHandle, _| {
++            handle.cancel_with_reason(js_string!("R"));
++            Ok(JsValue::undefined())
++        },
++        handle.clone(),
++    )
++    .to_js_function(context.realm());
++    context
++        .register_global_property(js_string!("cancel"), cancel, Attribute::all())
++        .unwrap();
++}
++
++fn out(ctx: &mut Context) -> String {
++    ctx.eval(Source::from_bytes("String(globalThis.out)"))
++        .unwrap()
++        .to_string(ctx)
++        .unwrap()
++        .to_std_string_escaped()
++}
++
++fn check_clean(ctx: &mut Context) {
++    assert_eq!(ctx.stack_trace().count(), 0);
++    assert_eq!(
++        ctx.eval(Source::from_bytes(
++            "(() => { try { throw 1 } catch (e) { return [1,2,3].map(x => x * 2).join() } })()"
++        ))
++        .unwrap()
++        .to_string(ctx)
++        .unwrap()
++        .to_std_string_escaped(),
++        "2,4,6"
++    );
++    assert!(ctx.current_evaluation_handle().is_none());
++}
++
++#[test]
++fn host_settled_promise_after_cancel() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    let (p, fns) = JsPromise::new_pending(ctx);
++    ctx.register_global_property(js_string!("hp"), p, Attribute::all())
++        .unwrap();
++    ctx.eval_with_evaluation(
++        Source::from_bytes("globalThis.out = []; hp.then(() => out.push('then')); (async () => { await hp; out.push('await'); })();"),
++        &h,
++    )
++    .unwrap();
++    h.cancel();
++    fns.resolve.call(&JsValue::undefined(), &[], ctx).unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(out(ctx), "");
++    check_clean(ctx);
++}
++
++#[test]
++fn reentrant_native_calls() {
++    for src in [
++        "[1,2,3].forEach(x => { out.push(x); if (x === 2) cancel(); });",
++        "JSON.stringify({ toJSON() { out.push('a'); cancel(); out.push('b'); } }); out.push('c');",
++        "({ get x() { out.push('g'); cancel(); return 1 } }).x; out.push('after');",
++        "function* g() { out.push(1); yield; cancel(); out.push(2); } const it = g(); it.next(); it.next(); out.push(3);",
++        "class A { constructor() { cancel(); out.push('ctor'); } } new A(); out.push('x');",
++        "try { cancel() } finally { out.push('finally') }",
++        "label: for (;;) { out.push(1); cancel(); }",
++    ] {
++        let ctx = &mut Context::default();
++        let h = ctx.new_evaluation_handle();
++        register_cancel_r(ctx, &h);
++        ctx.eval(Source::from_bytes("globalThis.out = []")).unwrap();
++        let err = ctx
++            .eval_with_evaluation(Source::from_bytes(src), &h)
++            .unwrap_err();
++        assert_eq!(
++            err.into_opaque(ctx).unwrap(),
++            js_string!("R").into(),
++            "{src}"
++        );
++        let o = out(ctx);
++        assert!(
++            !o.contains('b')
++                && !o.contains("after")
++                && !o.contains("finally")
++                && !o.contains("ctor")
++                && !o.contains('3')
++                && !o.contains('x')
++                && !o.contains('c'),
++            "{src}: {o}"
++        );
++        check_clean(ctx);
++    }
++}
++
++#[test]
++fn async_function_cancelled_in_job() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    ctx.eval_with_evaluation(
++        Source::from_bytes("globalThis.out = []; (async () => { await 0; out.push(1); cancel(); out.push(2); })(); Promise.resolve().then(()=>{}).then(() => out.push(3));"),
++        &h,
++    )
++    .unwrap();
++    ctx.eval(Source::from_bytes(
++        "Promise.resolve().then(() => out.push('free'))",
++    ))
++    .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(out(ctx), "1,free");
++    check_clean(ctx);
++}
++
++#[test]
++fn child_eval_inside_parent() {
++    let ctx = &mut Context::default();
++    let parent = ctx.new_evaluation_handle();
++    let child = parent.child();
++    register_cancel_r(ctx, &parent);
++    let nested = NativeFunction::from_copy_closure_with_captures(
++        |_, _, child: &EvaluationHandle, ctx| {
++            ctx.eval_with_evaluation(Source::from_bytes("cancel(); out.push('inner')"), child)
++        },
++        child.clone(),
++    )
++    .to_js_function(ctx.realm());
++    ctx.register_global_property(js_string!("nested"), nested, Attribute::all())
++        .unwrap();
++    let err = ctx
++        .eval_with_evaluation(
++            Source::from_bytes("globalThis.out = []; try { nested() } catch (e) { out.push('caught') } out.push('after')"),
++            &parent,
++        )
++        .unwrap_err();
++    assert_eq!(err.into_opaque(ctx).unwrap(), js_string!("R").into());
++    assert_eq!(out(ctx), "");
++    check_clean(ctx);
++}
++
++#[test]
++fn module_reuse_after_cancel() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    let m = Module::parse(Source::from_bytes("cancel(); globalThis.m = 1;"), None, ctx).unwrap();
++    let p = m.load_link_evaluate_with_evaluation(&h, ctx);
++    ctx.run_jobs().unwrap();
++    assert_eq!(p.state(), PromiseState::Rejected(js_string!("R").into()));
++    check_clean(ctx);
++    let h2 = ctx.new_evaluation_handle();
++    let m2 = Module::parse(
++        Source::from_bytes("export const v = await Promise.resolve(5);"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let p2 = m2.load_link_evaluate_with_evaluation(&h2, ctx);
++    ctx.run_jobs_with_evaluation(&h2).unwrap();
++    assert_eq!(p2.state(), PromiseState::Fulfilled(JsValue::undefined()));
++    assert_eq!(
++        m2.namespace(ctx).get(js_string!("v"), ctx).unwrap(),
++        JsValue::from(5)
++    );
++    check_clean(ctx);
++}
++
++#[test]
++fn default_reason_strings() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    h.cancel();
++    let err = ctx
++        .eval_with_evaluation(Source::from_bytes("1"), &h)
++        .unwrap_err();
++    assert!(err.to_string().contains("AbortError"), "{err}");
++    let r = h.cancellation_reason(ctx).unwrap();
++    assert!(r.display().to_string().contains("AbortError"));
++    assert!(
++        r.to_string(ctx)
++            .unwrap()
++            .to_std_string_escaped()
++            .contains("AbortError")
++    );
++    assert!(
++        format!(
++            "{:?}",
++            JsError::from_opaque(r.clone()).try_native(ctx).unwrap()
++        )
++        .contains("AbortError")
++    );
++}
++
++#[test]
++fn sync_module_settles_immediately() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    let m = Module::parse(Source::from_bytes("globalThis.s = 1;"), None, ctx).unwrap();
++    m.load(ctx);
++    ctx.run_jobs().unwrap();
++    m.link(ctx).unwrap();
++    let p = m.evaluate_with_evaluation(&h, ctx).unwrap();
++    assert_eq!(p.state(), PromiseState::Fulfilled(JsValue::undefined()));
++    let m = Module::parse(Source::from_bytes("throw 7"), None, ctx).unwrap();
++    m.load(ctx);
++    ctx.run_jobs().unwrap();
++    m.link(ctx).unwrap();
++    let p = m.evaluate_with_evaluation(&h, ctx).unwrap();
++    assert_eq!(p.state(), PromiseState::Rejected(JsValue::from(7)));
++}
++
++struct CancellingLoader {
++    inner: Rc<MapModuleLoader>,
++    handle: RefCell<Option<EvaluationHandle>>,
++}
++
++impl ModuleLoader for CancellingLoader {
++    async fn load_imported_module(
++        self: Rc<Self>,
++        referrer: Referrer,
++        request: ModuleRequest,
++        context: &RefCell<&mut Context>,
++    ) -> JsResult<Module> {
++        if let Some(h) = self.handle.borrow().as_ref() {
++            h.cancel_with_reason(js_string!("during-load"));
++        }
++        self.inner
++            .clone()
++            .load_imported_module(referrer, request, context)
++            .await
++    }
++}
++
++fn setup() -> (Context, Rc<CancellingLoader>) {
++    let loader = Rc::new(CancellingLoader {
++        inner: Rc::new(MapModuleLoader::new()),
++        handle: RefCell::new(None),
++    });
++    let mut ctx = ContextBuilder::new()
++        .module_loader(loader.clone())
++        .build()
++        .unwrap();
++    let dep = Module::parse(
++        Source::from_bytes("globalThis.dep = true; export const x = 1;"),
++        None,
++        &mut ctx,
++    )
++    .unwrap();
++    loader.inner.insert("dep.js", dep);
++    (ctx, loader)
++}
++
++#[test]
++fn cancelled_during_load() {
++    let (mut ctx, loader) = setup();
++    let ctx = &mut ctx;
++    let h = ctx.new_evaluation_handle();
++    *loader.handle.borrow_mut() = Some(h.clone());
++    let m = Module::parse(
++        Source::from_bytes("import { x } from 'dep.js'; globalThis.main = x;"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let p = m.load_link_evaluate_with_evaluation(&h, ctx);
++    ctx.run_jobs().unwrap();
++    assert_eq!(
++        p.state(),
++        PromiseState::Rejected(js_string!("during-load").into())
++    );
++    assert!(
++        ctx.global_object()
++            .get(js_string!("dep"), ctx)
++            .unwrap()
++            .is_undefined()
++    );
++    assert!(
++        ctx.global_object()
++            .get(js_string!("main"), ctx)
++            .unwrap()
++            .is_undefined()
++    );
++}
++
++#[test]
++fn dep_graph_ok() {
++    let (mut ctx, _loader) = setup();
++    let ctx = &mut ctx;
++    let h = ctx.new_evaluation_handle();
++    let m = Module::parse(
++        Source::from_bytes("import { x } from 'dep.js'; globalThis.main = x;"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let p = m.load_link_evaluate_with_evaluation(&h, ctx);
++    ctx.run_jobs().unwrap();
++    assert_eq!(p.state(), PromiseState::Fulfilled(JsValue::undefined()));
++    assert_eq!(
++        ctx.global_object().get(js_string!("main"), ctx).unwrap(),
++        JsValue::from(1)
++    );
++}
++
++#[test]
++fn cancelled_after_load_before_evaluate() {
++    let (mut ctx, _loader) = setup();
++    let ctx = &mut ctx;
++    let h = ctx.new_evaluation_handle();
++    let m = Module::parse(
++        Source::from_bytes("import { x } from 'dep.js'; globalThis.main = x;"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let p = m.load_link_evaluate_with_evaluation(&h, ctx);
++    // Drive load completion without evaluating: run jobs from an unrelated loop step.
++    h.cancel_with_reason(js_string!("late"));
++    ctx.run_jobs().unwrap();
++    assert_eq!(p.state(), PromiseState::Rejected(js_string!("late").into()));
++    assert!(
++        ctx.global_object()
++            .get(js_string!("dep"), ctx)
++            .unwrap()
++            .is_undefined()
++    );
++}
++
++#[test]
++fn run_jobs_with_evaluation_keeps_job_associations() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++
++    // Unassociated jobs are not associated with the handle passed to
++    // `run_jobs_with_evaluation`, so they keep running after it gets cancelled.
++    ctx.eval(Source::from_bytes(
++        "globalThis.out = [];
++         Promise.resolve().then(() => { out.push(1); cancel(); out.push(2); });
++         Promise.resolve().then(() => out.push(3));",
++    ))
++    .unwrap();
++    ctx.run_jobs_with_evaluation(&h).unwrap();
++    assert_eq!(out(ctx), "1,2,3");
++    check_clean(ctx);
++
++    // Jobs associated with the cancelled handle are skipped, while jobs associated with
++    // other handles and unassociated jobs keep running.
++    let other = ctx.new_evaluation_handle();
++    let counter = Rc::new(Cell::new(0));
++    let h = ctx.new_evaluation_handle();
++    {
++        let captured = h.clone();
++        ctx.enqueue_job_with_evaluation(
++            PromiseJob::new(move |_| {
++                captured.cancel();
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &h,
++        )
++        .unwrap();
++    }
++    ctx.enqueue_job_with_evaluation(counter_job(&counter), &h)
++        .unwrap();
++    ctx.enqueue_job_with_evaluation(counter_job(&counter), &other)
++        .unwrap();
++    ctx.enqueue_job(counter_job(&counter));
++    ctx.run_jobs_with_evaluation(&h).unwrap();
++    assert_eq!(counter.get(), 2);
++}
++
++#[test]
++fn reaction_registered_outside_settled_under_handle() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    let (p, fns) = JsPromise::new_pending(ctx);
++    ctx.register_global_property(js_string!("hp"), p, Attribute::all())
++        .unwrap();
++    ctx.register_global_property(js_string!("resolveHp"), fns.resolve, Attribute::all())
++        .unwrap();
++    ctx.eval(Source::from_bytes(
++        "globalThis.out = [];
++         hp.then(() => out.push('then'));
++         globalThis.done = (async () => { await hp; out.push('a'); await null; out.push('b'); })();
++         done.catch(e => out.push('rejected ' + e));",
++    ))
++    .unwrap();
++    // The reactions belong to the code that registered them, which didn't run under `h`, so
++    // settling the promise under `h` and cancelling `h` doesn't affect them.
++    ctx.eval_with_evaluation(
++        Source::from_bytes("resolveHp(); Promise.resolve().then(() => cancel());"),
++        &h,
++    )
++    .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(out(ctx), "then,a,b");
++    check_clean(ctx);
++}
++
++#[test]
++fn module_promise_settles_despite_unrelated_cancellation() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    let unrelated = ctx.new_evaluation_handle();
++    let m = Module::parse(
++        Source::from_bytes("await null; globalThis.done = true;"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let p = m.load_link_evaluate_with_evaluation(&h, ctx);
++    {
++        let unrelated = unrelated.clone();
++        ctx.enqueue_job(
++            PromiseJob::new(move |_| {
++                unrelated.cancel();
++                Ok(JsValue::undefined())
++            })
++            .into(),
++        );
++    }
++    ctx.run_jobs_with_evaluation(&unrelated).unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(p.state(), PromiseState::Fulfilled(JsValue::undefined()));
++}
++
++fn panic_setup() -> (Context, EvaluationHandle) {
++    let mut ctx = Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(&mut ctx, &h);
++    ctx.eval(Source::from_bytes("globalThis.out = []")).unwrap();
++    (ctx, h)
++}
++
++fn panic_after(ctx: &mut Context) {
++    assert_eq!(ctx.stack_trace().count(), 0);
++    ctx.run_jobs().unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes("[1,2].map(x=>x+1).join()"))
++            .unwrap()
++            .to_string(ctx)
++            .unwrap()
++            .to_std_string_escaped(),
++        "2,3"
++    );
++    let s = ctx
++        .eval(Source::from_bytes("String(out)"))
++        .unwrap()
++        .to_string(ctx)
++        .unwrap()
++        .to_std_string_escaped();
++    assert!(!s.contains("BAD"), "{s}");
++}
++
++const PANIC_SCRIPTS: &[&str] = &[
++    "(async () => { cancel(); out.push('BAD'); })()",
++    "(async () => { await 0; cancel(); out.push('BAD'); })()",
++    "(async function* () { cancel(); out.push('BAD'); })().next()",
++    "(async function* () { await 0; cancel(); out.push('BAD'); yield 1 })().next()",
++    "(async function* () { yield 1; cancel(); out.push('BAD'); })().next().then(() => 0); ",
++    "(async () => { for await (const x of [1,2]) { cancel(); out.push('BAD'); } })()",
++    "Promise.all([1, Promise.resolve().then(() => { cancel(); out.push('BAD') })])",
++    "new Promise(r => { cancel(); out.push('BAD'); })",
++    "function* g() { try { yield 1 } finally { out.push('BAD') } } const it = g(); it.next(); cancel(); it.return();",
++    "(async () => { try { await 0; cancel(); } finally { out.push('BAD') } })()",
++    "[3,1,2].sort((a, b) => { cancel(); out.push('BAD'); return a - b; })",
++    "new Proxy({}, { get() { cancel(); out.push('BAD'); } }).x",
++    "Array.from({ length: 3 }, () => { cancel(); out.push('BAD'); })",
++    "(class { static { cancel(); out.push('BAD'); } })",
++    "eval('cancel(); out.push(\"BAD\")')",
++];
++
++#[test]
++fn scripts_do_not_panic() {
++    for src in PANIC_SCRIPTS {
++        let (mut ctx, h) = panic_setup();
++        let r = ctx.eval_with_evaluation(Source::from_bytes(*src), &h);
++        ctx.run_jobs().unwrap();
++        drop(r);
++        panic_after(&mut ctx);
++    }
++}
++
++const PANIC_MODULES: &[&str] = &[
++    "cancel(); out.push('BAD');",
++    "cancel(); out.push('BAD'); await 1;",
++    "await 1; cancel(); out.push('BAD');",
++    "await 1; cancel(); out.push('BAD'); await 2;",
++    "export default await (async () => { cancel(); out.push('BAD'); })();",
++];
++
++#[test]
++fn modules_do_not_panic() {
++    for src in PANIC_MODULES {
++        for lle in [true, false] {
++            let (mut ctx, h) = panic_setup();
++            let m = Module::parse(Source::from_bytes(*src), None, &mut ctx).unwrap();
++            let p = if lle {
++                m.load_link_evaluate_with_evaluation(&h, &mut ctx)
++            } else {
++                m.load(&mut ctx);
++                ctx.run_jobs().unwrap();
++                m.link(&mut ctx).unwrap();
++                m.evaluate_with_evaluation(&h, &mut ctx).unwrap()
++            };
++            ctx.run_jobs().unwrap();
++            assert_eq!(
++                p.state(),
++                PromiseState::Rejected(js_string!("R").into()),
++                "{src}"
++            );
++            panic_after(&mut ctx);
++        }
++    }
++}
++
++fn import_setup() -> (Context, EvaluationHandle) {
++    let loader = Rc::new(MapModuleLoader::new());
++    let mut ctx = ContextBuilder::new()
++        .module_loader(loader.clone())
++        .build()
++        .unwrap();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(&mut ctx, &h);
++    ctx.eval(Source::from_bytes("globalThis.out = []")).unwrap();
++    for (name, src) in [
++        ("sync.js", "cancel(); out.push('BAD'); export const a = 1;"),
++        (
++            "tla.js",
++            "cancel(); out.push('BAD'); await 1; export const a = 1;",
++        ),
++        (
++            "tla2.js",
++            "await 1; cancel(); out.push('BAD'); export const a = 1;",
++        ),
++        ("ok.js", "export const a = 1;"),
++    ] {
++        let m = Module::parse(Source::from_bytes(src), None, &mut ctx).unwrap();
++        loader.insert(name, m);
++    }
++    (ctx, h)
++}
++
++fn import_after(ctx: &mut Context) {
++    assert_eq!(ctx.stack_trace().count(), 0);
++    ctx.run_jobs().unwrap();
++    let s = ctx
++        .eval(Source::from_bytes("String(out)"))
++        .unwrap()
++        .to_string(ctx)
++        .unwrap()
++        .to_std_string_escaped();
++    assert!(!s.contains("BAD"), "{s}");
++    // Fresh handle still works with async machinery.
++    let h2 = ctx.new_evaluation_handle();
++    ctx.eval_with_evaluation(Source::from_bytes(
++        "globalThis.ok2 = false; (async function*(){ yield await 1; })().next().then(() => import('ok.js')).then(m => { ok2 = m.a === 1 })"
++    ), &h2).unwrap();
++    ctx.run_jobs_with_evaluation(&h2).unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes("ok2")).unwrap(),
++        JsValue::from(true)
++    );
++}
++
++const IMPORT_SCRIPTS: &[&str] = &[
++    "import('sync.js').then(() => out.push('BAD'), () => out.push('BAD2'))",
++    "import('tla.js').then(() => out.push('BAD'))",
++    "import('tla2.js').then(() => out.push('BAD'))",
++    "(async function* () { yield* (async function*(){ await 0; cancel(); out.push('BAD'); yield 1 })(); })().next()",
++    "(async () => { for await (const x of [Promise.resolve(1)]) { cancel(); out.push('BAD'); } })()",
++    "Array.fromAsync ? Array.fromAsync([1], async x => { cancel(); out.push('BAD') }) : cancel()",
++    "globalThis.g = (async function* () { yield 1; cancel(); out.push('BAD'); yield 2; })(); g.next(); g.next(); g.next();",
++    "globalThis.sg = (function* () { yield 1; cancel(); out.push('BAD'); yield 2; })(); sg.next(); sg.next();",
++    "for (const x of (function*(){ try { yield 1; yield 2 } finally { out.push('BAD') } })()) { cancel(); }",
++    "Promise.resolve().then(() => { throw 1 }).catch(() => { cancel(); out.push('BAD') })",
++    "(async () => { await Promise.reject(1).catch(() => {}); cancel(); out.push('BAD') })()",
++];
++
++#[test]
++fn imports_and_generators_do_not_panic() {
++    for src in IMPORT_SCRIPTS {
++        let (mut ctx, h) = import_setup();
++        drop(ctx.eval_with_evaluation(Source::from_bytes(*src), &h));
++        ctx.run_jobs().unwrap();
++        // reuse leftover generators from unassociated code
++        drop(ctx.eval(Source::from_bytes("if (globalThis.g) { g.next(); g.return(5); } if (globalThis.sg) { try { sg.next() } catch {} }")));
++        ctx.run_jobs().unwrap();
++        import_after(&mut ctx);
++    }
++}
++
++#[test]
++fn api_flexibility() {
++    let context = &mut Context::default();
++    let parent = context.new_evaluation_handle();
++    let by_ref = context.new_child_evaluation_handle(&parent);
++    let by_value = context.new_child_evaluation_handle(parent.clone());
++    assert!(parent.cancel_with_reason(1));
++    assert!(by_ref.is_cancelled() && by_value.is_cancelled());
++
++    // `cancellation_reason` works with both shared and exclusive references.
++    let shared: &Context = context;
++    assert_eq!(by_ref.cancellation_reason(shared), Some(JsValue::from(1)));
++    assert_eq!(
++        by_value.cancellation_reason(context),
++        Some(JsValue::from(1))
++    );
++
++    // Handles can be stored as host data.
++    context.insert_data(parent.clone());
++    assert!(
++        context
++            .get_data::<EvaluationHandle>()
++            .unwrap()
++            .is_cancelled()
++    );
++}
++
++fn eval_string(ctx: &mut Context, src: &str) -> String {
++    ctx.eval(Source::from_bytes(src))
++        .unwrap()
++        .to_string(ctx)
++        .unwrap()
++        .to_std_string_escaped()
++}
++
++#[test]
++fn cancelled_async_function_promise_settles() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "globalThis.out = [];
++             globalThis.p = (async () => { await 0; cancel(); out.push('BAD'); })();
++             p.then(() => out.push('BAD then'));",
++        ),
++        &h,
++    )
++    .unwrap();
++    // Reactions registered by unrelated code still observe the rejection.
++    ctx.eval(Source::from_bytes("p.catch(e => out.push('caught ' + e))"))
++        .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(eval_string(ctx, "String(out)"), "caught R");
++    check_clean(ctx);
++}
++
++#[test]
++fn cancelled_async_generator_settles() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "globalThis.out = [];
++             globalThis.g = (async function* () { await 0; cancel(); out.push('BAD'); yield 1; })();
++             globalThis.first = g.next();
++             globalThis.second = g.next();",
++        ),
++        &h,
++    )
++    .unwrap();
++    ctx.eval(Source::from_bytes(
++        "first.then(() => out.push('BAD'), e => out.push('first ' + e));
++         second.then(r => out.push('second ' + r.done));",
++    ))
++    .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(eval_string(ctx, "String(out)"), "first R,second true");
++
++    // The generator is completed.
++    ctx.eval(Source::from_bytes(
++        "g.next().then(r => out.push('third ' + r.done))",
++    ))
++    .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(
++        eval_string(ctx, "String(out)"),
++        "first R,second true,third true"
++    );
++    check_clean(ctx);
++}
++
++#[test]
++fn cancelled_tla_module_records_error() {
++    let loader = Rc::new(MapModuleLoader::new());
++    let ctx = &mut ContextBuilder::new()
++        .module_loader(loader.clone())
++        .build()
++        .unwrap();
++    let h = ctx.new_evaluation_handle();
++    register_cancel_r(ctx, &h);
++    ctx.eval(Source::from_bytes("globalThis.out = []")).unwrap();
++    let dep = Module::parse(
++        Source::from_bytes("await null; cancel(); out.push('BAD'); export const a = 1;"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    loader.insert("dep.js", dep);
++
++    let main = Module::parse(
++        Source::from_bytes("import { a } from 'dep.js'; out.push('BAD main');"),
++        None,
++        ctx,
++    )
++    .unwrap();
++    let promise = main.load_link_evaluate_with_evaluation(&h, ctx);
++    ctx.run_jobs().unwrap();
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("R").into())
++    );
++
++    // Importing the cancelled module later fails with its evaluation error instead of hanging.
++    let fresh = ctx.new_evaluation_handle();
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "import('dep.js').then(() => out.push('BAD'), e => out.push('import ' + e))",
++        ),
++        &fresh,
++    )
++    .unwrap();
++    ctx.run_jobs_with_evaluation(&fresh).unwrap();
++    assert_eq!(eval_string(ctx, "String(out)"), "import R");
++    check_clean(ctx);
++}
++
++#[test]
++fn async_jobs_skipped_mid_drain() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    let log = Rc::new(RefCell::new(Vec::new()));
++    for i in 0..3 {
++        let log = log.clone();
++        let h2 = h.clone();
++        ctx.enqueue_job_with_evaluation(
++            crate::job::NativeAsyncJob::new(async move |_| {
++                log.borrow_mut().push(i);
++                if i == 0 {
++                    h2.cancel();
++                }
++                Ok(JsValue::undefined())
++            })
++            .into(),
++            &h,
++        )
++        .unwrap();
++    }
++    ctx.run_jobs().unwrap();
++    assert_eq!(*log.borrow(), vec![0]);
++}
++
++#[test]
++fn unassociated_jobs_run_without_current_handle() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    // A native function running under `h` cancels it and drains the queue: unrelated jobs
++    // must not be affected by `h`.
++    let drain = NativeFunction::from_copy_closure_with_captures(
++        |_, _, h: &EvaluationHandle, ctx| {
++            h.cancel();
++            ctx.run_jobs()?;
++            Ok(JsValue::undefined())
++        },
++        h.clone(),
++    )
++    .to_js_function(ctx.realm());
++    ctx.register_global_property(js_string!("drain"), drain, Attribute::all())
++        .unwrap();
++    ctx.eval(Source::from_bytes(
++        "globalThis.out = []; Promise.resolve().then(() => out.push('free'));",
++    ))
++    .unwrap();
++    let err = ctx
++        .eval_with_evaluation(Source::from_bytes("drain(); out.push('BAD')"), &h)
++        .unwrap_err();
++    assert!(err.to_string().contains("AbortError"));
++    assert_eq!(out(ctx), "free");
++    check_clean(ctx);
++}
++
++#[test]
++fn failed_run_jobs_with_evaluation_rejects_pending_module() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    let (p, _fns) = JsPromise::new_pending(ctx);
++    ctx.register_global_property(js_string!("hp"), p, Attribute::all())
++        .unwrap();
++    let m = Module::parse(Source::from_bytes("await hp;"), None, ctx).unwrap();
++    let promise = m.load_link_evaluate_with_evaluation(&h, ctx);
++    ctx.run_jobs().unwrap();
++    assert_eq!(promise.state(), PromiseState::Pending);
++
++    let counter = Rc::new(Cell::new(0));
++    ctx.enqueue_job(counter_job(&counter));
++    h.cancel_with_reason(js_string!("stop"));
++    assert!(ctx.run_jobs_with_evaluation(&h).is_err());
++    assert_eq!(counter.get(), 0);
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("stop").into())
++    );
++}
++
++#[test]
++fn bodies_awaiting_skipped_jobs_settle() {
++    let loader = Rc::new(MapModuleLoader::new());
++    let ctx = &mut ContextBuilder::new()
++        .module_loader(loader.clone())
++        .build()
++        .unwrap();
++    let h = ctx.new_evaluation_handle();
++    ctx.eval(Source::from_bytes("globalThis.out = []")).unwrap();
++
++    // Both bodies await promises that can only settle through jobs associated with `h`.
++    let dep = Module::parse(
++        Source::from_bytes(
++            "await Promise.resolve().then(() => out.push('BAD then')); out.push('BAD'); export const a = 1;",
++        ),
++        None,
++        ctx,
++    )
++    .unwrap();
++    loader.insert("dep.js", dep.clone());
++    dep.load(ctx);
++    ctx.run_jobs().unwrap();
++    dep.link(ctx).unwrap();
++    // The module body runs until its `await`.
++    let promise = dep.evaluate_with_evaluation(&h, ctx).unwrap();
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "globalThis.f = (async () => { await Promise.resolve().then(() => out.push('BAD f')); out.push('BAD'); })();",
++        ),
++        &h,
++    )
++    .unwrap();
++    ctx.eval(Source::from_bytes("f.catch(e => out.push('f ' + e))"))
++        .unwrap();
++
++    // Cancel before any of those jobs run.
++    h.cancel_with_reason(js_string!("R"));
++    ctx.run_jobs().unwrap();
++
++    assert_eq!(
++        promise.state(),
++        PromiseState::Rejected(js_string!("R").into())
++    );
++    assert_eq!(out(ctx), "f R");
++
++    // The module records are settled: importing the module later fails instead of hanging.
++    let fresh = ctx.new_evaluation_handle();
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "import('dep.js').then(() => out.push('BAD'), e => out.push('import ' + e))",
++        ),
++        &fresh,
++    )
++    .unwrap();
++    ctx.run_jobs_with_evaluation(&fresh).unwrap();
++    assert_eq!(out(ctx), "f R,import R");
++    check_clean(ctx);
++}
++
++#[test]
++fn many_awaits_do_not_accumulate() {
++    let ctx = &mut Context::default();
++    let h = ctx.new_evaluation_handle();
++    ctx.eval_with_evaluation(
++        Source::from_bytes(
++            "globalThis.n = 0; (async () => { for (let i = 0; i < 10000; i++) { await null; n++; } })();",
++        ),
++        &h,
++    )
++    .unwrap();
++    ctx.run_jobs().unwrap();
++    assert_eq!(
++        ctx.eval(Source::from_bytes("n")).unwrap(),
++        JsValue::from(10000)
++    );
++    assert!(ctx.suspended_awaits.len() < 64 * 2);
++}
+diff --git a/core/engine/src/tests/mod.rs b/core/engine/src/tests/mod.rs
+index 2bf44f02..7fb14cb6 100644
+--- a/core/engine/src/tests/mod.rs
++++ b/core/engine/src/tests/mod.rs
+@@ -7,6 +7,7 @@ mod async_generator;
+ mod class;
+ mod control_flow;
+ mod env;
++mod evaluation;
+ mod function;
+ mod generators;
+ mod iterators;
+diff --git a/core/engine/src/vm/completion_record.rs b/core/engine/src/vm/completion_record.rs
+index 92b42c8a..2867c346 100644
+--- a/core/engine/src/vm/completion_record.rs
++++ b/core/engine/src/vm/completion_record.rs
+@@ -31,10 +31,6 @@ unsafe impl Trace for CompletionRecord {
+ 
+ // ---- `CompletionRecord` methods ----
+ impl CompletionRecord {
+-    pub(crate) const fn is_throw_completion(&self) -> bool {
+-        matches!(self, Self::Throw(_))
+-    }
+-
+     /// This function will consume the current `CompletionRecord` and return a `JsResult<JsValue>`
+     // NOTE: rustc bug around evaluating destructors that prevents this from being a const function.
+     // Related issue(s):
+diff --git a/core/engine/src/vm/mod.rs b/core/engine/src/vm/mod.rs
+index f01c9bb4..854e82bf 100644
+--- a/core/engine/src/vm/mod.rs
++++ b/core/engine/src/vm/mod.rs
+@@ -703,6 +703,13 @@ impl Context {
+     where
+         F: FnOnce(&mut Context, Opcode) -> ControlFlow<CompletionRecord>,
+     {
++        // Cancellation checkpoint.
++        if let Some(handle) = &self.evaluation
++            && handle.is_cancelled()
++        {
++            return self.handle_error(crate::error::EngineError::Cancelled.into());
++        }
++
+         #[cfg(feature = "fuzz")]
+         {
+             use crate::error::EngineError;
+diff --git a/core/engine/src/vm/opcode/await/mod.rs b/core/engine/src/vm/opcode/await/mod.rs
+index 2dce3496..0e0a11a6 100644
+--- a/core/engine/src/vm/opcode/await/mod.rs
++++ b/core/engine/src/vm/opcode/await/mod.rs
+@@ -2,12 +2,14 @@ use super::RegisterOperand;
+ use crate::{
+     Context, JsArgs, JsExpect, JsResult, JsValue,
+     builtins::{
+-        Promise, async_generator::AsyncGenerator, generator::GeneratorContext,
+-        promise::PromiseCapability,
++        Promise,
++        async_generator::AsyncGenerator,
++        generator::GeneratorContext,
++        promise::{PromiseCapability, PromiseState},
+     },
+     js_string,
+     native_function::NativeFunction,
+-    object::FunctionObjectBuilder,
++    object::{FunctionObjectBuilder, JsObject},
+     vm::{CompletionRecord, GeneratorResumeKind, opcode::Operation},
+ };
+ use boa_gc::Gc;
+@@ -61,29 +63,35 @@ impl Await {
+                     // b. Suspend prevContext.
+                     // c. Push asyncContext onto the execution context stack; asyncContext is now the running execution context.
+                     // d. Resume the suspended evaluation of asyncContext using NormalCompletion(value) as the result of the operation that suspended it.
+-                    let mut r#gen = captures.take().expect("should only run once");
++                    let (captures, return_value) = captures;
++                    // The async context could have already been resumed by a cancellation.
++                    let Some(mut r#gen) = captures.take() else {
++                        return Ok(JsValue::undefined());
++                    };
+ 
+                     // NOTE: We need to get the object before resuming, since it could clear the stack.
+                     let async_generator = r#gen.async_generator_object()?;
+ 
+-                    r#gen.resume(
++                    let result = r#gen.resume(
+                         Some(args.get_or_undefined(0).clone()),
+                         GeneratorResumeKind::Normal,
+                         context,
+                     );
+ 
+-                    if let Some(async_generator) = async_generator {
++                    if let Some(async_generator) = &async_generator {
+                         async_generator
+                             .downcast_mut::<AsyncGenerator>()
+                             .expect("must be async generator")
+                             .context = Some(r#gen);
+                     }
+ 
++                    handle_resume_result(result, async_generator, return_value, context)?;
++
+                     // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
+                     // f. Return undefined.
+                     Ok(JsValue::undefined())
+                 },
+-                captures.clone(),
++                (captures.clone(), return_value.clone()),
+             ),
+         )
+         .name(js_string!())
+@@ -102,47 +110,107 @@ impl Await {
+                     // d. Resume the suspended evaluation of asyncContext using ThrowCompletion(reason) as the result of the operation that suspended it.
+                     // e. Assert: When we reach this step, asyncContext has already been removed from the execution context stack and prevContext is the currently running execution context.
+                     // f. Return undefined.
+-                    let mut r#gen = captures.take().expect("should only run once");
++                    let (captures, return_value) = captures;
++                    // The async context could have already been resumed by a cancellation.
++                    let Some(mut r#gen) = captures.take() else {
++                        return Ok(JsValue::undefined());
++                    };
+ 
+                     // NOTE: We need to get the object before resuming, since it could clear the stack.
+                     let async_generator = r#gen.async_generator_object()?;
+ 
+-                    r#gen.resume(
++                    let result = r#gen.resume(
+                         Some(args.get_or_undefined(0).clone()),
+                         GeneratorResumeKind::Throw,
+                         context,
+                     );
+ 
+-                    if let Some(async_generator) = async_generator {
++                    if let Some(async_generator) = &async_generator {
+                         async_generator
+                             .downcast_mut::<AsyncGenerator>()
+                             .expect("must be async generator")
+                             .context = Some(r#gen);
+                     }
+ 
++                    handle_resume_result(result, async_generator, return_value, context)?;
++
+                     Ok(JsValue::undefined())
+                 },
+-                captures,
++                (captures.clone(), return_value.clone()),
+             ),
+         )
+         .name(js_string!())
+         .length(1)
+         .build();
+ 
++        // If the async context is suspended under an evaluation handle, remember it, so that it
++        // can be resumed (and immediately stopped) if the handle gets cancelled while the
++        // awaited promise can no longer settle (e.g. it depends on skipped jobs).
++        if let Some(handle) = context.evaluation.clone() {
++            context.track_suspended_await(&handle, captures, on_rejected.clone().into());
++        }
++
+         // 7. Perform PerformPromiseThen(promise, onFulfilled, onRejected).
+-        Promise::perform_promise_then(
+-            &promise,
+-            Some(on_fulfilled),
+-            Some(on_rejected),
+-            None,
+-            context,
+-        );
++        // Resuming the async context must happen even if the current evaluation gets cancelled,
++        // in order to settle the promise of the async function instead of leaving it pending.
++        context.observing(|context| {
++            Promise::perform_promise_then(
++                &promise,
++                Some(on_fulfilled),
++                Some(on_rejected),
++                None,
++                context,
++            );
++        });
+ 
+         context.vm.set_return_value(return_value);
+         context.handle_yield()
+     }
+ }
+ 
++/// Handles the completion of resuming an async context after an `await`.
++///
++/// Normal completions and catchable errors are handled by the async context itself. The only
++/// completions that reach this point are uncatchable errors, which skipped the handlers of the
++/// async body. If the body was stopped by a cancellation checkpoint, the promise of the async
++/// body (or the pending request of the async generator) is rejected with the cancellation reason.
++fn handle_resume_result(
++    result: CompletionRecord,
++    async_generator: Option<JsObject>,
++    return_value: &JsValue,
++    context: &mut Context,
++) -> JsResult<()> {
++    let CompletionRecord::Throw(err) = result else {
++        return Ok(());
++    };
++
++    if let Some(async_generator) = async_generator {
++        let async_generator = async_generator
++            .downcast::<AsyncGenerator>()
++            .ok()
++            .js_expect("must be async generator")?;
++        // Errors other than cancellations keep being ignored, as before.
++        drop(AsyncGenerator::abort(&async_generator, err, context));
++        return Ok(());
++    }
++
++    let err = context.cancellation_into_reason(err);
++    if err.is_catchable()
++        && let Some(promise) = return_value
++            .as_object()
++            .and_then(|promise| promise.downcast::<Promise>().ok())
++        && matches!(promise.borrow().data().state(), PromiseState::Pending)
++    {
++        let reason = err.into_opaque(context)?;
++        context.without_evaluation(|context| {
++            Promise::create_resolving_functions(&promise, context)
++                .reject
++                .call(&JsValue::undefined(), &[reason], context)
++        })?;
++    }
++    Ok(())
++}
++
+ impl Operation for Await {
+     const NAME: &'static str = "Await";
+     const INSTRUCTION: &'static str = "INST - Await";
+diff --git a/core/engine/src/vm/opcode/call/mod.rs b/core/engine/src/vm/opcode/call/mod.rs
+index 891ac4ef..7711cbfd 100644
+--- a/core/engine/src/vm/opcode/call/mod.rs
++++ b/core/engine/src/vm/opcode/call/mod.rs
+@@ -509,13 +509,17 @@ async fn load_dyn_import(
+                 .build();
+ 
+                 // f. Perform PerformPromiseThen(evaluatePromise, onFulfilled, onRejected).
+-                Promise::perform_promise_then(
+-                    &evaluate,
+-                    Some(fulfill),
+-                    Some(on_rejected.clone()),
+-                    None,
+-                    context,
+-                );
++                // These reactions settle the promise returned by `import()`, so they must run
++                // even if the current evaluation gets cancelled.
++                context.observing(|context| {
++                    Promise::perform_promise_then(
++                        &evaluate,
++                        Some(fulfill),
++                        Some(on_rejected.clone()),
++                        None,
++                        context,
++                    );
++                });
+ 
+                 // g. Return unused.
+                 Ok(JsValue::undefined())
+@@ -526,13 +530,11 @@ async fn load_dyn_import(
+     .build();
+ 
+     // 8. Perform PerformPromiseThen(loadPromise, linkAndEvaluate, onRejected).
+-    Promise::perform_promise_then(
+-        &load,
+-        Some(link_evaluate),
+-        Some(on_rejected),
+-        None,
+-        &mut context.borrow_mut(),
+-    );
++    // These reactions settle the promise returned by `import()`, so they must run even if the
++    // current evaluation gets cancelled.
++    context.borrow_mut().observing(|context| {
++        Promise::perform_promise_then(&load, Some(link_evaluate), Some(on_rejected), None, context);
++    });
+ 
+     // 9. Return unused.
+     Ok(())

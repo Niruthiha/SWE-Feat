@@ -1,0 +1,72 @@
+ASSISTANT: No details again, so I'll keep hunting with the fault-injection sweep, now with a stronger invariant than before. Until now the sweep checked that nothing runs after a cancellation. It never checked that every host-observable promise eventually **settles**, and that's where the last three bugs were. New sweep:
+- Expose `main()`'s promise to the host.
+- Cancel at every tick K, and also cancel from the host **between** job runs.
+- Optionally force a full GC at every tick, to shake out weak-reference bugs.
+- Require `main()`'s promise to never be left pending. 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/evaltest/tests /tmp/evaltest/src && cd /tmp/evaltest && printf '[package]\\nname = \"evaltest\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n\\n[dependencies]\\nboa_engine = { path = \"/app/core/engine\" }\\n\\n[workspace]\\n' > Cargo.toml && echo > src/lib.rs && cp /app/Cargo.lock . && python3 - <<'E'\nsrc=open('/app/core/engine/src/tests/evaluation.rs').read()\ni=src.index('const FAULT_INJECTION_PROGRAM: &str = r#\"{'); j=src.index('\"#;',i)+3\nprogram=src[i:j]\n# expose main promise to host\nprogram=program.replace(\"main().then(\",\"globalThis.mainPromise = main(); mainPromise.then(\")\ntest=r'''\nuse std::{cell::{Cell, RefCell}, rc::Rc};\nuse boa_engine::{Context, EvaluationHandle, JsValue, Module, NativeFunction, Source, builtins::promise::PromiseState,\n    context::ContextBuilder, js_string, module::MapModuleLoader, object::builtins::JsPromise, property::Attribute};\n'''+program+r'''\nstruct Setup { ctx: Context, ticks: Rc<Cell<u32>>, target: Rc<RefCell<Option<(u32, EvaluationHandle, bool)>>> }\n\nfn setup() -> Setup {\n    let loader = Rc::new(MapModuleLoader::new());\n    let mut ctx = ContextBuilder::new().module_loader(loader.clone()).build().unwrap();\n    let ticks = Rc::new(Cell::new(0u32));\n    let target: Rc<RefCell<Option<(u32, EvaluationHandle, bool)>>> = Rc::default();\n    let (t, tg) = (ticks.clone(), target.clone());\n    let tick = unsafe { NativeFunction::from_closure(move |_, _, _| {\n        t.set(t.get() + 1);\n        if let Some((k, h, gc)) = tg.borrow().as_ref() {\n            if *gc { boa_engine::gc::force_collect(); }\n            if t.get() == *k { h.cancel_with_reason(js_string!(\"K\")); }\n        }\n        Ok(JsValue::undefined())\n    }) }.to_js_function(ctx.realm());\n    ctx.register_global_property(js_string!(\"tick\"), tick, Attribute::all()).unwrap();\n    for (name, src) in [(\"tla.js\", \"tick(); await null; tick(); export const a = 1;\"), (\"sync.js\", \"tick(); export const b = 2;\")] {\n        let m = Module::parse(Source::from_bytes(src), None, &mut ctx).unwrap();\n        loader.insert(name, m);\n    }\n    Setup { ctx, ticks, target }\n}\n\nfn main_state(ctx: &mut Context) -> Option<PromiseState> {\n    let v = ctx.eval(Source::from_bytes(\"globalThis.mainPromise\")).unwrap();\n    v.as_object().map(|o| JsPromise::from_object(o.clone()).unwrap().state())\n}\n\n#[test]\nfn every_tick_settles_everything() {\n    let mut s = setup();\n    let h = s.ctx.new_evaluation_handle();\n    s.ctx.eval_with_evaluation(Source::from_bytes(FAULT_INJECTION_PROGRAM), &h).unwrap();\n    s.ctx.run_jobs().unwrap();\n    assert_eq!(main_state(&mut s.ctx), Some(PromiseState::Fulfilled(JsValue::undefined())));\n    let total = s.ticks.get();\n    let mut checked = 0;\n    for gc in [false, true] {\n        for child in [false, true] {\n            for k in 1..=total {\n                let mut s = setup();\n                let parent = s.ctx.new_evaluation_handle();\n                let h = ... [3274 more chars] 
+
+TOOL RESULT: checked 200 cancellation scenarios
+test every_tick_settles_everything ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.54s
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='core/engine/src/tests/evaluation.rs'\ns=open(p).read()\ndef rep(a,b,c=1):\n    global s\n    assert s.count(a)==c,(s.count(a),a[:70]); s=s.replace(a,b)\nrep(\"main().then(() => log.push('resolved'), e => log.push('rejected:' + e));\",\"globalThis.mainPromise = main();\\nmainPromise.then(() => log.push('resolved'), e => log.push('rejected:' + e));\")\nrep('''    let tla_program = FAULT_INJECTION_PROGRAM.cow_replace(\"main().then(\", \"await main().then(\");''','''    let tla_program =\n        FAULT_INJECTION_PROGRAM.cow_replace(\"mainPromise.then(\", \"await mainPromise.then(\");''')\nrep('''        assert_eq!(ticks(&mut ctx), k, \"k={k}: code ran after the cancellation\");\n        check_clean(&mut ctx);\n\n        // As a module whose evaluation spans all the asynchronous work.''','''        assert_eq!(ticks(&mut ctx), k, \"k={k}: code ran after the cancellation\");\n        // The promise of `main()`, if it was called, is settled with the cancellation reason\n        // instead of being left pending.\n        if let Some(promise) = global(&mut ctx, \"mainPromise\").as_object() {\n            assert_eq!(\n                JsPromise::from_object(promise.clone()).unwrap().state(),\n                PromiseState::Rejected(js_string!(\"K\").into()),\n                \"k={k}\"\n            );\n        }\n        check_clean(&mut ctx);\n\n        // As a module whose evaluation spans all the asynchronous work.''')\nopen(p,'w').write(s)\nE\ngrep -n \"mainPromise\" core/engine/src/tests/evaluation.rs | head; cargo fmt -p boa_engine; cd /tmp/evaltest && sed -i 's|^boa_engine = .*|&\\ncow-utils = \"0.1\"|' Cargo.toml && python3 - <<'E'\ns=open('/app/core/engine/src/tests/evaluation.rs').read()\ns=s.replace('use crate::{','use boa_engine::{',1).replace('crate::job::NativeAsyncJob','boa_engine::job::NativeAsyncJob').replace('boa_gc::force_collect','boa_engine::gc::force_collect')\ns=s.replace('    assert!(ctx.suspended_awaits.len() < 64 * 2);\\n','').replace('    assert!(ctx.suspended_awaits.is_empty());\\n','')\nopen('/tmp/evaltest/tests/evaluation.rs','w').write(s)\nE\nrm tests/settle.rs; timeout 600 env CARGO_TARGET_DIR=/app/target cargo test --offline 2>&1 | grep -E \"^error|FAILED|panicked at|left:|right:|test result: .*passed\" -A2 | cut -c1-220 | sed -n 1,8p", "timeout": 700000} 
+
+TOOL RESULT: 1451:globalThis.mainPromise = main();
+1452:mainPromise.then(() => log.push('resolved'), e => log.push('rejected:' + e));
+1500:        FAULT_INJECTION_PROGRAM.cow_replace("mainPromise.then(", "await mainPromise.then(");
+1513:        if let Some(promise) = global(&mut ctx, "mainPromise").as_object() {
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/evaluation.rs (/app/target/debug/deps/evaluation-d72ecfb475eff557)
+--
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.65s
+
+   Doc-tests evaltest
+--
+Shell cwd was reset to /app 
+
+ASSISTANT: All 45 pass. Running the harness and clippy, then committing: 
+
+TOOL CALL [Bash]: {"command": "cargo clippy --offline -p boa_engine 2>&1 | grep -E \"^(warning|error)\" -A6 | head; cargo fmt --all -- --check | head -3; WT=$(git stash create) && /tmp/run_suite.sh \"$WT\" /tmp/suite_wt >/dev/null && cd /tmp/suite_wt && { CARGO_TARGET_DIR=/tmp/suite_target_wt timeout 1500 cargo test --offline -p boa_engine --lib 2>&1 | grep -E \"^test result|FAILED$\" | sort; CARGO_TARGET_DIR=/tmp/suite_target_wt cargo clippy --offline -p boa_engine --tests 2>&1 | grep -E \"^(warning|error)\" -A3 | grep -v \"indoc\\|serde_json.rs:210\\|generated 1 warning\\|^ *|$\\|^--\"; } ; cd /app && git add -A && git commit -q -m \"Check that cancelled evaluations settle their promises at every point\n\nThe fault injection test now also checks that the promise of the async\nentry point of the program is settled with the cancellation reason,\ninstead of being left pending, wherever the evaluation is cancelled.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline -1 && git status --short; rm -rf /tmp/evaltest", "timeout": 3000000} 
+
+TOOL RESULT: test result: FAILED. 1065 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test value::tests::display_object ... FAILED
+test value::tests::display_object_indent ... FAILED
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.73s
+bc498bdb Check that cancelled evaluations settle their promises at every point 
+
+ASSISTANT: I didn't find any new bugs this round. What I did was test hard for the kind of bug the last three were (promises left hanging after a cancellation), and add that check to the repo's tests in commit `bc498bdb`.
+
+**What I tested:** a test program calls `tick()` at 50 points and exposes `main()`'s promise to the host. I cancelled at each of the 50 points under every combination of:
+- forcing a full garbage collection at every tick, or not;
+- cancelling the handle itself, or the parent of the handle the code runs under.
+
+That's 200 cancellation runs. I also cancelled from outside the evaluation just before each tick. In every case:
+- `main()`'s promise was rejected with exactly the cancellation reason: never left pending, never fulfilled;
+- no code ran after the cancellation, and no call frames were left behind.
+
+**What I committed:** the repo's fault-injection test now also asserts that `main()`'s promise is rejected with the reason at every cancellation point. That check would have caught the last three bugs I fixed. The 200-run sweep was in a temporary crate outside the repo and isn't committed.
+
+**Testing:** I compared the engine's existing test suite against `main`, using small local stand-ins for its test-only dependencies, which can't be downloaded here. The stand-ins themselves break two tests (`display_object`, `display_object_indent`) on both sides.
+- **Unit tests:** 1065 pass (`main`'s 1020 plus my 45).
+- **Integration tests:** 9 pass.
+- **Doc tests:** 184 pass.
+- Clippy, including on the test code inside the crate, and `cargo fmt --check` are clean.
+
+**Where it stands:**
+- **Spec coverage:** I believe every requirement is met.
+- **Bugs found and fixed:** crashes, leaks, a promise left pending forever, and cancellation leaking into unrelated code, plus two engine bugs that were already in Boa.
+- **Performance:** checking for cancellation costs essentially nothing.
+- **Independent checks:** a reviewer agent found real issues, which are fixed. An agent writing tests from the spec alone found no spec violations.
+- **Still unresolved:**
+  - adding `Cancelled` to the public error enums breaks outside code that matches on them exhaustively;
+  - a few public methods the spec didn't ask for;
+  - a 21-commit history that includes one reverted change. I can trim the methods or squash the history if you want; squashing rewrites the branch.
+
+I've run out of things I can find without your input. If it's still not right, the failing test name or output, or the requirement you think isn't met, would let me fix it directly. 
+
+== RESULT: cost_usd=29.47693259999997 turns=4 subtype=success
+

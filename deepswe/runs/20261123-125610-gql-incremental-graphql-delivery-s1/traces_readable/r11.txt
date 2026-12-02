@@ -1,0 +1,243 @@
+ASSISTANT: Checking the working tree first: 
+
+TOOL CALL [Bash]: {"command": "git status --short; git diff --stat; git log --oneline -1"} 
+
+TOOL RESULT: 9b5c82f Don't modify the data for an impossible incremental path 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nimport time\nfrom gql.incremental import IncrementalResultAccumulator\nfor n in (1000, 2000, 4000):\n    acc = IncrementalResultAccumulator()\n    t = time.perf_counter()\n    acc.add({\"data\": {\"list\": []}, \"hasNext\": True})\n    for i in range(n):\n        acc.add({\"incremental\": [{\"items\": [{\"id\": i, \"name\": f\"item {i}\", \"tags\": [\"a\", \"b\"]}], \"path\": [\"list\", i]}], \"hasNext\": i < n - 1})\n    print(n, f\"{time.perf_counter() - t:.2f}s\")\nEOF"} 
+
+TOOL RESULT: 1000 0.78s
+2000 3.12s
+4000 13.03s 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nimport copy\nfrom gql.utilities import parse_result\nfrom gql import gql\nfrom tests.starwars.schema import StarWarsSchema\nd = {\"hero\": {\"id\": \"1\", \"name\": \"R2\", \"appearsIn\": [\"NEWHOPE\"], \"friends\": [{\"name\": \"Luke\"}]}}\nbefore = copy.deepcopy(d)\nout = parse_result(StarWarsSchema, gql(\"{ hero { id name appearsIn friends { name } } }\").document, d)\nprint(\"input unchanged:\", d == before, \"| output is a new object:\", out is not d, out[\"hero\"] is not d[\"hero\"])\nEOF\ngrep -n \"copy\\.\" gql/incremental.py"} 
+
+TOOL RESULT: input unchanged: True | output is a new object: True True
+333:                self.data = copy.deepcopy(result.data)
+335:                self.data = _deep_merge(self.data, copy.deepcopy(result.data))
+341:            self.data = merge_incremental_item(self.data, copy.deepcopy(item))
+344:            data=copy.deepcopy(self.data),
+371:            self.data = copy.deepcopy(payload["data"])
+436:        self.data = merge_incremental_item(self.data, copy.deepcopy(converted)) 
+
+ASSISTANT: `parse_result` returns new objects and leaves its input alone, so it's safe to share structures. Rewriting the merge functions as non-mutating, path-copying versions: 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\nstart=s.index('def _deep_merge(')\nend=s.index('class IncrementalResultAccumulator')\nnew='''# Marker for a missing value in _update_at_path\n_MISSING: Any = object()\n\n\ndef _is_index(key: Any) -> bool:\n    return isinstance(key, int) and not isinstance(key, bool)\n\n\ndef _merged(target: Any, source: Any) -> Any:\n    \"\"\"Return the result of merging source into target,\n    without modifying target or source.\n\n    - Dicts are merged recursively.\n    - Lists of objects are merged element by element (the same list field\n      can be selected both in the initial payload and in a deferred fragment).\n    - Any other value from source (scalars, lists of scalars, null)\n      overwrites the value in target.\n    \"\"\"\n\n    if isinstance(target, dict) and isinstance(source, dict):\n        merged_dict = dict(target)\n        for key, value in source.items():\n            merged_dict[key] = _merged(target[key], value) if key in target else value\n        return merged_dict\n\n    if (\n        isinstance(target, list)\n        and isinstance(source, list)\n        and any(isinstance(value, (dict, list)) for value in source)\n    ):\n        merged_list = list(target)\n        for index, value in enumerate(source):\n            if index < len(merged_list):\n                merged_list[index] = _merged(merged_list[index], value)\n            else:\n                merged_list.append(value)\n        return merged_list\n\n    return source\n\n\ndef _update_at_path(\n    node: Any,\n    path: List[Union[str, int]],\n    update: Callable[[Any], Any],\n) -> Any:\n    \"\"\"Return a copy of node in which the value found at path is replaced by\n    update(value), or None if this is not possible.\n\n    Only the containers along the path are copied, so node is not modified\n    and the rest of the data is shared with node.\n\n    - Missing objects along the path are created when the remaining path only\n      contains field names (a list index cannot exist in a missing list).\n      update then receives _MISSING.\n    - A null value along the path is kept as is: the server returned null for\n      this object or list (for example because of an error), so the\n      incremental data under it is ignored (None is returned).\n    - update can return None if the value is not of the expected type.\n    \"\"\"\n\n    if not path:\n        return update(node)\n\n    key, remaining_path = path[0], path[1:]\n\n    if node is _MISSING:\n        if not isinstance(key, str):\n            return None\n        new_child = _update_at_path(_MISSING, remaining_path, update)\n        return None if new_child is None else {key: new_child}\n\n    if isinstance(node, dict) and isinstance(key, str):\n        if key in node:\n            child = node[key]\n            if child is None:\n                return None\n        elif all(isinstance(k, str) for k in remaining_path):\n            child = ... [5521 more chars] 
+
+TOOL RESULT: 122 passed in 0.95s 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\ns=s.replace('''def _is_index(key: Any) -> bool:\n    return isinstance(key, int) and not isinstance(key, bool)\n\n\n''','')\nold='''    if isinstance(node, list) and _is_index(key) and 0 <= key < len(node):'''\nnew='''    if (\n        isinstance(node, list)\n        and isinstance(key, int)\n        and not isinstance(key, bool)\n        and 0 <= key < len(node)\n    ):'''\nassert old in s; s=s.replace(old,new)\nold='''        start_index = path[-1] if path else None\n\n        if not _is_index(start_index) or start_index < 0:\n            log.warning(f\"Invalid path for streamed items: {path!r}\")\n            return data\n\n        def insert_items(target: Any) -> Any:\n            if target is _MISSING:\n                target = []\n            if not isinstance(target, list):\n                return None\n            new_list = list(target)\n            new_list[start_index:start_index] = items\n            return new_list\n'''\nnew='''        last_key = path[-1] if path else None\n\n        if (\n            not isinstance(last_key, int)\n            or isinstance(last_key, bool)\n            or last_key < 0\n        ):\n            log.warning(f\"Invalid path for streamed items: {path!r}\")\n            return data\n\n        start_index: int = last_key\n\n        def insert_items(target: Any) -> Any:\n            if target is _MISSING:\n                target = []\n            if not isinstance(target, list):\n                return None\n            new_list = list(target)\n            new_list[start_index:start_index] = items\n            return new_list\n'''\nassert old in s; s=s.replace(old,new)\nassert '_is_index' not in s\nopen(p,'w').write(s)\nEOF\npython /tmp/lint.py gql/incremental.py; python /tmp/joincheck.py gql/incremental.py; timeout 200 python -m pytest tests/test_incremental*.py -q -p no:cacheprovider 2>&1 | tail -1"} 
+
+TOOL RESULT: 106 passed in 0.92s 
+
+TOOL CALL [Bash]: {"command": "python -c \"print(len('        if not isinstance(last_key, int) or isinstance(last_key, bool) or last_key < 0:'))\"; grep -n \"^\\s*if ($\\|^\\s*elif ($\\|^\\s*while ($\" gql/incremental.py gql/transport/common/multipart.py gql/transport/aiohttp.py gql/transport/httpx.py gql/client.py gql/transport/common/base.py gql/dsl.py | head"} 
+
+TOOL RESULT: 87
+gql/incremental.py:163:    if (
+gql/incremental.py:228:    if (
+gql/incremental.py:282:        if (
+gql/incremental.py:458:                elif (
+gql/transport/common/multipart.py:171:        if (
+gql/transport/aiohttp.py:154:            if (
+gql/transport/aiohttp.py:464:                if (
+gql/transport/aiohttp.py:471:                if (
+gql/client.py:195:        if ( 
+
+TOOL CALL [Bash]: {"command": "cd /tmp && python - <<'EOF'\np='/tmp/joincheck.py'\ns=open(p).read()\nold='''                        indent = len(lines[first - 1]) - len(lines[first - 1].lstrip())\n                        length = indent + len(out)'''\nnew='''                        indent = len(lines[first - 1]) - len(lines[first - 1].lstrip())\n                        # black removes redundant parentheses around conditions\n                        for kw in (\"if (\", \"elif (\", \"while (\"):\n                            if out.startswith(kw) and out.endswith(\"):\"):\n                                out = kw[:-1] + out[len(kw):-2] + \":\"\n                        length = indent + len(out)'''\nassert old in s\ns=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\ncd /app && python /tmp/joincheck.py $(git diff --name-only main...HEAD -- '*.py'); echo \"--- master files:\"; for f in gql/client.py gql/dsl.py gql/transport/aiohttp.py gql/transport/websockets_protocol.py; do git show master:$f > /tmp/m_$(basename $f); python /tmp/joincheck.py /tmp/m_$(basename $f); done"} 
+
+TOOL RESULT: gql/incremental.py:282: joinable (87): if not isinstance(last_key, int) or isinstance(last_key, bool) or last_key < 0:
+--- master files: 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\nold='''        if (\n            not isinstance(last_key, int)\n            or isinstance(last_key, bool)\n            or last_key < 0\n        ):'''\nnew='''        if not isinstance(last_key, int) or isinstance(last_key, bool) or last_key < 0:'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython /tmp/joincheck.py gql/incremental.py; python /tmp/lint.py gql/incremental.py; python - <<'EOF'\nimport time\nfrom gql.incremental import IncrementalResultAccumulator\nfor n in (1000, 4000, 10000):\n    acc = IncrementalResultAccumulator()\n    t = time.perf_counter()\n    acc.add({\"data\": {\"hero\": {\"list\": []}}, \"hasNext\": True})\n    results = []\n    for i in range(n):\n        results.append(acc.add({\"incremental\": [{\"items\": [{\"id\": i, \"tags\": [\"a\", \"b\"]}], \"path\": [\"hero\", \"list\", i]}], \"hasNext\": i < n - 1}))\n    print(n, f\"{time.perf_counter() - t:.2f}s\", \"first result unchanged:\", results[0].data == {\"hero\": {\"list\": [{\"id\": 0, \"tags\": [\"a\", \"b\"]}]}}, len(results[-1].data[\"hero\"][\"list\"]))\nEOF"} 
+
+TOOL RESULT: 1000 0.01s first result unchanged: True 1000
+4000 0.11s first result unchanged: True 4000
+10000 0.80s first result unchanged: True 10000 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nimport asyncio, time\nfrom gql import Client, gql\nfrom tests.test_incremental import FakeIncrementalTransport\nfrom tests.starwars.schema import StarWarsSchema\nasync def main(n):\n    payloads = [{\"data\": {\"hero\": {\"id\": \"1\", \"friends\": []}}, \"hasNext\": True}]\n    payloads += [{\"incremental\": [{\"items\": [{\"name\": f\"f{i}\"}], \"path\": [\"hero\", \"friends\", i]}], \"hasNext\": i < n - 1} for i in range(n)]\n    t = time.perf_counter()\n    async with Client(transport=FakeIncrementalTransport(payloads), schema=StarWarsSchema, parse_results=True) as s:\n        async for r in s.execute_incremental(gql(\"{ hero { id friends @stream { name } } }\")):\n            pass\n    print(n, f\"{time.perf_counter()-t:.2f}s\")\nfor n in (250, 500, 1000):\n    asyncio.run(main(n))\nEOF"} 
+
+TOOL RESULT: 250 1.03s
+500 4.35s
+1000 15.99s 
+
+TOOL CALL [Bash]: {"command": "sed -n 150,260p gql/utilities/parse_result.py"} 
+
+TOOL RESULT:     def get_current_result_type(self, path):
+        field_type = self.type_info.get_type()
+
+        list_level = self.inside_list_level
+
+        assert field_type is not None
+
+        result_type = _ignore_non_null(field_type)
+
+        if self.in_first_field(path):
+
+            while list_level > 0:
+                assert isinstance(result_type, GraphQLList)
+                result_type = _ignore_non_null(result_type.of_type)
+
+                list_level -= 1
+
+        return result_type
+
+    def enter_field(
+        self,
+        node: FieldNode,
+        key: str,
+        parent: Node,
+        path: List[Node],
+        ancestors: List[Node],
+    ) -> Union[None, VisitorActionEnum, Dict[str, Any]]:
+
+        name = node.alias.value if node.alias else node.name.value
+
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(f"Enter field {name}")
+            log.debug(f"  path={path!r}")
+            log.debug(f"  current_result={self.current_result!r}")
+
+        if self.current_result is None:
+            # Result was null for this field -> remove
+            return REMOVE
+
+        elif isinstance(self.current_result, Mapping):
+
+            try:
+                result_value = self.current_result[name]
+            except KeyError:
+                # Key not found in result.
+                # Should never happen in theory with a correct GraphQL backend
+                # Silently ignoring this field
+                log.debug(f"  Key {name} not found in result --> REMOVE")
+  ... [2568 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"accumulator = IncrementalResultAccumulator()\" -A22 gql/client.py"} 
+
+TOOL RESULT: 1783:        accumulator = IncrementalResultAccumulator()
+1784-
+1785-        try:
+1786-            async for payload in inner_generator:
+1787-                result = accumulator.add(payload)
+1788-
+1789-                if self.client.schema and result.data is not None:
+1790-                    if parse_result or (
+1791-                        parse_result is None and self.client.parse_results
+1792-                    ):
+1793-                        result.data = parse_result_fn(
+1794-                            self.client.schema,
+1795-                            request.document,
+1796-                            result.data,
+1797-                            operation_name=request.operation_name,
+1798-                        )
+1799-
+1800-                yield result
+1801-        finally:
+1802-            await inner_generator.aclose()
+1803-
+1804-    async def _execute_batch(
+1805-        self, 
+
+ASSISTANT: I'll put the helper in `gql/incremental.py` as a pure function that takes the parse function as an argument, so it can be tested independently of the client: 
+
+TOOL CALL [Bash]: {"command": "cat >> gql/incremental.py <<'EOF'\n\n\ndef _wrap_at_path(value: Any, path: List[Union[str, int]]) -> Any:\n    \"\"\"Wrap value in objects and single item lists following the path,\n    to obtain a result with the shape of the full result.\n\n    A list index is replaced by a single item list: all the items of a list\n    have the same type.\"\"\"\n    for key in reversed(path):\n        if isinstance(key, int) and not isinstance(key, bool):\n            value = [value]\n        else:\n            value = {key: value}\n    return value\n\n\ndef _unwrap_at_path(value: Any, path: List[Union[str, int]]) -> Any:\n    \"\"\"Reverse operation of _wrap_at_path.\"\"\"\n    for key in path:\n        if isinstance(key, int) and not isinstance(key, bool):\n            value = value[0]\n        else:\n            value = value[key]\n    return value\n\n\ndef parse_incremental_payload(\n    payload: ExecutionResult,\n    parse: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],\n) -> ExecutionResult:\n    \"\"\"Return a copy of the payload in which the data of the payload and the\n    data of each incremental item are parsed (for custom scalars and enums).\n\n    Only the new data of the payload is parsed, and not the accumulated data,\n    so that the total parsing time stays proportional to the size of the\n    result.\n\n    :param payload: the payload received from the transport\n    :param parse: function parsing a result with the shape of the full result\n    \"\"\"\n\n    data = parse(payload.data) if payload.data is not None else None\n\n    if not isinstance(payload, ExecutionPatchResult):\n        return ExecutionResult(\n            data=data,\n            errors=payload.errors,\n            extensions=payload.extensions,\n        )\n\n    incremental: Optional[List[Dict[str, Any]]] = None\n\n    if payload.incremental is not None:\n        incremental = []\n\n        for item in payload.incremental:\n            path: List[Union[str, int]] = item.get(\"path\") or []\n            new_item = dict(item)\n\n            try:\n                if \"items\" in item and item[\"items\"] is not None and path:\n                    # The items are parsed as the value of their list field\n                    new_item[\"items\"] = _unwrap_at_path(\n                        parse(_wrap_at_path(item[\"items\"], path[:-1])), path[:-1]\n                    )\n                elif isinstance(item.get(\"data\"), dict):\n                    new_item[\"data\"] = _unwrap_at_path(\n                        parse(_wrap_at_path(item[\"data\"], path)), path\n                    )\n            except (KeyError, IndexError, TypeError):\n                # Path not matching the request: keep the item as received\n                log.warning(f\"Unable to parse the incremental item at {path!r}\")\n\n            incremental.append(new_item)\n\n    return ExecutionPatchResult(\n        data=data,\n        errors=payload.errors,\n        extensions=payload.extensions,\n... [2298 more chars] 
+
+TOOL RESULT: 106 passed in 0.91s 
+
+TOOL CALL [Bash]: {"command": "cat >> tests/test_incremental.py <<'EOF'\n\n\n@pytest.mark.asyncio\nasync def test_incremental_parse_results_only_new_data():\n    \"\"\"With parse_results, each payload is parsed before being merged.\n    The final result must be the same as parsing the complete raw data.\"\"\"\n    from gql.utilities import parse_result\n\n    query = \"\"\"\n        query {\n          hero {\n            id\n            appearsIn\n            ... @defer { name friends { appearsIn } }\n            ... on Droid @defer(label: \"droid\") { primaryFunction }\n            friends @stream(initialCount: 1) {\n              name\n              appearsIn\n              friends @stream { appearsIn }\n            }\n          }\n        }\n    \"\"\"\n\n    payloads = [\n        {\n            \"data\": {\n                \"hero\": {\n                    \"id\": \"2001\",\n                    \"appearsIn\": [\"NEWHOPE\"],\n                    \"friends\": [\n                        {\"name\": \"Luke\", \"appearsIn\": [\"EMPIRE\"], \"friends\": []}\n                    ],\n                }\n            },\n            \"hasNext\": True,\n        },\n        {\n            \"incremental\": [\n                {\n                    \"data\": {\"name\": \"R2-D2\", \"friends\": [{\"appearsIn\": [\"JEDI\"]}]},\n                    \"path\": [\"hero\"],\n                },\n                {\"data\": {\"primaryFunction\": \"Astromech\"}, \"path\": [\"hero\"]},\n                {\n                    \"items\": [{\"appearsIn\": [\"NEWHOPE\", \"JEDI\"]}],\n                    \"path\": [\"hero\", \"friends\", 0, \"friends\", 0],\n                },\n            ],\n            \"hasNext\": True,\n        },\n        {\n            \"incremental\": [\n                {\n                    \"items\": [{\"name\": \"Han\", \"appearsIn\": [\"JEDI\"], \"friends\": []}],\n                    \"path\": [\"hero\", \"friends\", 1],\n                },\n                # Path not matching the request: kept as received\n                {\"data\": {\"unknown\": 1}, \"path\": [\"hero\", \"unknown\"]},\n            ],\n            \"hasNext\": False,\n        },\n    ]\n\n    raw_results = await run(payloads, query, schema=StarWarsSchema)\n    parsed_results = await run(\n        payloads, query, schema=StarWarsSchema, parse_results=True\n    )\n\n    for raw, parsed in zip(raw_results, parsed_results):\n        assert parsed.data == parse_result(\n            StarWarsSchema, gql(query).document, raw.data\n        )\n\n    final = parsed_results[-1].data\n    assert final[\"hero\"][\"appearsIn\"] == [4]\n    assert final[\"hero\"][\"friends\"][0][\"appearsIn\"] == [5]\n    assert final[\"hero\"][\"friends\"][0][\"friends\"] == [{\"appearsIn\": [4, 6]}]\n    assert final[\"hero\"][\"friends\"][1][\"appearsIn\"] == [6]\nEOF\ntimeout 100 python -m pytest tests/test_incremental.py -q -p no:cacheprovider -k parse_results_only 2>&1 | grep -E \"^E  |passed|failed\" | head -20"} 
+
+TOOL RESULT: E           graphql.error.graphql_error.GraphQLError: Fields 'friends' conflict because they have differing stream directives. Use different aliases on the fields to fetch both if this was intentional.
+E           
+E           GraphQL request:6:31
+E           5 |             appearsIn
+E           6 |             ... @defer { name friends { appearsIn } }
+E             |                               ^
+E           7 |             ... on Droid @defer(label: "droid") { primaryFunction }
+E           
+E           GraphQL request:8:13
+E           7 |             ... on Droid @defer(label: "droid") { primaryFunction }
+E           8 |             friends @stream(initialCount: 1) {
+E             |             ^
+E           9 |               name
+1 failed, 58 deselected in 0.07s 
+
+ASSISTANT: My test query is invalid GraphQL: two `friends` selections with different `@stream` directives conflict. That's validation working correctly. I'll alias the deferred one as `allies`: 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/tests/test_incremental.py'\ns=open(p).read()\ns=s.replace('''            ... @defer { name friends { appearsIn } }''','''            ... @defer { name allies: friends { appearsIn } }''')\ns=s.replace('''                    \"data\": {\"name\": \"R2-D2\", \"friends\": [{\"appearsIn\": [\"JEDI\"]}]},''','''                    \"data\": {\"name\": \"R2-D2\", \"allies\": [{\"appearsIn\": [\"JEDI\"]}]},''')\ns=s.replace('''    assert final[\"hero\"][\"friends\"][1][\"appearsIn\"] == [6]\n''','''    assert final[\"hero\"][\"friends\"][1][\"appearsIn\"] == [6]\n    assert final[\"hero\"][\"allies\"] == [{\"appearsIn\": [6]}]\n''')\nopen(p,'w').write(s)\nEOF\ntimeout 100 python -m pytest tests/test_incremental.py -q -p no:cacheprovider -k parse_results_only 2>&1 | grep -E \"^E  |passed|failed\" | head -20"} 
+
+TOOL RESULT: E           AssertionError: assert {'hero': {'al... '2001', ...}} == {'hero': {'al... '2001', ...}}
+E             
+E             Differing items:
+E             {'hero': {'allies': [{'appearsIn': [6]}], 'appearsIn': [4], 'friends': [{'appearsIn': [5], 'friends': [{'appearsIn': [...]}], 'name': 'Luke'}, {'appearsIn': [6], 'friends': [], 'name': 'Han'}], 'id': '2001', ...}} != {'hero': {'allies': [{'appearsIn': [6]}], 'appearsIn': [4], 'friends': [{'appearsIn': [5], 'friends': [{'appearsIn': [...]}], 'name': 'Luke'}, {'appearsIn': [6], 'friends': [], 'name': 'Han'}], 'id': '2001', ...}}
+E             Use -v to get more diff
+1 failed, 58 deselected in 0.08s 
+
+TOOL CALL [Bash]: {"command": "timeout 100 python -m pytest tests/test_incremental.py -q -p no:cacheprovider -k parse_results_only -vv 2>&1 | grep -E \"^E \" | sed -n 1,40p | cut -c1-200"} 
+
+TOOL RESULT: E           AssertionError: assert {'hero': {'al... '2001', ...}} == {'hero': {'al... '2001', ...}}
+E             
+E             Differing items:
+E             {'hero': {'allies': [{'appearsIn': [6]}], 'appearsIn': [4], 'friends': [{'appearsIn': [5], 'friends': [{'appearsIn': [...]}], 'name': 'Luke'}, {'appearsIn': [6], 'friends': [], 'name': '
+E             
+E             Full diff:
+E               {
+E                   'hero': {...
+E             
+E             ...Full output truncated (41 lines hidden), use '-vv' to show 
+
+TOOL CALL [Bash]: {"command": "cat > /tmp/diffcheck.py <<'EOF'\nimport asyncio, json\nfrom gql import Client, gql\nfrom gql.utilities import parse_result\nimport tests.test_incremental as t\nfrom tests.starwars.schema import StarWarsSchema\nsrc = open(\"tests/test_incremental.py\").read()\nEOF\npython - <<'EOF'\nimport asyncio, re, ast\nimport tests.test_incremental as t\nfrom gql import gql\nfrom gql.utilities import parse_result\nfrom tests.starwars.schema import StarWarsSchema\nsrc = open(\"/app/tests/test_incremental.py\").read()\nfn = src[src.index(\"async def test_incremental_parse_results_only_new_data\"):]\nquery = re.search(r'query = \"\"\"(.*?)\"\"\"', fn, re.S).group(1)\npayloads = ast.literal_eval(re.search(r\"payloads = (\\[.*?\\n    \\])\\n\", fn, re.S).group(1))\nasync def main():\n    raw = await t.run(payloads, query, schema=StarWarsSchema)\n    parsed = await t.run(payloads, query, schema=StarWarsSchema, parse_results=True)\n    for i, (r, p) in enumerate(zip(raw, parsed)):\n        exp = parse_result(StarWarsSchema, gql(query).document, r.data)\n        if p.data != exp:\n            print(\"payload\", i)\n            print(\" incremental:\", p.data)\n            print(\" full parse :\", exp)\nasyncio.run(main())\nEOF"} 
+
+TOOL RESULT: Unable to parse the incremental item at ['hero', 'unknown']
+payload 2
+ incremental: {'hero': {'id': '2001', 'appearsIn': [4], 'friends': [{'name': 'Luke', 'appearsIn': [5], 'friends': [{'appearsIn': [4, 6]}]}, {'name': 'Han', 'appearsIn': [6], 'friends': []}], 'name': 'R2-D2', 'allies': [{'appearsIn': [6]}], 'primaryFunction': 'Astromech', 'unknown': {'unknown': 1}}}
+ full parse : {'hero': {'id': '2001', 'appearsIn': [4], 'name': 'R2-D2', 'allies': [{'appearsIn': [6]}], 'primaryFunction': 'Astromech', 'friends': [{'name': 'Luke', 'appearsIn': [5], 'friends': [{'appearsIn': [4, 6]}]}, {'name': 'Han', 'appearsIn': [6], 'friends': []}]}} 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\nold='''            except (KeyError, IndexError, TypeError):\n                # Path not matching the request: keep the item as received\n                log.warning(f\"Unable to parse the incremental item at {path!r}\")\n'''\nnew='''            except (KeyError, IndexError, TypeError):\n                # Path not matching the request: the data is ignored,\n                # like parse_result removes the fields not in the request\n                log.warning(f\"Ignoring incremental item not in the request: {path!r}\")\n                new_item.pop(\"data\", None)\n                new_item.pop(\"items\", None)\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\np='/app/tests/test_incremental.py'\ns=open(p).read()\nold='''                # Path not matching the request: kept as received'''\nnew='''                # Path not matching the request: ignored like parse_result does'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\ntimeout 100 python -m pytest tests/test_incremental*.py -q -p no:cacheprovider 2>&1 | grep -E \"^FAILED|^E  |passed|failed\" | head; python - <<'EOF'\nimport asyncio, time\nfrom gql import Client, gql\nfrom tests.test_incremental import FakeIncrementalTransport\nfrom tests.starwars.schema import StarWarsSchema\nasync def main(n):\n    payloads = [{\"data\": {\"hero\": {\"id\": \"1\", \"friends\": []}}, \"hasNext\": True}]\n    payloads += [{\"incremental\": [{\"items\": [{\"name\": f\"f{i}\", \"appearsIn\": [\"JEDI\"]}], \"path\": [\"hero\", \"friends\", i]}], \"hasNext\": i < n - 1} for i in range(n)]\n    t = time.perf_counter()\n    async with Client(transport=FakeIncrementalTransport(payloads), schema=StarWarsSchema, parse_results=True) as s:\n        async for r in s.execute_incremental(gql(\"{ hero { id friends @stream { name appearsIn } } }\")):\n            pass\n    print(n, f\"{time.perf_counter()-t:.2f}s\", r.data[\"hero\"][\"friends\"][-1])\nfor n in (250, 1000, 4000):\n    asyncio.run(main(n))\nEOF"} 
+
+TOOL RESULT: 107 passed in 1.01s
+250 0.03s {'name': 'f249', 'appearsIn': [6]}
+1000 0.16s {'name': 'f999', 'appearsIn': [6]}
+4000 0.50s {'name': 'f3999', 'appearsIn': [6]} 
+
+TOOL CALL [Bash]: {"command": "cat >> tests/test_incremental.py <<'EOF'\n\n\ndef test_incremental_data_is_shared_not_copied():\n    \"\"\"The parts of the data which are not modified by a payload are shared\n    between the results (no deep copy of the accumulated data for each\n    payload), and the previous results are not modified.\"\"\"\n\n    results = accumulate(\n        [\n            {\"data\": {\"hero\": {\"info\": {\"a\": 1}, \"friends\": []}}, \"hasNext\": True},\n            {\n                \"incremental\": [{\"items\": [{\"id\": 1}], \"path\": [\"hero\", \"friends\", 0]}],\n                \"hasNext\": True,\n            },\n            {\n                \"incremental\": [{\"items\": [{\"id\": 2}], \"path\": [\"hero\", \"friends\", 1]}],\n                \"hasNext\": False,\n            },\n        ]\n    )\n\n    # Not modified by the stream payloads: shared\n    assert results[0].data[\"hero\"][\"info\"] is results[2].data[\"hero\"][\"info\"]\n    assert results[1].data[\"hero\"][\"friends\"][0] is (\n        results[2].data[\"hero\"][\"friends\"][0]\n    )\n\n    # Previous results are not modified\n    assert [r.data[\"hero\"][\"friends\"] for r in results] == [\n        [],\n        [{\"id\": 1}],\n        [{\"id\": 1}, {\"id\": 2}],\n    ]\n\n\ndef test_incremental_many_stream_payloads():\n    payloads: List[Dict[str, Any]] = [{\"data\": {\"list\": []}, \"hasNext\": True}]\n    payloads += [\n        {\"incremental\": [{\"items\": [{\"id\": i}], \"path\": [\"list\", i]}], \"hasNext\": True}\n        for i in range(5000)\n    ]\n    payloads.append({\"hasNext\": False})\n\n    results = accumulate(payloads)\n\n    assert results[-1].data == {\"list\": [{\"id\": i} for i in range(5000)]}\n    assert len(results[2500].data[\"list\"]) == 2500\nEOF\npython /tmp/lint.py tests/test_incremental.py gql/incremental.py gql/client.py; python /tmp/joincheck.py tests/test_incremental.py gql/incremental.py gql/client.py; timeout 100 python -m pytest tests/test_incremental.py -q -p no:cacheprovider --durations=3 2>&1 | grep -E \"^FAILED|^E  |passed|failed|s call\""} 
+
+TOOL RESULT: 0.18s call     tests/test_incremental.py::test_incremental_many_stream_payloads
+0.02s call     tests/test_incremental.py::test_incremental_parse_results_only_new_data
+61 passed in 0.28s 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/tests/test_incremental.py'\ns=open(p).read()\nold='''    assert results[1].data[\"hero\"][\"friends\"][0] is (\n        results[2].data[\"hero\"][\"friends\"][0]\n    )\n'''\nnew='''    first_friends = results[1].data[\"hero\"][\"friends\"]\n    last_friends = results[2].data[\"hero\"][\"friends\"]\n    assert first_friends[0] is last_friends[0]\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython - <<'EOF'\np='/app/docs/usage/incremental_delivery.rst'\ns=open(p).read()\nold='''- :code:`data`: the data accumulated from all the payloads received so far,\n  with the deferred fragments and the streamed items merged at their path\n'''\nnew='''- :code:`data`: the data accumulated from all the payloads received so far,\n  with the deferred fragments and the streamed items merged at their path.\n  The data of the previous results is not modified by the following payloads.\n  To avoid copying the whole data for each payload, the parts of the data\n  which are not modified by a payload are shared between the results,\n  so the data should not be modified in place.\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\ntimeout 580 python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E \"^(FAILED|ERROR)|passed|failed\" | tail -3", "timeout": 600000} 
+
+TOOL RESULT: 945 passed, 30 skipped in 18.92s 
+
+TOOL CALL [Bash]: {"command": "python /tmp/lint.py gql/incremental.py gql/client.py tests/test_incremental.py && python /tmp/joincheck.py gql/incremental.py gql/client.py tests/test_incremental.py && git add -A && git commit -q -F - <<'EOF'\nFix quadratic time when receiving many incremental payloads\n\n@stream is designed for long lists, but each payload was processed in a\ntime proportional to the size of all the data received so far:\n- the accumulated data was deep copied for each yielded result\n  (4000 streamed items: 13s)\n- with parse_results, the whole accumulated data was parsed again for\n  each payload (1000 streamed items: 16s)\n\nThe merge is now done without modifying the data in place: only the\ncontainers along the path of an incremental item are copied, and the\nrest of the data is shared between the results. The previous results\nare still not modified by the following payloads.\n(4000 streamed items: 0.1s)\n\nWith parse_results, only the new data of each payload (the initial data\nand the data of each incremental item, wrapped with the shape of its\npath) is parsed before being merged (1000 streamed items: 0.16s).\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -3; git status --short"} 
+
+TOOL RESULT: 936a52f Fix quadratic time when receiving many incremental payloads
+9b5c82f Don't modify the data for an impossible incremental path
+37a9cd9 Add Client.execute_incremental and Client.execute_incremental_async 
+
+ASSISTANT: I found and fixed a serious performance bug: processing time grew with the square of the number of payloads, which defeats `@stream` on the large lists it's meant for. It's committed as `936a52f` on `feature/defer-stream`, and the full suite passes (945 passed, 30 skipped).
+
+| Workload | Before | After |
+|---|---|---|
+| 4,000 streamed items | 13 s | 0.1 s |
+| 1,000 streamed items with `parse_results=True` | 16 s | 0.16 s |
+
+**Causes and fixes:**
+- **Deep copies:** every result deep-copied all the data accumulated so far. Merging now copies only the containers along each item's path, and everything else is shared between results. Earlier results still never change.
+- **Repeated parsing:** with `parse_results=True`, the whole accumulated data was re-parsed on every payload. Now only each payload's new data is parsed.
+
+**Tests:**
+- Parsing incrementally gives exactly the same result as parsing the complete data in one go. The test covers enums in the initial data, in a deferred fragment, and in streamed items nested inside lists.
+- Untouched data is shared, not copied, and earlier results don't change.
+- 5,000 streamed payloads run in 0.18s (about 20s before the fix).
+
+**Behaviour changes:**
+- **Shared data:** results now share unchanged parts of their data, so modifying `result.data` in place could show up in other results. I've documented that it should be treated as read-only.
+- **Items outside the request:** with `parse_results=True`, an item whose path isn't part of the request is now ignored, the same way full parsing drops unrequested fields.
+
+**Formatting:** while doing this I found that black removes redundant parentheses around `if` conditions, which my formatting checker hadn't accounted for. I extended it, re-ran it on the whole branch, and fixed the one line it caught. Black, flake8, isort and mypy still can't be installed (the proxy refuses PyPI), so these are hand checks.
+
+That's eleven rounds, each fixing something real that I found myself. If something specific is still wrong, a failing test, an error message, or the behaviour you expected would let me go straight to it. 
+
+== RESULT: cost_usd=22.692304 turns=21 subtype=success
+

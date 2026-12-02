@@ -1,0 +1,853 @@
+diff --git a/.changeset/persister-restore-state.md b/.changeset/persister-restore-state.md
+new file mode 100644
+index 000000000..35a861b80
+--- /dev/null
++++ b/.changeset/persister-restore-state.md
+@@ -0,0 +1,6 @@
++---
++'@tanstack/query-core': minor
++'@tanstack/query-persist-client-core': patch
++---
++
++feat(query-core): add `createPersisterRestoreResult` so persisters can restore a full query state snapshot; fine-grained persister now preserves error state, counters, timestamps and page params on restore, and `restoreQueries` merges data and error freshness independently
+diff --git a/docs/framework/react/plugins/createPersister.md b/docs/framework/react/plugins/createPersister.md
+index 0b59b216c..41526eefc 100644
+--- a/docs/framework/react/plugins/createPersister.md
++++ b/docs/framework/react/plugins/createPersister.md
+@@ -69,6 +69,12 @@ const queryClient = new QueryClient({
+ 
+ The `createPersister` plugin technically wraps the `queryFn`, so it doesn't restore if the `queryFn` doesn't run. In that way, it acts as a caching layer between the Query and the network. Thus, the `networkMode` defaults to `'offlineFirst'` when a persister is used, so that restoring from the persistent storage can also happen even if there is no network connection.
+ 
++### Restored query state
++
++When a query is restored, the full persisted query state is adopted - including `status` (e.g. a refetch error), `error`, failure counters, timestamps, `isInvalidated` and infinite query `pageParams`. Restoring is not treated as a successful fetch, so the `QueryCache` `onSuccess` callback is not invoked.
++
++If you write your own persister, you can signal a restored snapshot by returning the result of `createPersisterRestoreResult({ data, state })` from `@tanstack/query-core`.
++
+ ## Additional utilities
+ 
+ Invoking `experimental_createQueryPersister` returns additional utilities in addition to `persisterFn` for easier implementation of userland functionalities.
+@@ -116,6 +122,8 @@ For example `Object.entries(localStorage)` for `localStorage` or `entries` from
+ This function can be used to restore queries that are currently stored by persister.  
+ For example when your app is starting up in offline mode, or you want all or only specific data from previous session to be immediately available without intermediate `loading` state.
+ 
++The full persisted query state is restored. If a query already exists in the cache, data and error are reconciled independently: the newer data (by `dataUpdatedAt`) and the newer error (by `errorUpdatedAt`) are kept, so e.g. newer in-memory data combined with a newer persisted error results in a refetch error.
++
+ The filter object supports the following properties:
+ 
+ - `queryKey?: QueryKey`
+diff --git a/packages/preact-query/src/__tests__/fine-grained-persister.test.tsx b/packages/preact-query/src/__tests__/fine-grained-persister.test.tsx
+index 87bd36625..3cfc73b30 100644
+--- a/packages/preact-query/src/__tests__/fine-grained-persister.test.tsx
++++ b/packages/preact-query/src/__tests__/fine-grained-persister.test.tsx
+@@ -177,4 +177,103 @@ describe('fine grained persister', () => {
+       },
+     })
+   })
++
++  it.each(['persisterFn', 'restoreQueries'] as const)(
++    'should expose persisted error state and metadata when restored via %s',
++    async (mode) => {
++      const key = queryKey()
++      const hash = hashKey(key)
++      const spy = vi.fn(() => Promise.resolve('Works from queryFn'))
++      const client = new QueryClient()
++
++      const mapStorage = new Map()
++      const storage = {
++        getItem: (itemKey: string) => Promise.resolve(mapStorage.get(itemKey)),
++        setItem: (itemKey: string, value: unknown) => {
++          mapStorage.set(itemKey, value)
++          return Promise.resolve()
++        },
++        removeItem: (itemKey: string) => {
++          mapStorage.delete(itemKey)
++          return Promise.resolve()
++        },
++        entries: () => Promise.resolve(Array.from(mapStorage.entries())),
++      }
++
++      const dataUpdatedAt = Date.now() - 100
++      const errorUpdatedAt = Date.now() - 50
++      await storage.setItem(
++        `${PERSISTER_KEY_PREFIX}-${hash}`,
++        JSON.stringify({
++          buster: '',
++          queryHash: hash,
++          queryKey: key,
++          state: {
++            data: 'Works from persister',
++            dataUpdateCount: 1,
++            dataUpdatedAt,
++            error: { message: 'persisted error' },
++            errorUpdateCount: 1,
++            errorUpdatedAt,
++            fetchFailureCount: 2,
++            fetchFailureReason: { message: 'persisted error' },
++            fetchMeta: null,
++            isInvalidated: true,
++            status: 'error',
++            fetchStatus: 'idle',
++          },
++        }),
++      )
++
++      const persister = experimental_createQueryPersister({
++        storage,
++        refetchOnRestore: false,
++      })
++
++      if (mode === 'restoreQueries') {
++        await persister.restoreQueries(client)
++      }
++
++      function Test() {
++        const result = useQuery({
++          queryKey: key,
++          queryFn: spy,
++          persister: persister.persisterFn,
++          staleTime: Infinity,
++          retryOnMount: false,
++          refetchOnMount: false,
++        })
++
++        return (
++          <div>
++            <div>data: {result.data}</div>
++            <div>status: {result.status}</div>
++            <div>fetchStatus: {result.fetchStatus}</div>
++            <div>isRefetchError: {String(result.isRefetchError)}</div>
++            <div>failureCount: {result.failureCount}</div>
++            <div>dataUpdatedAt: {result.dataUpdatedAt}</div>
++            <div>errorUpdatedAt: {result.errorUpdatedAt}</div>
++          </div>
++        )
++      }
++
++      const rendered = renderWithClient(client, <Test />)
++
++      await vi.advanceTimersByTimeAsync(0)
++      expect(
++        rendered.getByText('data: Works from persister'),
++      ).toBeInTheDocument()
++      expect(rendered.getByText('status: error')).toBeInTheDocument()
++      expect(rendered.getByText('fetchStatus: idle')).toBeInTheDocument()
++      expect(rendered.getByText('isRefetchError: true')).toBeInTheDocument()
++      expect(rendered.getByText('failureCount: 2')).toBeInTheDocument()
++      expect(
++        rendered.getByText(`dataUpdatedAt: ${dataUpdatedAt}`),
++      ).toBeInTheDocument()
++      expect(
++        rendered.getByText(`errorUpdatedAt: ${errorUpdatedAt}`),
++      ).toBeInTheDocument()
++      expect(spy).not.toHaveBeenCalled()
++    },
++  )
+ })
+diff --git a/packages/query-core/src/__tests__/query.test.tsx b/packages/query-core/src/__tests__/query.test.tsx
+index dfb8c0381..da7e4c321 100644
+--- a/packages/query-core/src/__tests__/query.test.tsx
++++ b/packages/query-core/src/__tests__/query.test.tsx
+@@ -9,6 +9,7 @@ import {
+   Query,
+   QueryClient,
+   QueryObserver,
++  createPersisterRestoreResult,
+   dehydrate,
+   hydrate,
+ } from '..'
+@@ -1164,6 +1165,50 @@ describe('query', () => {
+     expect(query.state.data).toBe('persisted data')
+   })
+ 
++  test('should adopt restored state when persister returns a restore result', async () => {
++    const key = queryKey()
++    const onSuccess = vi.fn()
++    queryCache.config.onSuccess = onSuccess
++    const error = new Error('persisted error')
++    const state = {
++      data: 'persisted data',
++      dataUpdateCount: 2,
++      dataUpdatedAt: 100,
++      error,
++      errorUpdateCount: 1,
++      errorUpdatedAt: 200,
++      fetchFailureCount: 3,
++      fetchFailureReason: error,
++      fetchMeta: null,
++      isInvalidated: true,
++      status: 'error' as const,
++      fetchStatus: 'fetching' as const,
++    }
++
++    const data = await queryClient.fetchQuery({
++      queryKey: key,
++      queryFn: () => 'data',
++      persister: () =>
++        Promise.resolve(
++          createPersisterRestoreResult({ data: 'persisted data', state }),
++        ),
++    })
++    queryCache.config.onSuccess = undefined
++
++    const query = queryCache.find({ queryKey: key })!
++    expect(data).toBe('persisted data')
++    expect(onSuccess).not.toHaveBeenCalled()
++    expect(query.state).toEqual({ ...state, fetchStatus: 'idle' })
++
++    const result = new QueryObserver(queryClient, {
++      queryKey: key,
++      enabled: false,
++    }).getCurrentResult()
++    expect(result.isRefetchError).toBe(true)
++    expect(result.failureCount).toBe(3)
++    expect(result.errorUpdatedAt).toBe(200)
++  })
++
+   test('should use queryFn from observer if not provided in options', async () => {
+     const key = queryKey()
+     const queryFn = () => Promise.resolve('data')
+diff --git a/packages/query-core/src/index.ts b/packages/query-core/src/index.ts
+index a4267aabc..9c9b91330 100644
+--- a/packages/query-core/src/index.ts
++++ b/packages/query-core/src/index.ts
+@@ -27,6 +27,7 @@ export {
+   type TimeoutProvider,
+ } from './timeoutManager'
+ export {
++  createPersisterRestoreResult,
+   hashKey,
+   isServer,
+   keepPreviousData,
+@@ -38,7 +39,13 @@ export {
+   shouldThrowError,
+   skipToken,
+ } from './utils'
+-export type { MutationFilters, QueryFilters, SkipToken, Updater } from './utils'
++export type {
++  MutationFilters,
++  PersisterRestoreResult,
++  QueryFilters,
++  SkipToken,
++  Updater,
++} from './utils'
+ 
+ export { streamedQuery as experimental_streamedQuery } from './streamedQuery'
+ 
+diff --git a/packages/query-core/src/query.ts b/packages/query-core/src/query.ts
+index 7dfaa5877..ae9472255 100644
+--- a/packages/query-core/src/query.ts
++++ b/packages/query-core/src/query.ts
+@@ -1,5 +1,6 @@
+ import {
+   ensureQueryFn,
++  isPersisterRestoreResult,
+   noop,
+   replaceData,
+   resolveEnabled,
+@@ -554,10 +555,26 @@ export class Query<
+     })
+ 
+     try {
+-      const data = await this.#retryer.start()
++      const result: unknown = await this.#retryer.start()
++
++      if (isPersisterRestoreResult(result)) {
++        // A persisted snapshot was restored - adopt its state as-is instead
++        // of treating it like a successful fetch
++        const restoredState = result.state as QueryState<TData, TError>
++        this.#revertState = undefined
++        this.#dispatch({
++          type: 'setState',
++          state: {
++            ...restoredState,
++            data: result.data as TData,
++            fetchStatus: 'idle',
++          },
++        })
++        return this.state.data as TData
++      }
++
+       // this is more of a runtime guard
+-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+-      if (data === undefined) {
++      if (result === undefined) {
+         if (process.env.NODE_ENV !== 'production') {
+           console.error(
+             `Query data cannot be undefined. Please make sure to return a value other than undefined from your query function. Affected query key: ${this.queryHash}`,
+@@ -566,6 +583,8 @@ export class Query<
+         throw new Error(`${this.queryHash} data is undefined`)
+       }
+ 
++      const data = result as TData
++
+       this.setData(data)
+ 
+       // Notify cache callback
+diff --git a/packages/query-core/src/types.ts b/packages/query-core/src/types.ts
+index 4f3f4caed..1b6e89795 100644
+--- a/packages/query-core/src/types.ts
++++ b/packages/query-core/src/types.ts
+@@ -5,7 +5,12 @@ import type { DehydrateOptions, HydrateOptions } from './hydration'
+ import type { MutationState } from './mutation'
+ import type { FetchDirection, Query, QueryBehavior } from './query'
+ import type { RetryDelayValue, RetryValue } from './retryer'
+-import type { QueryFilters, QueryTypeFilter, SkipToken } from './utils'
++import type {
++  PersisterRestoreResult,
++  QueryFilters,
++  QueryTypeFilter,
++  SkipToken,
++} from './utils'
+ import type { QueryCache } from './queryCache'
+ import type { MutationCache } from './mutationCache'
+ 
+@@ -128,12 +133,12 @@ export type QueryPersister<
+       queryFn: QueryFunction<T, TQueryKey, never>,
+       context: QueryFunctionContext<TQueryKey>,
+       query: Query,
+-    ) => T | Promise<T>
++    ) => T | PersisterRestoreResult<T> | Promise<T | PersisterRestoreResult<T>>
+   : (
+       queryFn: QueryFunction<T, TQueryKey, TPageParam>,
+       context: QueryFunctionContext<TQueryKey>,
+       query: Query,
+-    ) => T | Promise<T>
++    ) => T | PersisterRestoreResult<T> | Promise<T | PersisterRestoreResult<T>>
+ 
+ export type QueryFunctionContext<
+   TQueryKey extends QueryKey = QueryKey,
+diff --git a/packages/query-core/src/utils.ts b/packages/query-core/src/utils.ts
+index b29e8ded4..53bd612ce 100644
+--- a/packages/query-core/src/utils.ts
++++ b/packages/query-core/src/utils.ts
+@@ -12,7 +12,7 @@ import type {
+   StaleTimeFunction,
+ } from './types'
+ import type { Mutation } from './mutation'
+-import type { FetchOptions, Query } from './query'
++import type { FetchOptions, Query, QueryState } from './query'
+ 
+ // TYPES
+ 
+@@ -424,6 +424,45 @@ export function addToStart<T>(items: Array<T>, item: T, max = 0): Array<T> {
+ }
+ 
+ export const skipToken = Symbol()
++
++const persisterRestoreResultKey = Symbol.for(
++  '@tanstack/query-core/persisterRestoreResult',
++)
++
++export interface PersisterRestoreResult<TData = unknown, TError = unknown> {
++  readonly [persisterRestoreResultKey]: true
++  data: TData
++  state: QueryState<TData, TError>
++}
++
++/**
++ * Creates a value that can be returned from a `persister` to signal that a
++ * persisted query snapshot was restored instead of freshly fetched.
++ * The provided `state` will be adopted as the query state as-is
++ * (except that `fetchStatus` is set to `idle`).
++ */
++export function createPersisterRestoreResult<
++  TData = unknown,
++  TError = unknown,
++>({
++  data,
++  state,
++}: {
++  data: TData
++  state: QueryState<TData, TError>
++}): PersisterRestoreResult<TData, TError> {
++  return { [persisterRestoreResultKey]: true, data, state }
++}
++
++export function isPersisterRestoreResult(
++  value: unknown,
++): value is PersisterRestoreResult<any, any> {
++  return (
++    typeof value === 'object' &&
++    value !== null &&
++    (value as any)[persisterRestoreResultKey] === true
++  )
++}
+ export type SkipToken = typeof skipToken
+ 
+ export function ensureQueryFn<
+diff --git a/packages/query-persist-client-core/src/__tests__/createPersister.test.ts b/packages/query-persist-client-core/src/__tests__/createPersister.test.ts
+index e9ff7eb8b..871455e62 100644
+--- a/packages/query-persist-client-core/src/__tests__/createPersister.test.ts
++++ b/packages/query-persist-client-core/src/__tests__/createPersister.test.ts
+@@ -1,5 +1,11 @@
+ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
+-import { Query, QueryClient, hashKey } from '@tanstack/query-core'
++import {
++  Query,
++  QueryCache,
++  QueryClient,
++  QueryObserver,
++  hashKey,
++} from '@tanstack/query-core'
+ import {
+   PERSISTER_KEY_PREFIX,
+   experimental_createQueryPersister,
+@@ -197,7 +203,7 @@ describe('createPersister', () => {
+ 
+   test('should restore item from the storage and set proper `updatedAt` values', async () => {
+     const storage = getFreshStorage()
+-    const { context, persister, query, queryFn, storageKey } = setupPersister(
++    const { client, persister, queryFn, queryKey, storageKey } = setupPersister(
+       ['foo'],
+       {
+         storage,
+@@ -214,10 +220,15 @@ describe('createPersister', () => {
+       }),
+     )
+ 
+-    await persister.persisterFn(queryFn, context, query)
+-    query.state.data = 'data0'
++    await client.prefetchQuery({
++      queryKey,
++      queryFn,
++      persister: persister.persisterFn,
++      staleTime: Infinity,
++    })
++    const query = client.getQueryCache().find({ queryKey })!
+     query.fetch = vi.fn()
+-    expect(query.state.dataUpdatedAt).toEqual(0)
++    expect(query.state.dataUpdatedAt).toEqual(dataUpdatedAt)
+ 
+     await vi.advanceTimersByTimeAsync(0)
+ 
+@@ -226,6 +237,99 @@ describe('createPersister', () => {
+     expect(query.state.dataUpdatedAt).toEqual(dataUpdatedAt)
+   })
+ 
++  test('should restore the full persisted query state', async () => {
++    const storage = getFreshStorage()
++    const onSuccess = vi.fn()
++    const { persister, queryFn, queryKey, storageKey } = setupPersister(
++      ['foo'],
++      { storage, refetchOnRestore: false },
++    )
++    const client = new QueryClient({
++      queryCache: new QueryCache({ onSuccess }),
++    })
++
++    const dataUpdatedAt = Date.now() - 1000
++    const errorUpdatedAt = Date.now() - 500
++    const persistedState = {
++      data: 'persisted',
++      dataUpdateCount: 3,
++      dataUpdatedAt,
++      error: { message: 'boom' },
++      errorUpdateCount: 2,
++      errorUpdatedAt,
++      fetchFailureCount: 4,
++      fetchFailureReason: { message: 'boom' },
++      fetchMeta: null,
++      isInvalidated: true,
++      status: 'error',
++      fetchStatus: 'fetching',
++    }
++
++    await storage.setItem(
++      storageKey,
++      JSON.stringify({
++        buster: '',
++        queryHash: hashKey(queryKey),
++        queryKey,
++        state: persistedState,
++      }),
++    )
++
++    await client.prefetchQuery({
++      queryKey,
++      queryFn,
++      persister: persister.persisterFn,
++    })
++
++    const query = client.getQueryCache().find({ queryKey })!
++    expect(queryFn).toHaveBeenCalledTimes(0)
++    expect(onSuccess).toHaveBeenCalledTimes(0)
++    expect(query.state).toEqual({ ...persistedState, fetchStatus: 'idle' })
++
++    const observer = new QueryObserver(client, { queryKey, enabled: false })
++    const result = observer.getCurrentResult()
++    expect(result.isRefetchError).toBe(true)
++    expect(result.failureCount).toBe(4)
++    expect(result.dataUpdatedAt).toBe(dataUpdatedAt)
++    expect(result.errorUpdatedAt).toBe(errorUpdatedAt)
++  })
++
++  test('should restore infinite query page params', async () => {
++    const storage = getFreshStorage()
++    const { client, persister, queryKey, storageKey } = setupPersister(
++      ['foo'],
++      { storage, refetchOnRestore: false },
++    )
++    const data = { pages: ['a', 'b'], pageParams: [0, 1] }
++
++    await storage.setItem(
++      storageKey,
++      JSON.stringify({
++        buster: '',
++        state: {
++          data,
++          dataUpdatedAt: Date.now(),
++          dataUpdateCount: 1,
++          status: 'success',
++          fetchStatus: 'idle',
++        },
++      }),
++    )
++
++    const queryFn = vi.fn(({ pageParam }) => `page-${pageParam}`)
++    await client.prefetchInfiniteQuery({
++      queryKey,
++      queryFn,
++      initialPageParam: 0,
++      getNextPageParam: (_last: unknown, _all: unknown, lastParam: number) =>
++        lastParam + 1,
++      persister: persister.persisterFn as any,
++    })
++
++    expect(queryFn).toHaveBeenCalledTimes(0)
++    expect(client.getQueryData(queryKey)).toEqual(data)
++  })
++
+   test('should restore item from the storage and refetch when `stale`', async () => {
+     const storage = getFreshStorage()
+     const { context, persister, query, queryFn, storageKey } = setupPersister(
+@@ -676,6 +780,159 @@ describe('createPersister', () => {
+     })
+   })
+ 
++  describe('restoreQueries state', () => {
++    const errorState = (overrides: Record<string, unknown>) => ({
++      data: undefined,
++      dataUpdateCount: 0,
++      dataUpdatedAt: 0,
++      error: null,
++      errorUpdateCount: 0,
++      errorUpdatedAt: 0,
++      fetchFailureCount: 0,
++      fetchFailureReason: null,
++      fetchMeta: null,
++      isInvalidated: false,
++      status: 'pending',
++      fetchStatus: 'idle',
++      ...overrides,
++    })
++
++    test('should restore full state for multiple queries', async () => {
++      const storage = getFreshStorage()
++      const persister = experimental_createQueryPersister({ storage })
++      const client = new QueryClient()
++      const now = Date.now()
++      const states = {
++        a: errorState({
++          data: 'a',
++          dataUpdatedAt: now - 10,
++          dataUpdateCount: 2,
++          error: { message: 'fail' },
++          errorUpdatedAt: now - 5,
++          errorUpdateCount: 1,
++          fetchFailureCount: 3,
++          fetchFailureReason: { message: 'fail' },
++          isInvalidated: true,
++          status: 'error',
++          fetchStatus: 'fetching',
++        }),
++        b: errorState({
++          data: { pages: [1], pageParams: ['x'] },
++          dataUpdatedAt: now - 20,
++          dataUpdateCount: 1,
++          status: 'success',
++        }),
++      }
++      for (const [key, state] of Object.entries(states)) {
++        await storage.setItem(
++          `${PERSISTER_KEY_PREFIX}-${hashKey([key])}`,
++          JSON.stringify({
++            buster: '',
++            queryHash: hashKey([key]),
++            queryKey: [key],
++            state,
++          }),
++        )
++      }
++
++      await persister.restoreQueries(client)
++
++      expect(client.getQueryState(['a'])).toEqual({
++        ...states.a,
++        fetchStatus: 'idle',
++      })
++      expect(client.getQueryState(['b'])).toEqual(states.b)
++
++      const result = new QueryObserver(client, {
++        queryKey: ['a'],
++        enabled: false,
++      }).getCurrentResult()
++      expect(result.isRefetchError).toBe(true)
++      expect(result.failureCount).toBe(3)
++    })
++
++    test('should merge data and error freshness independently', async () => {
++      const storage = getFreshStorage()
++      const persister = experimental_createQueryPersister({ storage })
++      const client = new QueryClient()
++      const now = Date.now()
++
++      // live has newer data, persisted has newer error
++      client.setQueryData(['a'], 'live', { updatedAt: now - 1 })
++      // live has newer error, persisted has newer data
++      client.getQueryCache().build(
++        client,
++        { queryKey: ['b'] },
++        errorState({
++          data: 'live-b',
++          dataUpdatedAt: now - 100,
++          dataUpdateCount: 1,
++          error: 'live-error',
++          errorUpdatedAt: now - 2,
++          errorUpdateCount: 1,
++          fetchFailureCount: 1,
++          fetchFailureReason: 'live-error',
++          isInvalidated: true,
++          status: 'error',
++        }) as any,
++      )
++
++      const persisted = {
++        a: errorState({
++          data: 'persisted',
++          dataUpdatedAt: now - 50,
++          dataUpdateCount: 1,
++          error: 'persisted-error',
++          errorUpdatedAt: now,
++          errorUpdateCount: 2,
++          fetchFailureCount: 2,
++          fetchFailureReason: 'persisted-error',
++          isInvalidated: true,
++          status: 'error',
++        }),
++        b: errorState({
++          data: 'persisted-b',
++          dataUpdatedAt: now - 1,
++          dataUpdateCount: 5,
++          error: 'old-error',
++          errorUpdatedAt: now - 200,
++          errorUpdateCount: 1,
++          status: 'error',
++        }),
++      }
++      for (const [key, state] of Object.entries(persisted)) {
++        await storage.setItem(
++          `${PERSISTER_KEY_PREFIX}-${hashKey([key])}`,
++          JSON.stringify({
++            buster: '',
++            queryHash: hashKey([key]),
++            queryKey: [key],
++            state,
++          }),
++        )
++      }
++
++      await persister.restoreQueries(client)
++
++      expect(client.getQueryState(['a'])).toMatchObject({
++        data: 'live',
++        dataUpdatedAt: now - 1,
++        error: 'persisted-error',
++        errorUpdatedAt: now,
++        fetchFailureCount: 2,
++        status: 'error',
++      })
++      expect(client.getQueryState(['b'])).toMatchObject({
++        data: 'persisted-b',
++        dataUpdatedAt: now - 1,
++        dataUpdateCount: 5,
++        error: 'live-error',
++        errorUpdatedAt: now - 2,
++        status: 'error',
++      })
++    })
++  })
++
+   describe('removeQueries', () => {
+     test('should remove restore queries from storage without filters', async () => {
+       const storage = getFreshStorage()
+diff --git a/packages/query-persist-client-core/src/createPersister.ts b/packages/query-persist-client-core/src/createPersister.ts
+index 16fa8c431..53dfc2a89 100644
+--- a/packages/query-persist-client-core/src/createPersister.ts
++++ b/packages/query-persist-client-core/src/createPersister.ts
+@@ -1,4 +1,5 @@
+ import {
++  createPersisterRestoreResult,
+   hashKey,
+   matchQuery,
+   notifyManager,
+@@ -122,10 +123,10 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+     return true
+   }
+ 
+-  async function retrieveQuery<T>(
++  async function retrievePersistedQuery(
+     queryHash: string,
+     afterRestoreMacroTask?: (persistedQuery: PersistedQuery) => void,
+-  ) {
++  ): Promise<PersistedQuery | undefined> {
+     if (storage != null) {
+       const storageKey = `${prefix}-${queryHash}`
+       try {
+@@ -149,7 +150,7 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+               )
+             }
+             // We must resolve the promise here, as otherwise we will have `loading` state in the app until `queryFn` resolves
+-            return persistedQuery.state.data as T
++            return persistedQuery
+           }
+         }
+       } catch (err) {
+@@ -166,6 +167,17 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+     return
+   }
+ 
++  async function retrieveQuery<T>(
++    queryHash: string,
++    afterRestoreMacroTask?: (persistedQuery: PersistedQuery) => void,
++  ) {
++    const persistedQuery = await retrievePersistedQuery(
++      queryHash,
++      afterRestoreMacroTask,
++    )
++    return persistedQuery?.state.data as T | undefined
++  }
++
+   async function persistQueryByKey(
+     queryKey: QueryKey,
+     queryClient: QueryClient,
+@@ -209,15 +221,9 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+ 
+     // Try to restore only if we do not have any data in the cache and we have persister defined
+     if (matchesFilter && query.state.data === undefined && storage != null) {
+-      const restoredData = await retrieveQuery(
++      const persistedQuery = await retrievePersistedQuery(
+         query.queryHash,
+-        (persistedQuery: PersistedQuery) => {
+-          // Set proper updatedAt, since resolving in the first pass overrides those values
+-          query.setState({
+-            dataUpdatedAt: persistedQuery.state.dataUpdatedAt,
+-            errorUpdatedAt: persistedQuery.state.errorUpdatedAt,
+-          })
+-
++        () => {
+           if (
+             refetchOnRestore === 'always' ||
+             (refetchOnRestore === true && query.isStale())
+@@ -227,8 +233,13 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+         },
+       )
+ 
+-      if (restoredData !== undefined) {
+-        return Promise.resolve(restoredData as T)
++      if (persistedQuery && persistedQuery.state.data !== undefined) {
++        // Signal that a persisted snapshot was restored, so that the full
++        // persisted state is adopted instead of a fresh success state
++        return createPersisterRestoreResult({
++          data: persistedQuery.state.data as T,
++          state: persistedQuery.state as QueryState<T>,
++        }) as unknown as T
+       }
+     }
+ 
+@@ -303,13 +314,7 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+             }
+           }
+ 
+-          queryClient.setQueryData(
+-            persistedQuery.queryKey,
+-            persistedQuery.state.data,
+-            {
+-              updatedAt: persistedQuery.state.dataUpdatedAt,
+-            },
+-          )
++          restorePersistedQuery(queryClient, persistedQuery)
+         }
+       }
+     } else if (process.env.NODE_ENV === 'development') {
+@@ -319,6 +324,32 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+     }
+   }
+ 
++  function restorePersistedQuery(
++    queryClient: QueryClient,
++    persistedQuery: PersistedQuery,
++  ) {
++    const queryCache = queryClient.getQueryCache()
++    const persistedState = persistedQuery.state
++    const existingQuery = queryCache.get(persistedQuery.queryHash)
++
++    if (!existingQuery) {
++      queryCache.build(
++        queryClient,
++        {
++          queryKey: persistedQuery.queryKey,
++          queryHash: persistedQuery.queryHash,
++        },
++        {
++          ...persistedState,
++          fetchStatus: 'idle',
++        },
++      )
++      return
++    }
++
++    existingQuery.setState(mergeQueryState(existingQuery.state, persistedState))
++  }
++
+   async function removeQueries(
+     filters: Pick<QueryFilters, 'queryKey' | 'exact'> = {},
+   ): Promise<void> {
+@@ -370,3 +401,37 @@ export function experimental_createQueryPersister<TStorageValue = string>({
+     removeQueries,
+   }
+ }
++
++/**
++ * Merges a persisted query state into an existing in-memory query state.
++ * Data freshness and error freshness are reconciled independently, so newer
++ * data is never discarded because the other side has a newer error (and vice versa).
++ */
++function mergeQueryState(
++  current: QueryState,
++  persisted: QueryState,
++): QueryState {
++  const dataSource =
++    persisted.dataUpdatedAt > current.dataUpdatedAt ? persisted : current
++  const errorSource =
++    persisted.errorUpdatedAt > current.errorUpdatedAt ? persisted : current
++
++  const data = dataSource.data
++  const error = errorSource.error
++
++  return {
++    ...current,
++    data,
++    dataUpdatedAt: dataSource.dataUpdatedAt,
++    dataUpdateCount: dataSource.dataUpdateCount,
++    error,
++    errorUpdatedAt: errorSource.errorUpdatedAt,
++    errorUpdateCount: errorSource.errorUpdateCount,
++    fetchFailureCount: errorSource.fetchFailureCount,
++    fetchFailureReason: errorSource.fetchFailureReason,
++    isInvalidated:
++      dataSource.isInvalidated || (error != null && errorSource.isInvalidated),
++    status:
++      error != null ? 'error' : data !== undefined ? 'success' : 'pending',
++  }
++}

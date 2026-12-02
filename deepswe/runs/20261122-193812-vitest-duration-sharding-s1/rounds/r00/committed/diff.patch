@@ -1,0 +1,1051 @@
+diff --git a/packages/vitest/src/node/cli/cli-config.ts b/packages/vitest/src/node/cli/cli-config.ts
+index ddf764109..5e1534333 100644
+--- a/packages/vitest/src/node/cli/cli-config.ts
++++ b/packages/vitest/src/node/cli/cli-config.ts
+@@ -511,6 +511,18 @@ export const cliOptionsConfig: VitestCLIOptions = {
+         argument: '<order>',
+       },
+       groupOrder: null,
++      shardStrategy: null,
++      balanceShardsByTime: null,
++      recordFileDurations: null,
++      durationBasedSorting: null,
++      durationHistoryTTL: null,
++      durationHistoryPath: null,
++      durationHistoryMaxRuns: null,
++      durationSmoothing: null,
++      shardAffinityRules: null,
++      rebalanceThreshold: null,
++      isolateSlowThreshold: null,
++      durationFallbackStrategy: null,
+     },
+   },
+   inspect: {
+diff --git a/packages/vitest/src/node/config/resolveConfig.ts b/packages/vitest/src/node/config/resolveConfig.ts
+index 33cb2b545..e606f57ac 100644
+--- a/packages/vitest/src/node/config/resolveConfig.ts
++++ b/packages/vitest/src/node/config/resolveConfig.ts
+@@ -774,6 +774,7 @@ export function resolveConfig(
+   }
+   resolved.sequence.groupOrder ??= 0
+   resolved.sequence.hooks ??= 'stack'
++  resolveDurationSequenceOptions(resolved.sequence)
+   // Set seed if either files or tests are shuffled
+   if (resolved.sequence.sequencer === RandomSequencer || resolved.sequence.shuffle) {
+     resolved.sequence.seed ??= Date.now()
+@@ -1027,3 +1028,111 @@ function hasOnlyBrowserChromium(vitest: Vitest, config: ResolvedConfig) {
+     return isChromiumName(browser.provider!.name, instance.browser)
+   })
+ }
++
++const SHARD_STRATEGIES = ['hash', 'time', 'round-robin', 'affinity']
++const DURATION_SMOOTHING = ['latest', 'average', 'p95', 'median']
++const DURATION_FALLBACK_STRATEGIES = ['hash', 'equal-split']
++
++function formatValue(value: unknown): string {
++  try {
++    return JSON.stringify(value) ?? String(value)
++  }
++  catch {
++    return String(value)
++  }
++}
++
++function assertBoolean(name: string, value: unknown): void {
++  if (value !== undefined && typeof value !== 'boolean') {
++    throw new TypeError(`"sequence.${name}" must be a boolean, received ${formatValue(value)}`)
++  }
++}
++
++function assertOneOf(name: string, value: unknown, options: string[]): void {
++  if (value !== undefined && !options.includes(value as string)) {
++    throw new TypeError(
++      `"sequence.${name}" must be one of ${options.map(o => `"${o}"`).join(', ')}, received ${formatValue(value)}`,
++    )
++  }
++}
++
++function assertNumber(
++  name: string,
++  value: unknown,
++  { min, max, integer }: { min?: number; max?: number; integer?: boolean },
++): void {
++  if (value === undefined) {
++    return
++  }
++  const valid = typeof value === 'number'
++    && Number.isFinite(value)
++    && (!integer || Number.isInteger(value))
++    && (min === undefined || value >= min)
++    && (max === undefined || value <= max)
++  if (!valid) {
++    const constraints = [
++      integer ? 'an integer' : 'a finite number',
++      min !== undefined ? `>= ${min}` : '',
++      max !== undefined ? `<= ${max}` : '',
++    ].filter(Boolean).join(' and ')
++    throw new TypeError(`"sequence.${name}" must be ${constraints}, received ${formatValue(value)}`)
++  }
++}
++
++function resolveDurationSequenceOptions(sequence: ResolvedConfig['sequence']): void {
++  assertOneOf('shardStrategy', sequence.shardStrategy, SHARD_STRATEGIES)
++  assertBoolean('balanceShardsByTime', sequence.balanceShardsByTime)
++  assertBoolean('recordFileDurations', sequence.recordFileDurations)
++  assertBoolean('durationBasedSorting', sequence.durationBasedSorting)
++  assertNumber('durationHistoryTTL', sequence.durationHistoryTTL, { min: 0 })
++  if (sequence.durationHistoryPath !== undefined) {
++    const path = sequence.durationHistoryPath
++    if (typeof path !== 'string' || path.length === 0 || path.trim() !== path) {
++      throw new TypeError(
++        `"sequence.durationHistoryPath" must be a non-empty string without leading or trailing whitespace, received ${formatValue(path)}`,
++      )
++    }
++  }
++  assertNumber('durationHistoryMaxRuns', sequence.durationHistoryMaxRuns, { min: 1, integer: true })
++  assertOneOf('durationSmoothing', sequence.durationSmoothing, DURATION_SMOOTHING)
++  if (sequence.shardAffinityRules !== undefined) {
++    const rules = sequence.shardAffinityRules
++    if (!Array.isArray(rules)) {
++      throw new TypeError(`"sequence.shardAffinityRules" must be an array, received ${formatValue(rules)}`)
++    }
++    rules.forEach((rule, i) => {
++      if (rule == null || typeof rule !== 'object') {
++        throw new TypeError(`"sequence.shardAffinityRules[${i}]" must be an object, received ${formatValue(rule)}`)
++      }
++      if (typeof rule.pattern !== 'string') {
++        throw new TypeError(`"sequence.shardAffinityRules[${i}].pattern" must be a string, received ${formatValue(rule.pattern)}`)
++      }
++      assertNumber(`shardAffinityRules[${i}].shardIndex`, rule.shardIndex, { min: 0, integer: true })
++      if (rule.shardIndex === undefined) {
++        throw new TypeError(`"sequence.shardAffinityRules[${i}].shardIndex" must be an integer >= 0, received undefined`)
++      }
++    })
++  }
++  assertNumber('rebalanceThreshold', sequence.rebalanceThreshold, { min: 0, max: 1 })
++  assertNumber('isolateSlowThreshold', sequence.isolateSlowThreshold, { min: 0 })
++  assertOneOf('durationFallbackStrategy', sequence.durationFallbackStrategy, DURATION_FALLBACK_STRATEGIES)
++
++  sequence.balanceShardsByTime ??= false
++  if (sequence.balanceShardsByTime && sequence.shardStrategy === undefined) {
++    sequence.shardStrategy = 'time'
++  }
++  sequence.shardStrategy ??= 'hash'
++  if (sequence.shardStrategy !== 'time') {
++    sequence.balanceShardsByTime = false
++  }
++  sequence.recordFileDurations ??= false
++  sequence.durationBasedSorting ??= false
++  sequence.durationHistoryTTL ??= 0
++  sequence.durationHistoryPath ??= 'duration-history.json'
++  sequence.durationHistoryMaxRuns ??= 1
++  sequence.durationSmoothing ??= 'latest'
++  sequence.shardAffinityRules ??= []
++  sequence.rebalanceThreshold ??= 0
++  sequence.isolateSlowThreshold ??= 0
++  sequence.durationFallbackStrategy ??= 'hash'
++}
+diff --git a/packages/vitest/src/node/config/serializeConfig.ts b/packages/vitest/src/node/config/serializeConfig.ts
+index 7be23a3cb..1c36d625a 100644
+--- a/packages/vitest/src/node/config/serializeConfig.ts
++++ b/packages/vitest/src/node/config/serializeConfig.ts
+@@ -86,6 +86,18 @@ export function serializeConfig(project: TestProject): SerializedConfig {
+       seed: globalConfig.sequence.seed,
+       hooks: globalConfig.sequence.hooks,
+       setupFiles: globalConfig.sequence.setupFiles,
++      shardStrategy: globalConfig.sequence.shardStrategy,
++      balanceShardsByTime: globalConfig.sequence.balanceShardsByTime,
++      recordFileDurations: globalConfig.sequence.recordFileDurations,
++      durationBasedSorting: globalConfig.sequence.durationBasedSorting,
++      durationHistoryTTL: globalConfig.sequence.durationHistoryTTL,
++      durationHistoryPath: globalConfig.sequence.durationHistoryPath,
++      durationHistoryMaxRuns: globalConfig.sequence.durationHistoryMaxRuns,
++      durationSmoothing: globalConfig.sequence.durationSmoothing,
++      shardAffinityRules: globalConfig.sequence.shardAffinityRules,
++      rebalanceThreshold: globalConfig.sequence.rebalanceThreshold,
++      isolateSlowThreshold: globalConfig.sequence.isolateSlowThreshold,
++      durationFallbackStrategy: globalConfig.sequence.durationFallbackStrategy,
+     },
+     inspect: globalConfig.inspect,
+     inspectBrk: globalConfig.inspectBrk,
+diff --git a/packages/vitest/src/node/core.ts b/packages/vitest/src/node/core.ts
+index c753835c9..759005ad0 100644
+--- a/packages/vitest/src/node/core.ts
++++ b/packages/vitest/src/node/core.ts
+@@ -47,6 +47,7 @@ import { BlobReporter, readBlobs } from './reporters/blob'
+ import { HangingProcessReporter } from './reporters/hanging-process'
+ import { createBenchmarkReporters, createReporters } from './reporters/utils'
+ import { VitestResolver } from './resolver'
++import { recordFileDurations } from './sequencers/duration-history'
+ import { VitestSpecifications } from './specifications'
+ import { StateManager } from './state'
+ import { populateProjectsTags } from './tags'
+@@ -946,6 +947,12 @@ export class Vitest {
+           this._checkUnhandledErrors(errors)
+           await this._testRun.end(specs, errors, coverage)
+           await this.reportCoverage(coverage, allTestsRun)
++          try {
++            recordFileDurations(this, this.state.getFiles(specs.map(spec => spec.moduleId)))
++          }
++          catch (error) {
++            this.logger.error('Failed to record file durations', error)
++          }
+         }
+       })()
+         .finally(() => {
+diff --git a/packages/vitest/src/node/sequencers/BaseSequencer.ts b/packages/vitest/src/node/sequencers/BaseSequencer.ts
+index 942d933f9..51f8bac0d 100644
+--- a/packages/vitest/src/node/sequencers/BaseSequencer.ts
++++ b/packages/vitest/src/node/sequencers/BaseSequencer.ts
+@@ -4,6 +4,15 @@ import type { TestSequencer } from './types'
+ import { slash } from '@vitest/utils/helpers'
+ import { relative, resolve } from 'pathe'
+ import { hash } from '../hash'
++import { getDurationHistoryKey, readDurationHistory, resolveDurationHistoryPath, resolveDurations } from './duration-history'
++import { matchShardAffinity } from './shard-affinity'
++import { checkShardBalance, computeShardLoads } from './shard-analytics'
++
++interface ShardItem {
++  spec: TestSpecification
++  key: string
++  duration: number
++}
+ 
+ export class BaseSequencer implements TestSequencer {
+   protected ctx: Vitest
+@@ -16,6 +25,94 @@ export class BaseSequencer implements TestSequencer {
+   public async shard(files: TestSpecification[]): Promise<TestSpecification[]> {
+     const { config } = this.ctx
+     const { index, count } = config.shard!
++    const sequence = config.sequence
++    const strategy = sequence.shardStrategy ?? 'hash'
++
++    if (strategy === 'hash') {
++      return this.hashShard(files, index, count)
++    }
++
++    const durations = this.loadDurations()
++    if (!durations) {
++      if (sequence.durationFallbackStrategy === 'equal-split') {
++        return this.equalSplitShard(files, index, count)
++      }
++      return this.hashShard(files, index, count)
++    }
++
++    const items: ShardItem[] = files.map((spec) => {
++      const key = getDurationHistoryKey(config.root, spec.moduleId)
++      return { spec, key, duration: durations.get(key) ?? 0 }
++    })
++
++    const buckets = this.distribute(items, count)
++
++    checkShardBalance(
++      computeShardLoads(buckets.map(bucket => bucket.map(item => item.key)), durations),
++      sequence.rebalanceThreshold ?? 0,
++      this.ctx.logger,
++    )
++
++    return buckets[index - 1].map(item => item.spec)
++  }
++
++  /**
++   * Reads the duration history and resolves a single duration per file.
++   * Returns `null` if the history file is missing or corrupt.
++   */
++  protected loadDurations(): Map<string, number> | null {
++    const { root, sequence } = this.ctx.config
++    const history = readDurationHistory(
++      resolveDurationHistoryPath(root, sequence.durationHistoryPath ?? 'duration-history.json'),
++      { ttl: sequence.durationHistoryTTL ?? 0 },
++    )
++    if (!history) {
++      return null
++    }
++    return resolveDurations(history, sequence.durationSmoothing ?? 'latest')
++  }
++
++  private distribute(items: ShardItem[], count: number): ShardItem[][] {
++    const { sequence } = this.ctx.config
++    const buckets: ShardItem[][] = Array.from({ length: count }, () => [])
++    const threshold = sequence.isolateSlowThreshold ?? 0
++
++    if (threshold > 0) {
++      const slow = sortByDuration(items.filter(item => item.duration > threshold))
++      if (slow.length) {
++        const remaining = items.filter(item => item.duration <= threshold)
++        if (slow.length >= count) {
++          for (let i = 0; i < count - 1; i++) {
++            buckets[i].push(slow[i])
++          }
++          buckets[count - 1].push(...slow.slice(count - 1), ...remaining)
++          return buckets
++        }
++        slow.forEach((item, i) => buckets[i].push(item))
++        const rest = this.distributeByStrategy(remaining, count - slow.length)
++        rest.forEach((bucket, i) => buckets[slow.length + i].push(...bucket))
++        return buckets
++      }
++    }
++
++    return this.distributeByStrategy(items, count)
++  }
++
++  private distributeByStrategy(items: ShardItem[], count: number): ShardItem[][] {
++    const { sequence } = this.ctx.config
++    switch (sequence.shardStrategy) {
++      case 'round-robin':
++        return roundRobinDistribute(items, count)
++      case 'affinity':
++        return affinityDistribute(items, count, sequence.shardAffinityRules ?? [])
++      case 'time':
++      default:
++        return lptDistribute(items, count)
++    }
++  }
++
++  private hashShard(files: TestSpecification[], index: number, count: number): TestSpecification[] {
++    const { config } = this.ctx
+     const [shardStart, shardEnd] = this.calculateShardRange(files.length, index, count)
+     return [...files]
+       .map((spec) => {
+@@ -31,9 +128,20 @@ export class BaseSequencer implements TestSequencer {
+       .map(({ spec }) => spec)
+   }
+ 
++  private equalSplitShard(files: TestSpecification[], index: number, count: number): TestSpecification[] {
++    const { root } = this.ctx.config
++    return files
++      .map(spec => ({ spec, key: getDurationHistoryKey(root, spec.moduleId) }))
++      .sort((a, b) => compareStrings(a.key, b.key))
++      .filter((_, i) => (i % count) + 1 === index)
++      .map(({ spec }) => spec)
++  }
++
+   // async so it can be extended by other sequelizers
+   public async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
+     const cache = this.ctx.cache
++    const { root, sequence } = this.ctx.config
++    const durations = sequence.durationBasedSorting ? this.loadDurations() : null
+     return [...files].sort((a, b) => {
+       // "sequence.groupOrder" is higher priority
+       const groupOrderDiff = a.project.config.sequence.groupOrder - b.project.config.sequence.groupOrder
+@@ -54,6 +162,21 @@ export class BaseSequencer implements TestSequencer {
+         return 1
+       }
+ 
++      if (durations) {
++        const durationA = durations.get(getDurationHistoryKey(root, a.moduleId))
++        const durationB = durations.get(getDurationHistoryKey(root, b.moduleId))
++        // files absent from the history run last
++        if (durationA == null && durationB != null) {
++          return 1
++        }
++        if (durationA != null && durationB == null) {
++          return -1
++        }
++        if (durationA != null && durationB != null && durationA !== durationB) {
++          return durationB - durationA
++        }
++      }
++
+       const keyA = `${a.project.name}:${relative(this.ctx.config.root, a.moduleId)}`
+       const keyB = `${b.project.name}:${relative(this.ctx.config.root, b.moduleId)}`
+ 
+@@ -102,3 +225,81 @@ export class BaseSequencer implements TestSequencer {
+     return [shardStart, shardEnd]
+   }
+ }
++
++function compareStrings(a: string, b: string): number {
++  return a < b ? -1 : a > b ? 1 : 0
++}
++
++function sortByDuration(items: ShardItem[]): ShardItem[] {
++  return [...items].sort((a, b) => b.duration - a.duration || compareStrings(a.key, b.key))
++}
++
++/**
++ * Longest processing time first: assign each file (slowest first)
++ * to the shard with the lowest total, ties go to the lowest index.
++ */
++function lptDistribute(
++  items: ShardItem[],
++  count: number,
++  buckets: ShardItem[][] = Array.from({ length: count }, () => []),
++  loads: number[] = Array.from({ length: count }, () => 0),
++): ShardItem[][] {
++  for (const item of sortByDuration(items)) {
++    let target = 0
++    for (let i = 1; i < count; i++) {
++      if (loads[i] < loads[target]) {
++        target = i
++      }
++    }
++    buckets[target].push(item)
++    loads[target] += item.duration
++  }
++  return buckets
++}
++
++/**
++ * Assign files (slowest first) with a pointer bouncing between the first and the last shard.
++ */
++function roundRobinDistribute(items: ShardItem[], count: number): ShardItem[][] {
++  const buckets: ShardItem[][] = Array.from({ length: count }, () => [])
++  let pointer = 0
++  let direction = 1
++  for (const item of sortByDuration(items)) {
++    buckets[pointer].push(item)
++    pointer += direction
++    if (pointer >= count) {
++      pointer = count - 1
++      direction = -1
++    }
++    else if (pointer < 0) {
++      pointer = 0
++      direction = 1
++    }
++  }
++  return buckets
++}
++
++function affinityDistribute(
++  items: ShardItem[],
++  count: number,
++  rules: { pattern: string; shardIndex: number }[],
++): ShardItem[][] {
++  const matches = matchShardAffinity(items.map(item => item.key), rules, count)
++  if (matches.every(match => match == null)) {
++    return lptDistribute(items, count)
++  }
++  const buckets: ShardItem[][] = Array.from({ length: count }, () => [])
++  const loads: number[] = Array.from({ length: count }, () => 0)
++  const unmatched: ShardItem[] = []
++  items.forEach((item, i) => {
++    const shardIndex = matches[i]
++    if (shardIndex == null) {
++      unmatched.push(item)
++    }
++    else {
++      buckets[shardIndex].push(item)
++      loads[shardIndex] += item.duration
++    }
++  })
++  return lptDistribute(unmatched, count, buckets, loads)
++}
+diff --git a/packages/vitest/src/node/sequencers/duration-history.ts b/packages/vitest/src/node/sequencers/duration-history.ts
+new file mode 100644
+index 000000000..1618336c0
+--- /dev/null
++++ b/packages/vitest/src/node/sequencers/duration-history.ts
+@@ -0,0 +1,210 @@
++import type { File } from '@vitest/runner'
++import type { Vitest } from '../core'
++import type { DurationObservation, DurationSmoothing } from './duration-smoothing'
++import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
++import { slash } from '@vitest/utils/helpers'
++import { dirname, relative, resolve } from 'pathe'
++import { smoothDuration } from './duration-smoothing'
++
++export type DurationHistory = Record<string, DurationObservation[]>
++
++type SerializedHistoryEntry
++  = | number
++    | DurationObservation
++    | { observations: DurationObservation[] }
++
++export function resolveDurationHistoryPath(root: string, historyPath: string): string {
++  return resolve(root, historyPath)
++}
++
++/**
++ * Key used in the duration history file: slash-normalized path relative to the root.
++ */
++export function getDurationHistoryKey(root: string, filepath: string): string {
++  return slash(relative(root, filepath))
++}
++
++function isObservation(value: unknown): value is DurationObservation {
++  return (
++    value != null
++    && typeof value === 'object'
++    && typeof (value as any).duration === 'number'
++    && Number.isFinite((value as any).duration)
++  )
++}
++
++function normalizeObservation(value: DurationObservation): DurationObservation {
++  const recordedAt = (value as any).recordedAt
++  return {
++    duration: value.duration,
++    recordedAt: typeof recordedAt === 'number' && Number.isFinite(recordedAt) ? recordedAt : 0,
++  }
++}
++
++function parseEntry(value: unknown): DurationObservation[] | undefined {
++  // legacy format: { "file": 5000 }
++  if (typeof value === 'number') {
++    return Number.isFinite(value) ? [{ duration: value, recordedAt: 0 }] : undefined
++  }
++  if (value == null || typeof value !== 'object') {
++    return undefined
++  }
++  if (Array.isArray((value as any).observations)) {
++    return ((value as any).observations as unknown[])
++      .filter(isObservation)
++      .map(normalizeObservation)
++  }
++  if (isObservation(value)) {
++    return [normalizeObservation(value)]
++  }
++  return undefined
++}
++
++function isExpired(observation: DurationObservation, ttl: number, now: number): boolean {
++  if (!ttl || ttl <= 0 || observation.recordedAt === 0) {
++    return false
++  }
++  return observation.recordedAt < now - ttl
++}
++
++function readRawHistory(filepath: string): Record<string, unknown> | null {
++  if (!existsSync(filepath)) {
++    return null
++  }
++  try {
++    const parsed = JSON.parse(readFileSync(filepath, 'utf-8'))
++    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
++      return null
++    }
++    return parsed
++  }
++  catch {
++    return null
++  }
++}
++
++export interface ReadDurationHistoryOptions {
++  ttl?: number
++  now?: number
++}
++
++/**
++ * Read the duration history file. Returns `null` if the file is missing or corrupt.
++ * Expired observations (according to `ttl`) are dropped.
++ */
++export function readDurationHistory(
++  filepath: string,
++  options: ReadDurationHistoryOptions = {},
++): DurationHistory | null {
++  const raw = readRawHistory(filepath)
++  if (!raw) {
++    return null
++  }
++  const ttl = options.ttl ?? 0
++  const now = options.now ?? Date.now()
++  const history: DurationHistory = {}
++  for (const key in raw) {
++    const observations = parseEntry(raw[key])
++    if (!observations) {
++      continue
++    }
++    const valid = observations.filter(o => !isExpired(o, ttl, now))
++    if (valid.length) {
++      history[key] = valid
++    }
++  }
++  return history
++}
++
++/**
++ * Resolve a single duration per file from the history.
++ */
++export function resolveDurations(
++  history: DurationHistory,
++  smoothing: DurationSmoothing = 'latest',
++): Map<string, number> {
++  const durations = new Map<string, number>()
++  for (const key in history) {
++    const duration = smoothDuration(history[key], smoothing)
++    if (duration != null) {
++      durations.set(key, duration)
++    }
++  }
++  return durations
++}
++
++function serializeEntry(observations: DurationObservation[], maxRuns: number): SerializedHistoryEntry {
++  const recent = [...observations]
++    .sort((a, b) => b.recordedAt - a.recordedAt)
++    .slice(0, Math.max(1, maxRuns))
++  if (maxRuns === 1) {
++    return { duration: recent[0].duration, recordedAt: recent[0].recordedAt }
++  }
++  return {
++    observations: recent.map(o => ({ duration: o.duration, recordedAt: o.recordedAt })),
++  }
++}
++
++export interface WriteDurationHistoryOptions {
++  maxRuns?: number
++  ttl?: number
++  now?: number
++}
++
++/**
++ * Merge new durations into the history file. Entries for other files are preserved.
++ */
++export function writeDurationHistory(
++  filepath: string,
++  durations: Map<string, number>,
++  options: WriteDurationHistoryOptions = {},
++): void {
++  const maxRuns = options.maxRuns ?? 1
++  const ttl = options.ttl ?? 0
++  const now = options.now ?? Date.now()
++  const raw = readRawHistory(filepath) ?? {}
++
++  for (const [key, duration] of durations) {
++    const previous = (parseEntry(raw[key]) ?? []).filter(o => !isExpired(o, ttl, now))
++    previous.push({ duration: Math.round(duration), recordedAt: now })
++    raw[key] = serializeEntry(previous, maxRuns)
++  }
++
++  mkdirSync(dirname(filepath), { recursive: true })
++  writeFileSync(filepath, `${JSON.stringify(raw, null, 2)}\n`, 'utf-8')
++}
++
++function collectFileDurations(root: string, files: File[]): Map<string, number> {
++  const durations = new Map<string, number>()
++  for (const file of files) {
++    const duration = file.result?.duration
++    if (typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
++      continue
++    }
++    durations.set(getDurationHistoryKey(root, file.filepath), Math.round(duration))
++  }
++  return durations
++}
++
++/**
++ * Write durations of the files from the last run into the history file
++ * if `sequence.recordFileDurations` is enabled.
++ */
++export function recordFileDurations(ctx: Vitest, files: File[] = ctx.state.getFiles()): void {
++  const { root, sequence } = ctx.config
++  if (!sequence.recordFileDurations) {
++    return
++  }
++  const durations = collectFileDurations(root, files)
++  if (!durations.size) {
++    return
++  }
++  writeDurationHistory(
++    resolveDurationHistoryPath(root, sequence.durationHistoryPath),
++    durations,
++    {
++      maxRuns: sequence.durationHistoryMaxRuns,
++      ttl: sequence.durationHistoryTTL,
++    },
++  )
++}
+diff --git a/packages/vitest/src/node/sequencers/duration-smoothing.ts b/packages/vitest/src/node/sequencers/duration-smoothing.ts
+new file mode 100644
+index 000000000..c4d99f359
+--- /dev/null
++++ b/packages/vitest/src/node/sequencers/duration-smoothing.ts
+@@ -0,0 +1,49 @@
++export type DurationSmoothing = 'latest' | 'average' | 'p95' | 'median'
++
++export interface DurationObservation {
++  duration: number
++  recordedAt: number
++}
++
++/**
++ * Reduce a list of observations into a single duration.
++ * Returns `undefined` when there are no observations.
++ */
++export function smoothDuration(
++  observations: DurationObservation[],
++  strategy: DurationSmoothing = 'latest',
++): number | undefined {
++  if (!observations.length) {
++    return undefined
++  }
++
++  switch (strategy) {
++    case 'average': {
++      const sum = observations.reduce((acc, o) => acc + o.duration, 0)
++      return Math.round(sum / observations.length)
++    }
++    case 'p95': {
++      const sorted = observations.map(o => o.duration).sort((a, b) => a - b)
++      const index = Math.max(0, Math.ceil(0.95 * sorted.length) - 1)
++      return sorted[index]
++    }
++    case 'median': {
++      const sorted = observations.map(o => o.duration).sort((a, b) => a - b)
++      const middle = Math.floor(sorted.length / 2)
++      if (sorted.length % 2 === 0) {
++        return Math.floor((sorted[middle - 1] + sorted[middle]) / 2)
++      }
++      return sorted[middle]
++    }
++    case 'latest':
++    default: {
++      let latest = observations[0]
++      for (const observation of observations) {
++        if (observation.recordedAt > latest.recordedAt) {
++          latest = observation
++        }
++      }
++      return latest.duration
++    }
++  }
++}
+diff --git a/packages/vitest/src/node/sequencers/shard-affinity.ts b/packages/vitest/src/node/sequencers/shard-affinity.ts
+new file mode 100644
+index 000000000..303132f7d
+--- /dev/null
++++ b/packages/vitest/src/node/sequencers/shard-affinity.ts
+@@ -0,0 +1,30 @@
++import pm from 'picomatch'
++
++export interface ShardAffinityRule {
++  pattern: string
++  /** 0-based shard index */
++  shardIndex: number
++}
++
++/**
++ * Returns a 0-based shard index for each file that matches a rule (first match wins),
++ * or `undefined` if no rule matches it.
++ */
++export function matchShardAffinity(
++  paths: string[],
++  rules: ShardAffinityRule[],
++  shardCount: number,
++): (number | undefined)[] {
++  const matchers = rules.map(rule => ({
++    isMatch: pm(rule.pattern, { dot: true }),
++    shardIndex: Math.min(Math.max(0, rule.shardIndex), shardCount - 1),
++  }))
++  return paths.map((path) => {
++    for (const matcher of matchers) {
++      if (matcher.isMatch(path)) {
++        return matcher.shardIndex
++      }
++    }
++    return undefined
++  })
++}
+diff --git a/packages/vitest/src/node/sequencers/shard-analytics.ts b/packages/vitest/src/node/sequencers/shard-analytics.ts
+new file mode 100644
+index 000000000..6ec6e6d80
+--- /dev/null
++++ b/packages/vitest/src/node/sequencers/shard-analytics.ts
+@@ -0,0 +1,51 @@
++import type { Logger } from '../logger'
++
++export function computeShardLoads(
++  buckets: string[][],
++  durations: Map<string, number>,
++): number[] {
++  return buckets.map(bucket =>
++    bucket.reduce((sum, key) => sum + (durations.get(key) ?? 0), 0),
++  )
++}
++
++export interface ShardBalance {
++  minLoad: number
++  maxLoad: number
++  ratio: number
++}
++
++export function computeShardBalance(loads: number[]): ShardBalance | undefined {
++  if (!loads.length) {
++    return undefined
++  }
++  const minLoad = Math.min(...loads)
++  const maxLoad = Math.max(...loads)
++  if (maxLoad <= 0) {
++    return undefined
++  }
++  return { minLoad, maxLoad, ratio: minLoad / maxLoad }
++}
++
++/**
++ * Warn if shards are unbalanced: `minLoad / maxLoad < threshold`.
++ * Returns `true` if the warning was printed.
++ */
++export function checkShardBalance(
++  loads: number[],
++  threshold: number,
++  logger: Pick<Logger, 'warn'>,
++): boolean {
++  if (!threshold || threshold <= 0) {
++    return false
++  }
++  const balance = computeShardBalance(loads)
++  if (!balance || balance.ratio >= threshold) {
++    return false
++  }
++  logger.warn(
++    `Shards are unbalanced: ratio=${balance.ratio.toFixed(2)} is below threshold=${threshold.toFixed(2)} `
++    + `(min=${balance.minLoad}ms, max=${balance.maxLoad}ms, loads=[${loads.join(', ')}])`,
++  )
++  return true
++}
+diff --git a/packages/vitest/src/node/types/config.ts b/packages/vitest/src/node/types/config.ts
+index e530e30e3..218978b57 100644
+--- a/packages/vitest/src/node/types/config.ts
++++ b/packages/vitest/src/node/types/config.ts
+@@ -79,6 +79,17 @@ export interface ProjectName {
+   color?: LabelColor
+ }
+ 
++export type ShardStrategy = 'hash' | 'time' | 'round-robin' | 'affinity'
++export type DurationSmoothing = 'latest' | 'average' | 'p95' | 'median'
++export type DurationFallbackStrategy = 'hash' | 'equal-split'
++
++export interface ShardAffinityRule {
++  /** Glob pattern matched against the file path relative to the root */
++  pattern: string
++  /** 0-based shard index */
++  shardIndex: number
++}
++
+ interface SequenceOptions {
+   /**
+    * Class that handles sorting and sharding algorithm.
+@@ -140,6 +151,70 @@ interface SequenceOptions {
+    * @default 'stack'
+    */
+   hooks?: SequenceHooks
++  /**
++   * Strategy used to distribute test files between shards when `--shard` is used.
++   * - `hash` distributes files by the hash of their path
++   * - `time` uses recorded file durations to balance shards (LPT bin-packing)
++   * - `round-robin` assigns files (slowest first) to shards in a bouncing order
++   * - `affinity` pins files to shards with `shardAffinityRules`, the rest is balanced by time
++   * @default 'hash'
++   */
++  shardStrategy?: ShardStrategy
++  /**
++   * Balance shards by recorded file durations. Implies `shardStrategy: 'time'` if strategy is not set.
++   * @default false
++   */
++  balanceShardsByTime?: boolean
++  /**
++   * Record test file durations into `durationHistoryPath` after the run.
++   * @default false
++   */
++  recordFileDurations?: boolean
++  /**
++   * Run files with longer recorded durations first.
++   * @default false
++   */
++  durationBasedSorting?: boolean
++  /**
++   * Time in milliseconds after which recorded observations expire. `0` disables expiration.
++   * @default 0
++   */
++  durationHistoryTTL?: number
++  /**
++   * Path to the duration history file, relative to the project root.
++   * @default 'duration-history.json'
++   */
++  durationHistoryPath?: string
++  /**
++   * How many observations to keep per file.
++   * @default 1
++   */
++  durationHistoryMaxRuns?: number
++  /**
++   * How multiple observations are reduced to a single duration.
++   * @default 'latest'
++   */
++  durationSmoothing?: DurationSmoothing
++  /**
++   * Rules that pin files to a shard (0-based index) when `shardStrategy` is `affinity`.
++   * @default []
++   */
++  shardAffinityRules?: ShardAffinityRule[]
++  /**
++   * Warn if `minLoad / maxLoad` between shards is below this value (0 to 1).
++   * @default 0
++   */
++  rebalanceThreshold?: number
++  /**
++   * Files with a duration higher than this value (in ms) get their own shard. `0` disables it.
++   * @default 0
++   */
++  isolateSlowThreshold?: number
++  /**
++   * Strategy to use when duration history is not available.
++   * @default 'hash'
++   */
++  durationFallbackStrategy?: DurationFallbackStrategy
+ }
+ 
+ export type DepsOptimizationOptions = Omit<
+@@ -1189,6 +1264,18 @@ export interface ResolvedConfig
+     concurrent?: boolean
+     seed: number
+     groupOrder: number
++    shardStrategy: ShardStrategy
++    balanceShardsByTime: boolean
++    recordFileDurations: boolean
++    durationBasedSorting: boolean
++    durationHistoryTTL: number
++    durationHistoryPath: string
++    durationHistoryMaxRuns: number
++    durationSmoothing: DurationSmoothing
++    shardAffinityRules: ShardAffinityRule[]
++    rebalanceThreshold: number
++    isolateSlowThreshold: number
++    durationFallbackStrategy: DurationFallbackStrategy
+   }
+ 
+   typecheck: Omit<TypecheckConfig, 'enabled'> & {
+diff --git a/packages/vitest/src/runtime/config.ts b/packages/vitest/src/runtime/config.ts
+index a50b5c0aa..7ba83b9d0 100644
+--- a/packages/vitest/src/runtime/config.ts
++++ b/packages/vitest/src/runtime/config.ts
+@@ -49,6 +49,18 @@ export interface SerializedConfig {
+     seed: number
+     hooks: SequenceHooks
+     setupFiles: SequenceSetupFiles
++    shardStrategy: 'hash' | 'time' | 'round-robin' | 'affinity'
++    balanceShardsByTime: boolean
++    recordFileDurations: boolean
++    durationBasedSorting: boolean
++    durationHistoryTTL: number
++    durationHistoryPath: string
++    durationHistoryMaxRuns: number
++    durationSmoothing: 'latest' | 'average' | 'p95' | 'median'
++    shardAffinityRules: { pattern: string; shardIndex: number }[]
++    rebalanceThreshold: number
++    isolateSlowThreshold: number
++    durationFallbackStrategy: 'hash' | 'equal-split'
+   }
+   deps: {
+     web: {
+diff --git a/test/cli/test/config/sequence-duration-sharding.test.ts b/test/cli/test/config/sequence-duration-sharding.test.ts
+new file mode 100644
+index 000000000..0f1924fdb
+--- /dev/null
++++ b/test/cli/test/config/sequence-duration-sharding.test.ts
+@@ -0,0 +1,111 @@
++import type { TestUserConfig } from 'vitest/node'
++import { readFileSync } from 'node:fs'
++import { resolve } from 'pathe'
++import { expect, test } from 'vitest'
++import { runInlineTests } from '../../../test-utils'
++
++const files = {
++  'a.test.ts': `test('a', () => {})`,
++  'b.test.ts': `test('b', () => {})`,
++  'c.test.ts': `test('c', () => {})`,
++  'd.test.ts': `test('d', () => {})`,
++}
++
++const history = JSON.stringify({
++  'a.test.ts': { duration: 1000, recordedAt: 1 },
++  'b.test.ts': { observations: [{ duration: 400, recordedAt: 1 }, { duration: 600, recordedAt: 2 }] },
++  'c.test.ts': 500,
++})
++
++async function runShard(index: number, count: number, sequence: TestUserConfig['sequence'], extra: Record<string, string> = {}) {
++  const result = await runInlineTests(
++    { ...files, 'duration-history.json': history, ...extra },
++    { globals: true, shard: `${index}/${count}`, sequence },
++  )
++  const paths = result.results.map(m => m.relativeModuleId).sort()
++  return { ...result, paths }
++}
++
++test('time strategy balances by duration', async () => {
++  const shard1 = await runShard(1, 2, { shardStrategy: 'time' })
++  const shard2 = await runShard(2, 2, { shardStrategy: 'time' })
++  // a=1000 -> 1, b=600 -> 2, c=500 -> 2, d=0 -> 1
++  expect(shard1.paths).toEqual(['a.test.ts', 'd.test.ts'])
++  expect(shard2.paths).toEqual(['b.test.ts', 'c.test.ts'])
++})
++
++test('balanceShardsByTime implies time strategy', async () => {
++  const { paths, ctx } = await runShard(1, 2, { balanceShardsByTime: true })
++  expect(ctx!.config.sequence.shardStrategy).toBe('time')
++  expect(paths).toEqual(['a.test.ts', 'd.test.ts'])
++})
++
++test('round-robin bounces between boundaries', async () => {
++  // order: a, b, c, d -> shards 0, 1, 1, 0
++  const { paths } = await runShard(1, 2, { shardStrategy: 'round-robin' })
++  expect(paths).toEqual(['a.test.ts', 'd.test.ts'])
++})
++
++test('affinity pins files to shards', async () => {
++  const { paths } = await runShard(2, 2, {
++    shardStrategy: 'affinity',
++    shardAffinityRules: [{ pattern: 'a.*', shardIndex: 5 }],
++  })
++  expect(paths).toEqual(['a.test.ts', 'd.test.ts'])
++})
++
++test('equal-split fallback without history', async () => {
++  const result = await runInlineTests(files, {
++    globals: true,
++    shard: '1/2',
++    sequence: { shardStrategy: 'time', durationFallbackStrategy: 'equal-split' },
++  })
++  expect(result.results.map(m => m.relativeModuleId).sort()).toEqual(['a.test.ts', 'c.test.ts'])
++})
++
++test('warns when shards are unbalanced', async () => {
++  const { stderr } = await runShard(1, 4, { shardStrategy: 'time', rebalanceThreshold: 0.5 })
++  expect(stderr).toContain('ratio=0.00')
++  expect(stderr).toContain('threshold=0.50')
++})
++
++test('records file durations', async () => {
++  const { root } = await runInlineTests(
++    { ...files, 'duration-history.json': JSON.stringify({ 'other.test.ts': 5 }) },
++    { globals: true, sequence: { recordFileDurations: true, durationHistoryMaxRuns: 2 } },
++  )
++  const written = JSON.parse(readFileSync(resolve(root, 'duration-history.json'), 'utf-8'))
++  expect(Object.keys(written).sort()).toEqual(['a.test.ts', 'b.test.ts', 'c.test.ts', 'd.test.ts', 'other.test.ts'])
++  expect(written['other.test.ts']).toBe(5)
++  expect(written['a.test.ts'].observations).toHaveLength(1)
++  expect(Number.isInteger(written['a.test.ts'].observations[0].duration)).toBe(true)
++})
++
++test.each([
++  ['shardStrategy', 'fast'],
++  ['durationHistoryTTL', -1],
++  ['durationHistoryPath', ' x.json'],
++  ['durationHistoryMaxRuns', 1.5],
++  ['rebalanceThreshold', 2],
++  ['shardAffinityRules', [{ pattern: 'a', shardIndex: -1 }]],
++])('throws on invalid sequence.%s', async (key, value) => {
++  const { stderr } = await runInlineTests(files, { sequence: { [key]: value } as any })
++  expect(stderr).toContain(`sequence.${key}`)
++})
++
++test('isolateSlowThreshold gives slow files their own shard', async () => {
++  // a=1000 and b=600 are slow; shard 1 -> a, shard 2 -> b, shard 3 -> the rest
++  const shard1 = await runShard(1, 3, { shardStrategy: 'time', isolateSlowThreshold: 550 })
++  const shard3 = await runShard(3, 3, { shardStrategy: 'time', isolateSlowThreshold: 550 })
++  expect(shard1.paths).toEqual(['a.test.ts'])
++  expect(shard3.paths).toEqual(['c.test.ts', 'd.test.ts'])
++})
++
++test('durationSmoothing reduces observations', async () => {
++  const { smoothDuration } = await import('../../../../packages/vitest/src/node/sequencers/duration-smoothing')
++  const observations = [10, 40, 20, 30].map((duration, i) => ({ duration, recordedAt: [3, 1, 4, 2][i] }))
++  expect(smoothDuration(observations, 'latest')).toBe(20)
++  expect(smoothDuration(observations, 'average')).toBe(25)
++  expect(smoothDuration(observations, 'p95')).toBe(40)
++  expect(smoothDuration(observations, 'median')).toBe(25)
++})

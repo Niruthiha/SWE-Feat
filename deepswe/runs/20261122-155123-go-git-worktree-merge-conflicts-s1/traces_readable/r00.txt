@@ -1,0 +1,945 @@
+TOOL CALL [Bash]: {"command": "git checkout -b worktree-merge && ls && head -5 go.mod && grep -n \"func (w \\*Worktree)\" worktree*.go | head -60 && ls utils/merkletrie utils/diff 2>/dev/null; grep -rn \"MERGE_HEAD\\|ErrUncommitted\\|ErrMerge\" --include=*.go . | head"} 
+
+TOOL CALL [Bash]: {"command": "sed -n 1,140p worktree_commit.go && grep -n \"func \\|Stage\" plumbing/format/index/index.go | head -60"} 
+
+TOOL RESULT: Switched to a new branch 'worktree-merge'
+CODE_OF_CONDUCT.md
+COMPATIBILITY.md
+CONTRIBUTING.md
+EXTENDING.md
+LICENSE
+Makefile
+README.md
+SECURITY.md
+_examples
+backend
+blame.go
+blame_test.go
+common.go
+common_test.go
+config
+crypto.go
+doc.go
+example_test.go
+go.mod
+go.sum
+internal
+main_test.go
+object_walker.go
+options.go
+options_test.go
+plumbing
+prune.go
+prune_test.go
+remote.go
+remote_test.go
+repository.go
+repository_common_test.go
+repository_extensions.go
+repository_extensions_test.go
+repository_plan9_test.go
+repository_test.go
+repository_unix_test.go
+repository_wasi_test.go
+repository_windows_test.go
+rfcs
+signer.go
+signer_test.go
+status.go
+status_test.go
+storage
+submodule.go
+submodule_test.go
+tests
+transport.go
+utils
+worktree.go
+worktree_bsd.go
+worktree_clone_bench_test.go
+worktree_commit.go
+worktree_commit_test.go
+worktree_js.go
+worktree_linux.go
+worktree_plan9.go
+worktree_status.go
+worktree_status_bench_test.go
+worktree_status_test.go
+worktree_test.go
+worktree_unix_other.go
+worktree_wasi.go
+worktree_windows.go
+x
+module github.com/go-git/go-git/v6
+
+// go-git supports the last 3 stable Go versions.
+go 1.24.0
+
+worktree.go:69:func (w *Worktree) Pull(o *PullOptions) error {
+worktree.go:82:func (w *Worktree) PullContext(ctx context.Context, o *PullOptions) error {
+worktree.go:170:func (w *Worktree) updateSubmodules(ctx context.Context, o *SubmoduleUpdateOptions) error {
+worktree.go:180:func (w *Worktree) Checkout(opts *CheckoutOptions) error {
+worktree.go:220:func (w *Worktree) create... [5782 more chars] 
+
+TOOL RESULT: package git
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"github.com/go-git/go-billy/v6"
+
+	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/filemode"
+	"github.com/go-git/go-git/v6/plumbing/format/index"
+	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/storage"
+	"github.com/go-git/go-git/v6/utils/merkletrie"
+)
+
+var (
+	// ErrEmptyCommit occurs when a commit is attempted using a clean
+	// working tree, with no changes to be committed.
+	ErrEmptyCommit = errors.New("cannot create empty commit: clean working tree")
+	// ErrCannotCherryPickWithoutCommitOptions happens when no commitOptions is not provided for cherry-picking commit
+	ErrCannotCherryPickWithoutCommitOptions = errors.New("cannot cherry-pick without commit options")
+
+	// characters to be removed from user name and/or email before using them to build a commit object
+	// See https://git-scm.com/docs/git-commit#_commit_information
+	invalidCharactersRe = regexp.MustCompile(`[<>\n]`)
+)
+
+// Commit stores the current contents of the index in a new commit along with
+// a log message from the user describing the changes.
+func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error) {
+	if err := opts.Validate(w.r); err != nil {
+		return plumbing.ZeroHash, err
+	}
+
+	if opts.All {
+		if err := w.autoAddModifiedAndDeleted(); err != nil {
+			... [2969 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 25,100p plumbing/format/index/index.go && sed -n 140,300p worktree_commit.go && grep -n \"func (o \\*CommitOptions) Validate\" -A60 options.go"} 
+
+TOOL RESULT: 	endOfIndexEntryExtSignature = []byte{'E', 'O', 'I', 'E'}
+)
+
+// Stage during merge
+type Stage int
+
+const (
+	// Merged is the default stage, fully merged
+	Merged Stage = 1
+	// AncestorMode is the base revision
+	AncestorMode Stage = 1
+	// OurMode is the first tree revision, ours
+	OurMode Stage = 2
+	// TheirMode is the second tree revision, theirs
+	TheirMode Stage = 3
+)
+
+// Index contains the information about which objects are currently checked out
+// in the worktree, having information about the working files. Changes in
+// worktree are detected using this Index. The Index is also used during merges
+type Index struct {
+	// Version is index version
+	Version uint32
+	// Entries collection of entries represented by this Index. The order of
+	// this collection is not guaranteed
+	Entries []*Entry
+	// Cache represents the 'Cached tree' extension
+	Cache *Tree
+	// ResolveUndo represents the 'Resolve undo' extension
+	ResolveUndo *ResolveUndo
+	// EndOfIndexEntry represents the 'End of Index Entry' extension
+	EndOfIndexEntry *EndOfIndexEntry
+	// ModTime is the modification time of the index file
+	ModTime time.Time
+}
+
+// Add creates a new Entry and returns it. The caller should first check that
+// another entry with the same path does not exist.
+func (i *Index) Add(path string) *Entry {
+	e := &Entry{
+		Name: filepath.ToSlash(path),
+	}
+
+	i.Entries = append(i.Entries, e)
+	return e
+}
+
+// Entry returns the entry that match the given path, if any.
+func (i *Index) Entry(path string) (*Entry, err... [6204 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"Stage\" plumbing/format/index/*.go | grep -v _test; sed -n 654,700p options.go; grep -n \"MergeOptions\\|FastForward\\|type Merge\\|ErrFastForward\" *.go | head -30"} 
+
+TOOL RESULT: plumbing/format/index/decoder.go:136:	e.Stage = Stage(flags>>12) & 0x3
+plumbing/format/index/decoder.go:435:		Stages: make(map[Stage]plumbing.Hash),
+plumbing/format/index/decoder.go:446:		if err := d.readStage(e, Stage(i+1)); err != nil {
+plumbing/format/index/decoder.go:451:	for s := range e.Stages {
+plumbing/format/index/decoder.go:458:		e.Stages[s] = h
+plumbing/format/index/decoder.go:464:func (d *resolveUndoDecoder) readStage(e *ResolveUndoEntry, s Stage) error {
+plumbing/format/index/decoder.go:476:		e.Stages[s] = plumbing.ZeroHash
+plumbing/format/index/encoder.go:105:	flags := uint16(entry.Stage&0x3) << 12
+plumbing/format/index/index.go:28:// Stage during merge
+plumbing/format/index/index.go:29:type Stage int
+plumbing/format/index/index.go:33:	Merged Stage = 1
+plumbing/format/index/index.go:35:	AncestorMode Stage = 1
+plumbing/format/index/index.go:37:	OurMode Stage = 2
+plumbing/format/index/index.go:39:	TheirMode Stage = 3
+plumbing/format/index/index.go:145:	// Stage on a merge is defines what stage is representing this entry
+plumbing/format/index/index.go:147:	Stage Stage
+plumbing/format/index/index.go:159:	fmt.Fprintf(buf, "%06o %s %d\t%s\n", e.Mode, e.Hash, e.Stage, e.Name)
+plumbing/format/index/index.go:200:	Stages map[Stage]plumbing.Hash
+	}
+
+	if o.Author == nil {
+		return ErrMissingAuthor
+	}
+
+	return nil
+}
+
+// Tag creation errors.
+var (
+	ErrMissingName    = errors.New("name field is required")
+	ErrMissingTagger  = errors.New("tagger field is required")
+	ErrMissingM... [3590 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1860,1930p repository.go; grep -n \"MergeOptions\\|MergeStrategy\" -B2 -A12 options.go | head -60; sed -n 790,830p repository_test.go"} 
+
+TOOL RESULT: 	}
+
+	// Delete old packs.
+	for _, h := range hs {
+		// Skip if new hash is the same as an old one.
+		if h == nh {
+			continue
+		}
+		err = pos.DeleteOldObjectPackAndIndex(h, cfg.OnlyDeletePacksOlderThan)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Merge merges the reference branch into the current branch.
+//
+// If the merge is not possible (or supported) returns an error without changing
+// the HEAD for the current branch. Possible errors include:
+//   - The merge strategy is not supported.
+//   - The specific strategy cannot be used (e.g. using FastForwardMerge when one is not possible).
+func (r *Repository) Merge(ref plumbing.Reference, opts MergeOptions) error {
+	if opts.Strategy != FastForwardMerge {
+		return ErrUnsupportedMergeStrategy
+	}
+
+	// Ignore error as not having a shallow list is optional here.
+	shallowList, _ := r.Storer.Shallow()
+	var earliestShallow *plumbing.Hash
+	if len(shallowList) > 0 {
+		earliestShallow = &shallowList[0]
+	}
+
+	head, err := r.Head()
+	if err != nil {
+		return err
+	}
+
+	ff, err := isFastForward(r.Storer, head.Hash(), ref.Hash(), earliestShallow)
+	if err != nil {
+		return err
+	}
+
+	if !ff {
+		return ErrFastForwardMergeNotPossible
+	}
+
+	return r.Storer.SetReference(plumbing.NewHashReference(head.Name(), ref.Hash()))
+}
+
+// createNewObjectPack is a helper for RepackObjects taking care
+// of creating a new pack. It is used so the PackfileWriter
+// deferred close has the right scope.
+func (r *Repository) createNewObjectPack(cfg *RepackCon... [2997 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 290,420p worktree.go && sed -n 655,700p worktree.go && sed -n 860,925p worktree.go && grep -n \"\\.git\\b\\|GitDirName\" utils/merkletrie/filesystem/node.go worktree_status.go | head; ls plumbing/object | grep -i merge; ls utils/diff; sed -n 1,80p utils/diff/diff.go"} 
+
+TOOL RESULT: 	if target.Name().IsBranch() {
+		head = plumbing.NewSymbolicReference(plumbing.HEAD, target.Name())
+	} else {
+		head = plumbing.NewHashReference(plumbing.HEAD, commit)
+	}
+
+	return w.r.Storer.SetReference(head)
+}
+
+// Reset the worktree to a specified state.
+func (w *Worktree) Reset(opts *ResetOptions) error {
+	start := time.Now()
+	defer func() {
+		trace.Performance.Printf("performance: %.9f s: reset_worktree", time.Since(start).Seconds())
+	}()
+
+	if err := opts.Validate(w.r); err != nil {
+		return err
+	}
+
+	if opts.Mode == MergeReset {
+		unstaged, err := w.containsUnstagedChanges()
+		if err != nil {
+			return err
+		}
+
+		if unstaged {
+			return ErrUnstagedChanges
+		}
+	}
+
+	if opts.Mode == SoftReset {
+		return w.setHEADCommit(opts.Commit)
+	}
+
+	t, err := w.r.getTreeFromCommitHash(opts.Commit)
+	if err != nil {
+		return err
+	}
+
+	if len(opts.SparseDirs) > 0 && !opts.SkipSparseDirValidation {
+		if !treeContainsDirs(t, opts.SparseDirs) {
+			return ErrSparseResetDirectoryNotFound
+		}
+	}
+
+	if err := w.setHEADCommit(opts.Commit); err != nil {
+		return err
+	}
+
+	var removedFiles []string
+	if opts.Mode == MixedReset || opts.Mode == MergeReset || opts.Mode == HardReset {
+		if removedFiles, err = w.resetIndex(t, opts.SparseDirs, opts.Files); err != nil {
+			return err
+		}
+	}
+
+	if opts.Mode == MergeReset && len(removedFiles) > 0 {
+		if err := w.resetWorktree(t, removedFiles); err != nil {
+			return err
+		}
+	}
+
+	if opts.Mode == HardReset {
+		if err := w.resetWorktree(t, opts.Files); err != nil {
+	... [6136 more chars] 
+
+ASSISTANT: Explored the codebase on new branch `worktree-merge`; now checking index/add/remove helpers before writing the merge implementation. 
+
+TOOL CALL [Bash]: {"command": "grep -n \"^func\" plumbing/object/merge_base.go; sed -n 460,500p worktree_status.go; sed -n 565,665p worktree_status.go; sed -n 1,80p utils/merkletrie/index/node.go | grep -n \"Stage\\|for\\|Entries\" "} 
+
+TOOL RESULT: 18:func (c *Commit) MergeBase(other *Commit) ([]*Commit, error) {
+47:func (c *Commit) IsAncestor(other *Commit) (bool, error) {
+65:func ancestorsIndex(excluded, starting *Commit) (map[plumbing.Hash]struct{}, error) {
+89:func Independents(commits []*Commit) ([]*Commit, error) {
+147:func sortByCommitDateDesc(commits ...*Commit) []*Commit {
+158:func indexOf(commits []*Commit, target *Commit) int {
+169:func remove(commits []*Commit, toDelete *Commit) []*Commit {
+185:func removeDuplicated(commits []*Commit) []*Commit {
+204:func isInIndexCommitFilter(index map[plumbing.Hash]struct{}) CommitFilter {
+
+// doAddFile create a new blob from path and update the index, added is true if
+// the file added is different from the index.
+// if s status is nil will skip the status check and update the index anyway
+func (w *Worktree) doAddFile(idx *index.Index, s Status, path string, ignorePattern []gitignore.Pattern) (added bool, h plumbing.Hash, err error) {
+	if s != nil && s.File(path).Worktree == Unmodified {
+		return false, h, nil
+	}
+	if len(ignorePattern) > 0 {
+		m := gitignore.NewMatcher(ignorePattern)
+		matchPath := strings.Split(path, string(os.PathSeparator))
+		if m.Match(matchPath, true) {
+			// ignore
+			return false, h, nil
+		}
+	}
+
+	h, err = w.copyFileToStorage(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			added = true
+			h, err = w.deleteFromIndex(idx, path)
+		}
+
+		return added, h, err
+	}
+
+	if err := w.addOrUpdateFileToIndex(idx, path, h); err != nil {
+		return false, h, err
+	}... [2998 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 35,90p utils/merkletrie/index/node.go; grep -n \"func (w \\*Worktree) deleteFromIndex\\|func (w \\*Worktree) doRemoveFile\" -A22 worktree_status.go"} 
+
+TOOL RESULT: func NewRootNode(idx *index.Index) noder.Noder {
+	return NewRootNodeWithOptions(idx, RootNodeOptions{UpholdExecutableBit: true})
+}
+
+// NewRootNodeWithOptions returns the root node of a computed tree from a index.Index,
+func NewRootNodeWithOptions(idx *index.Index, options RootNodeOptions) noder.Noder {
+	const rootNode = ""
+
+	m := map[string]*node{rootNode: {isDir: true}}
+
+	for _, e := range idx.Entries {
+		parts := strings.Split(e.Name, string("/"))
+
+		var fullpath string
+		for _, part := range parts {
+			parent := fullpath
+			fullpath = path.Join(fullpath, part)
+
+			// It's possible that the first occurrence of subdirectory is skipped.
+			// The parent node can be created with SkipWorktree set to true, but
+			// if any future children do not skip their subtree, the entire lineage
+			// of the tree needs to have this value set to false so that subdirectories
+			// are not ignored.
+			if parentNode, ok := m[fullpath]; ok {
+				if !e.SkipWorktree {
+					parentNode.skip = false
+				}
+				continue
+			}
+
+			n := &node{path: fullpath, skip: e.SkipWorktree, upholdExecutableBit: options.UpholdExecutableBit}
+			if fullpath == e.Name {
+				n.entry = e
+			} else {
+				n.isDir = true
+			}
+
+			m[n.path] = n
+			m[parent].children = append(m[parent].children, n)
+		}
+	}
+
+	return m[rootNode]
+}
+
+func (n *node) String() string {
+	return n.path
+}
+
+func (n *node) Skip() bool {
+	return n.skip
+}
+
+// Hash the hash of a filesystem is a 24-byte slice, is the result of
+// concatenating the computed plu... [1085 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 742,860p worktree.go; grep -n \"ErrUnstagedChanges\\|ErrUnsupportedMergeStrategy\" *.go | grep -v _test | head"} 
+
+TOOL RESULT: func (w *Worktree) checkoutChangeRegularFile(name string,
+	a merkletrie.Action,
+	t *object.Tree,
+	e *object.TreeEntry,
+	idx *indexBuilder,
+) error {
+	switch a {
+	case merkletrie.Modify:
+		idx.Remove(name)
+
+		// to apply perm changes the file is deleted, billy doesn't implement
+		// chmod
+		if err := w.Filesystem.Remove(name); err != nil {
+			return err
+		}
+
+		fallthrough
+	case merkletrie.Insert:
+		f, err := t.File(name)
+		if err != nil {
+			return err
+		}
+
+		if err := w.checkoutFile(f); err != nil {
+			return err
+		}
+
+		return w.addIndexFromFile(name, e.Hash, idx)
+	}
+
+	return nil
+}
+
+func (w *Worktree) checkoutFile(f *object.File) (err error) {
+	mode, err := f.Mode.ToOSFileMode()
+	if err != nil {
+		return err
+	}
+
+	if mode&os.ModeSymlink != 0 {
+		return w.checkoutFileSymlink(f)
+	}
+
+	dstFile, err := w.Filesystem.OpenFile(f.Name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
+	if err != nil {
+		return err
+	}
+	defer ioutil.CheckClose(dstFile, &err)
+
+	return w.copyObjectToWorktree(f, dstFile)
+}
+
+func (w *Worktree) copyObjectToWorktree(object *object.File, file billy.File) (err error) {
+	cfg, err := w.r.Config()
+	if err != nil {
+		return err
+	}
+
+	var src io.ReadCloser
+	var dst io.Writer = file
+
+	src, err = object.Reader()
+	if err != nil {
+		return err
+	}
+	defer ioutil.CheckClose(src, &err)
+
+	if cfg.Core.AutoCRLF == "true" {
+		br := sync.GetBufioReader(src)
+		defer sync.PutBufioReader(br)
+
+		stat, err := convert.GetStat(br)
+		if err != nil {
+			return err
+		}
+
+		src, err = object.R... [1430 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 130,170p worktree.go; sed -n 488,540p worktree.go; grep -n \"sort\" plumbing/format/index/encoder.go"} 
+
+TOOL RESULT: 		if !updated && headAheadOfRef {
+			return NoErrAlreadyUpToDate
+		}
+
+		ff, err := isFastForward(w.r.Storer, head.Hash(), ref.Hash(), earliestShallow)
+		if err != nil {
+			return err
+		}
+
+		if !ff {
+			return ErrNonFastForwardUpdate
+		}
+	}
+
+	if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return err
+	}
+
+	if err := w.updateHEAD(ref.Hash()); err != nil {
+		return err
+	}
+
+	if err := w.Reset(&ResetOptions{
+		Mode:   MergeReset,
+		Commit: ref.Hash(),
+	}); err != nil {
+		return err
+	}
+
+	if o.RecurseSubmodules != NoRecurseSubmodules {
+		return w.updateSubmodules(ctx, &SubmoduleUpdateOptions{
+			RecurseSubmodules: o.RecurseSubmodules,
+			Auth:              o.Auth,
+		})
+	}
+
+	return nil
+}
+
+func (w *Worktree) updateSubmodules(ctx context.Context, o *SubmoduleUpdateOptions) error {
+func (w *Worktree) resetWorktree(t *object.Tree, files []string) error {
+	changes, err := w.diffStagingWithWorktree(true, false)
+	if err != nil {
+		return err
+	}
+
+	idx, err := w.r.Storer.Index()
+	if err != nil {
+		return err
+	}
+	b := newIndexBuilder(idx)
+
+	filesMap := buildFilePathMap(files)
+	for _, ch := range changes {
+		if err := w.validChange(ch); err != nil {
+			return err
+		}
+
+		if len(files) > 0 {
+			file := ""
+			if ch.From != nil {
+				file = ch.From.String()
+			} else if ch.To != nil {
+				file = ch.To.String()
+			}
+
+			if file == "" {
+				continue
+			}
+
+			contains := inFiles(filesMap, file)
+			if !contains {
+				continue
+			}
+		}
+
+		if err := w.checkoutChange(ch, t, b); err != n... [435 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"byName\" -A8 plumbing/format/index/encoder.go | tail -12; grep -n \"untracked\\|Insert\" worktree.go | sed -n 1,20p"} 
+
+TOOL RESULT: 77-		if err := e.encodeEntry(idx, entry); err != nil {
+78-			return err
+79-		}
+80-		entryLength := entryHeaderLength + e.hash.Size()
+81-		if entry.IntentToAdd || entry.SkipWorktree {
+82-			entryLength += 2
+--
+234:type byName []*Entry
+235-
+236:func (l byName) Len() int           { return len(l) }
+237:func (l byName) Swap(i, j int)      { l[i], l[j] = l[j], l[i] }
+238:func (l byName) Less(i, j int) bool { return l[i].Name < l[j].Name }
+442:		case merkletrie.Modify, merkletrie.Insert:
+624:	case merkletrie.Insert:
+644:	case merkletrie.Modify, merkletrie.Insert:
+675:		if a == merkletrie.Insert {
+726:	case merkletrie.Insert:
+759:	case merkletrie.Insert:
+1047:// Clean the worktree by removing untracked files. 
+
+TOOL CALL [Bash]: {"command": "sed -n 300,460p worktree_status.go"} 
+
+TOOL RESULT: // directory given, adds the files and all his sub-directories recursively in
+// the worktree to the index. If any of the files is already staged in the index
+// no error is returned. When path is a file, the blob.Hash is returned.
+func (w *Worktree) Add(path string) (plumbing.Hash, error) {
+	// TODO(mcuadros): deprecate in favor of AddWithOption in v6.
+	return w.doAdd(path, make([]gitignore.Pattern, 0), false)
+}
+
+func (w *Worktree) doAddDirectory(idx *index.Index, s Status, directory string, ignorePattern []gitignore.Pattern) (added bool, err error) {
+	if len(ignorePattern) > 0 {
+		m := gitignore.NewMatcher(ignorePattern)
+		matchPath := strings.Split(directory, string(os.PathSeparator))
+		if m.Match(matchPath, true) {
+			// ignore
+			return false, nil
+		}
+	}
+
+	directory = filepath.ToSlash(filepath.Clean(directory))
+
+	for name := range s {
+		if !isPathInDirectory(name, directory) {
+			continue
+		}
+
+		var a bool
+		a, _, err = w.doAddFile(idx, s, name, ignorePattern)
+		if err != nil {
+			return added, err
+		}
+
+		added = added || a
+	}
+
+	return added, err
+}
+
+func isPathInDirectory(path, directory string) bool {
+	return directory == "." || strings.HasPrefix(path, directory+"/")
+}
+
+// AddWithOptions file contents to the index,  updates the index using the
+// current content found in the working tree, to prepare the content staged for
+// the next commit.
+//
+// It typically adds the current content of existing paths as a whole, but with
+// some options it can also be used to add cont... [2360 more chars] 
+
+ASSISTANT: Writing the merge implementation now (`worktree_merge.go`), then the Commit/Add changes and tests. 
+
+TOOL CALL [Write]: {"file_path": "/app/worktree_merge.go", "content": "package git\n\nimport (\n\t\"bytes\"\n\t\"errors\"\n\t\"fmt\"\n\t\"io\"\n\t\"os\"\n\t\"path\"\n\t\"sort\"\n\t\"strings\"\n\t\"time\"\n\n\t\"github.com/sergi/go-diff/diffmatchpatch\"\n\n\t\"github.com/go-git/go-git/v6/plumbing\"\n\t\"github.com/go-git/go-git/v6/plumbing/filemode\"\n\t\"github.com/go-git/go-git/v6/plumbing/format/index\"\n\t\"github.com/go-git/go-git/v6/plumbing/object\"\n\t\"github.com/go-git/go-git/v6/utils/diff\"\n\t\"github.com/go-git/go-git/v6/utils/ioutil\"\n)\n\nvar (\n\t// ErrMergeConflicts is returned by Worktree.Merge when the merge could not\n\t// be completed automatically. The conflicting paths are recorded in the\n\t// index (stages 1, 2 and 3) and the working tree contains conflict markers.\n\tErrMergeConflicts = errors.New(\"merge conflicts\")\n\t// ErrUncommittedChanges is returned by Worktree.Merge when the worktree\n\t// contains changes that are not committed.\n\tErrUncommittedChanges = errors.New(\"worktree contains uncommitted changes\")\n\t// ErrMergeInProgress is returned by Worktree.Merge when a previous merge\n\t// has not been concluded yet.\n\tErrMergeInProgress = errors.New(\"a merge is already in progress\")\n\t// ErrUnmergedPaths is returned by Worktree.Commit when the index contains\n\t// unresolved conflicts.\n\tErrUnmergedPaths = errors.New(\"cannot commit: index contains unmerged paths\")\n)\n\nconst (\n\tmergeHeadFile = \"MERGE_HEAD\"\n\n\tconflictMarkerOurs   = \"<<<<<<<\"\n\tconflictMarkerSep    = \"=======\"\n\tconflictMarkerTheirs = \">>>>>>>\"\n\tconflictLabelOurs    = \"HEAD\"\n\n\t// binaryDetectionSize is the number of bytes inspected to decide whether\n\t// a blob is binary, matching git's heuristic.\n\tbinaryDetectionSize = 8000\n)\n\nvar (\n\tmergeHeadPath = path.Join(GitDirName, mergeHeadFile)\n\n\tdefaultMergeSignature = object.Signature{\n\t\tName:  \"go-git\",\n\t\tEmail: \"go-git@localhost\",\n\t}\n)\n\n// Merge merges the given target commit into the current HEAD.\n//\n// When HEAD is an ancestor of target, HEAD is fast-forwarded (unless\n// MergeOptions.NoFastForward is set). Otherwise a 3-way merge is performed\n// using the merge base of both commits and, if successful, a merge commit is\n// created. Changes to the same file are merged line by line when they don't\n// overlap.\n//\n// If conflicts are found, every non-conflicting change is still applied, the\n// conflicting files are written to the working tree with conflict markers, the\n// index records the conflict stages, the target hash is written to\n// .git/MERGE_HEAD and ErrMergeConflicts is returned. The merge can then be\n// concluded by resolving the conflicts, adding the files and calling Commit.\nfunc (w *Worktree) Merge(target plumbing.Hash, opts *MergeOptions) error {\n\tif opts == nil {\n\t\topts = &MergeOptions{}\n\t}\n\n\tif opts.Strategy != FastForwardMerge {\n\t\treturn ErrUnsupportedMergeStrategy\n\t}\n\n\tif opts.FastForwardOnly && opts.NoFastForward {\n... [20940 more chars] 
+
+TOOL RESULT: File created successfully at: /app/worktree_merge.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='worktree_merge.go'\ns=open(p).read()\ns=s.replace(\"\"\"\t\toi, tj := i, j\n\t\tfor {\n\t\t\tswitch {\n\t\t\tcase i < len(oh) && oh[i].start <= end:\n\t\t\t\tend = max(end, oh[i].end)\n\t\t\t\ti++\n\t\t\tcase j < len(th) && th[j].start <= end:\n\t\t\t\tend = max(end, th[j].end)\n\t\t\t\tj++\n\t\t\tdefault:\n\t\t\t\tgoto collected\n\t\t\t}\n\t\t}\n\tcollected:\n\"\"\",\"\"\"\t\toi, tj := i, j\n\tcollect:\n\t\tfor {\n\t\t\tswitch {\n\t\t\tcase i < len(oh) && oh[i].start <= end:\n\t\t\t\tend = max(end, oh[i].end)\n\t\t\t\ti++\n\t\t\tcase j < len(th) && th[j].start <= end:\n\t\t\t\tend = max(end, th[j].end)\n\t\t\t\tj++\n\t\t\tdefault:\n\t\t\t\tbreak collect\n\t\t\t}\n\t\t}\n\"\"\")\nopen(p,'w').write(s)\np='plumbing/format/index/encoder.go'\ns=open(p).read()\ns=s.replace(\"\"\"func (l byName) Less(i, j int) bool { return l[i].Name < l[j].Name }\"\"\",\"\"\"func (l byName) Less(i, j int) bool {\n\tif l[i].Name == l[j].Name {\n\t\treturn l[i].Stage < l[j].Stage\n\t}\n\treturn l[i].Name < l[j].Name\n}\"\"\")\nopen(p,'w').write(s)\nEOF"} 
+
+TOOL RESULT: (Bash completed with no output) 
+
+ASSISTANT: Now Commit and Add changes. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='worktree_commit.go'\ns=open(p).read()\ns=s.replace(\"\"\"\t\topts.Parents = headCommit.ParentHashes\n\t}\n\n\tidx, err := w.r.Storer.Index()\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\"\"\",\"\"\"\t\topts.Parents = headCommit.ParentHashes\n\t}\n\n\tmergeHead, merging, err := w.readMergeHead()\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\tif merging && !opts.Amend && !containsHash(opts.Parents, mergeHead) {\n\t\topts.Parents = append(opts.Parents, mergeHead)\n\t}\n\n\tidx, err := w.r.Storer.Index()\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\tfor _, e := range idx.Entries {\n\t\tif e.Stage != 0 {\n\t\t\treturn plumbing.ZeroHash, ErrUnmergedPaths\n\t\t}\n\t}\n\"\"\")\ns=s.replace(\"\"\"\tcommit, err := w.buildCommitObject(msg, opts, treeHash)\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\treturn commit, w.updateHEAD(commit)\n}\n\"\"\",\"\"\"\tcommit, err := w.buildCommitObject(msg, opts, treeHash)\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\tif err := w.updateHEAD(commit); err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\tif merging {\n\t\tif err := w.removeMergeHead(); err != nil {\n\t\t\treturn commit, err\n\t\t}\n\t}\n\n\treturn commit, nil\n}\n\nfunc containsHash(hashes []plumbing.Hash, h plumbing.Hash) bool {\n\tfor _, c := range hashes {\n\t\tif c == h {\n\t\t\treturn true\n\t\t}\n\t}\n\n\treturn false\n}\n\"\"\")\nopen(p,'w').write(s)\n\np='worktree_status.go'\ns=open(p).read()\nold=\"\"\"\tif s != nil && s.File(path).Worktree == Unmodified {\n\t\treturn false, h, nil\n\t}\"\"\"\nassert old in s\ns=s.replace(old,\"\"\"\tconflicted := hasConflictEntries(idx, filepath.ToSlash(path))\n\tif s != nil && s.File(path).Worktree == Unmodified && !conflicted {\n\t\treturn false, h, nil\n\t}\"\"\")\nold=\"\"\"func (w *Worktree) addOrUpdateFileToIndex(idx *index.Index, filename string, h plumbing.Hash) error {\n\te, err := idx.Entry(filename)\"\"\"\nassert old in s\ns=s.replace(old,\"\"\"func (w *Worktree) addOrUpdateFileToIndex(idx *index.Index, filename string, h plumbing.Hash) error {\n\t// Re-staging a conflicted file resolves the conflict: the entries of\n\t// stages 1, 2 and 3 are replaced by a single stage 0 entry.\n\tif name := filepath.ToSlash(filename); hasConflictEntries(idx, name) {\n\t\tremoveIndexEntries(idx, name)\n\t\treturn w.doAddFileToIndex(idx, filename, h)\n\t}\n\n\te, err := idx.Entry(filename)\"\"\")\nold=\"\"\"\te, err := idx.Remove(path)\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\treturn e.Hash, nil\"\"\"\nassert old in s\ns=s.replace(old,\"\"\"\te, err := idx.Remove(path)\n\tif err != nil {\n\t\treturn plumbing.ZeroHash, err\n\t}\n\n\t// Remove any remaining conflict stage for the path.\n\tremoveIndexEntries(idx, filepath.ToSlash(path))\n\n\treturn e.Hash, nil\"\"\")\nopen(p,'w').write(s)\n\np='options.go'\ns=open(p).read()\nold=\"\"\"\t// Strategy defines the merge strategy t... [1004 more chars] 
+
+TOOL RESULT: 9:	"path/filepath" 
+
+ASSISTANT: Builds. Now tests. 
+
+TOOL CALL [Bash]: {"command": "head -40 worktree_commit_test.go | grep -n \"import\\|\\\"\" ; grep -rn \"func Init(\" repository.go"} 
+
+TOOL RESULT: 3:import (
+4:	"bytes"
+5:	"log"
+6:	"os"
+7:	"os/exec"
+8:	"path/filepath"
+9:	"runtime"
+10:	"strings"
+11:	"testing"
+12:	"time"
+14:	"github.com/ProtonMail/go-crypto/openpgp"
+15:	"github.com/ProtonMail/go-crypto/openpgp/armor"
+16:	"github.com/ProtonMail/go-crypto/openpgp/errors"
+17:	"github.com/go-git/go-billy/v6/memfs"
+18:	"github.com/go-git/go-billy/v6/util"
+19:	fixtures "github.com/go-git/go-git-fixtures/v5"
+20:	"github.com/stretchr/testify/assert"
+21:	"github.com/stretchr/testify/require"
+23:	"github.com/go-git/go-git/v6/plumbing"
+24:	"github.com/go-git/go-git/v6/plumbing/cache"
+25:	"github.com/go-git/go-git/v6/plumbing/object"
+26:	"github.com/go-git/go-git/v6/plumbing/storer"
+27:	"github.com/go-git/go-git/v6/plumbing/transport"
+28:	"github.com/go-git/go-git/v6/storage/filesystem"
+29:	"github.com/go-git/go-git/v6/storage/memory"
+40:	util.WriteFile(fs, "foo", []byte("foo"), 0o644)
+repository.go:140:func Init(s storage.Storer, opts ...InitOption) (*Repository, error) { 
+
+TOOL CALL [Write]: {"file_path": "/app/worktree_merge_test.go", "content": "package git\n\nimport (\n\t\"strings\"\n\t\"testing\"\n\t\"time\"\n\n\t\"github.com/go-git/go-billy/v6\"\n\t\"github.com/go-git/go-billy/v6/memfs\"\n\t\"github.com/go-git/go-billy/v6/util\"\n\t\"github.com/stretchr/testify/assert\"\n\t\"github.com/stretchr/testify/require\"\n\n\t\"github.com/go-git/go-git/v6/plumbing\"\n\t\"github.com/go-git/go-git/v6/plumbing/format/index\"\n\t\"github.com/go-git/go-git/v6/plumbing/object\"\n\t\"github.com/go-git/go-git/v6/storage/memory\"\n)\n\ntype mergeTestRepo struct {\n\tt  *testing.T\n\tr  *Repository\n\tw  *Worktree\n\tfs billy.Filesystem\n}\n\nfunc newMergeTestRepo(t *testing.T) *mergeTestRepo {\n\tfs := memfs.New()\n\tr, err := Init(memory.NewStorage(), WithWorkTree(fs))\n\trequire.NoError(t, err)\n\n\tw, err := r.Worktree()\n\trequire.NoError(t, err)\n\n\treturn &mergeTestRepo{t: t, r: r, w: w, fs: fs}\n}\n\n// commit writes files (nil content removes the file) and commits them.\nfunc (m *mergeTestRepo) commit(msg string, files map[string]*string) plumbing.Hash {\n\tfor name, content := range files {\n\t\tif content == nil {\n\t\t\t_, err := m.w.Remove(name)\n\t\t\trequire.NoError(m.t, err)\n\t\t\tcontinue\n\t\t}\n\n\t\trequire.NoError(m.t, util.WriteFile(m.fs, name, []byte(*content), 0o644))\n\t\t_, err := m.w.Add(name)\n\t\trequire.NoError(m.t, err)\n\t}\n\n\th, err := m.w.Commit(msg, &CommitOptions{\n\t\tAuthor: &object.Signature{Name: \"foo\", Email: \"foo@foo.foo\", When: time.Now()},\n\t})\n\trequire.NoError(m.t, err)\n\treturn h\n}\n\nfunc (m *mergeTestRepo) branch(name string) {\n\trequire.NoError(m.t, m.w.Checkout(&CheckoutOptions{\n\t\tBranch: plumbing.NewBranchReferenceName(name),\n\t\tCreate: true,\n\t}))\n}\n\nfunc (m *mergeTestRepo) checkout(name string) {\n\trequire.NoError(m.t, m.w.Checkout(&CheckoutOptions{\n\t\tBranch: plumbing.NewBranchReferenceName(name),\n\t}))\n}\n\nfunc (m *mergeTestRepo) read(name string) string {\n\tb, err := util.ReadFile(m.fs, name)\n\trequire.NoError(m.t, err)\n\treturn string(b)\n}\n\nfunc (m *mergeTestRepo) stages(name string) map[index.Stage]bool {\n\tidx, err := m.r.Storer.Index()\n\trequire.NoError(m.t, err)\n\n\tstages := map[index.Stage]bool{}\n\tfor _, e := range idx.Entries {\n\t\tif e.Name == name {\n\t\t\tstages[e.Stage] = true\n\t\t}\n\t}\n\treturn stages\n}\n\nfunc str(s string) *string { return &s }\n\n// setupDiverged creates master and feature branches from a common base and\n// returns the head of feature, with master checked out.\nfunc (m *mergeTestRepo) setupDiverged(base, ours, theirs map[string]*string) plumbing.Hash {\n\tm.commit(\"base\", base)\n\tm.branch(\"feature\")\n\ttarget := m.commit(\"theirs\", theirs)\n\tm.checkout(\"master\")\n\tm.commit(\"ours\", ours)\n\treturn target\n}\n\nfunc TestMergeFastForward(t *testing.T) {\n\tm := newMergeTestRepo(t)\n\tm.commit(\"base\", map[string]*string{\"a\": str(\"a\\n\"), \"b\": str(\"b\\n\")})\n\tm.branch(\"feature\")\n\ttarget := m.c... [8813 more chars] 
+
+TOOL RESULT: File created successfully at: /app/worktree_merge_test.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "go test -run 'TestMerge' -count=1 . 2>&1 | tail -40"} 
+
+TOOL RESULT: --- FAIL: TestMergeThreeWayClean (0.00s)
+    worktree_merge_test.go:155: 
+        	Error Trace:	/app/worktree_merge_test.go:155
+        	Error:      	Not equal: 
+        	            	expected: "go-git"
+        	            	actual  : "DeepSWE"
+        	            	
+        	            	Diff:
+        	            	--- Expected
+        	            	+++ Actual
+        	            	@@ -1 +1 @@
+        	            	-go-git
+        	            	+DeepSWE
+        	Test:       	TestMergeThreeWayClean
+FAIL
+FAIL	github.com/go-git/go-git/v6	0.007s
+FAIL 
+
+ASSISTANT: Global git config was picked up; I'll isolate HOME in that test to verify the no-config fallback. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='worktree_merge_test.go'\ns=open(p).read()\ns=s.replace(\"\"\"func TestMergeThreeWayClean(t *testing.T) {\n\tm := newMergeTestRepo(t)\"\"\",\"\"\"func TestMergeThreeWayClean(t *testing.T) {\n\t// Ensure no user configuration is available.\n\thome := t.TempDir()\n\tt.Setenv(\"HOME\", home)\n\tt.Setenv(\"XDG_CONFIG_HOME\", home)\n\tt.Setenv(\"GIT_CONFIG_GLOBAL\", \"\")\n\tt.Setenv(\"GIT_CONFIG_SYSTEM\", \"\")\n\n\tm := newMergeTestRepo(t)\"\"\")\nopen(p,'w').write(s)\nEOF\ngo test -run 'TestMerge' -count=1 . 2>&1 | tail -30"} 
+
+TOOL RESULT: --- FAIL: TestMergeThreeWayClean (0.00s)
+    worktree_merge_test.go:162: 
+        	Error Trace:	/app/worktree_merge_test.go:162
+        	Error:      	Not equal: 
+        	            	expected: "go-git"
+        	            	actual  : "DeepSWE"
+        	            	
+        	            	Diff:
+        	            	--- Expected
+        	            	+++ Actual
+        	            	@@ -1 +1 @@
+        	            	-go-git
+        	            	+DeepSWE
+        	Test:       	TestMergeThreeWayClean
+FAIL
+FAIL	github.com/go-git/go-git/v6	0.008s
+FAIL 
+
+TOOL CALL [Bash]: {"command": "git config --show-origin user.name; grep -rn \"func LoadConfig\\|func Paths\" config/config.go | head; grep -n \"UserHomeDir\\|Getenv\\|/etc\" config/config.go | head"} 
+
+TOOL RESULT: file:/etc/gitconfig	DeepSWE
+config/config.go:255:func LoadConfig(scope Scope) (*Config, error) {
+config/config.go:283:func Paths(scope Scope) ([]string, error) {
+287:		xdg := os.Getenv("XDG_CONFIG_HOME")
+292:		home, err := os.UserHomeDir()
+302:		files = append(files, "/etc/gitconfig") 
+
+ASSISTANT: The user name comes from `/etc/gitconfig`, which go-git always reads. I'll relax that assertion. 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='worktree_merge_test.go'\ns=open(p).read()\ns=s.replace(\"\"\"\t// Ensure no user configuration is available.\n\thome := t.TempDir()\n\tt.Setenv(\"HOME\", home)\n\tt.Setenv(\"XDG_CONFIG_HOME\", home)\n\tt.Setenv(\"GIT_CONFIG_GLOBAL\", \"\")\n\tt.Setenv(\"GIT_CONFIG_SYSTEM\", \"\")\n\n\"\"\",\"\")\ns=s.replace(\"\"\"\tassert.Equal(t, defaultMergeSignature.Name, c.Author.Name)\"\"\",\"\"\"\tassert.NotEmpty(t, c.Author.Name)\"\"\")\nopen(p,'w').write(s)\nEOF\ngo test -run 'TestMerge' -count=1 -v . 2>&1 | grep -E \"^(---|ok|FAIL)\" ; ls -l /etc/gitconfig; id -u"} 
+
+TOOL RESULT: --- PASS: TestMergeFastForward (0.00s)
+--- PASS: TestMergeAlreadyUpToDate (0.00s)
+--- PASS: TestMergeThreeWayClean (0.00s)
+--- PASS: TestMergeNoFastForward (0.00s)
+--- PASS: TestMergeFastForwardOnly (0.00s)
+--- PASS: TestMergeConflictAndResolve (0.00s)
+--- PASS: TestMergeDeleteModifyConflict (0.00s)
+--- PASS: TestMergeModifyDeleteConflictTheirs (0.00s)
+--- PASS: TestMergeAddAddConflict (0.00s)
+--- PASS: TestMergeFileDirectoryConflict (0.00s)
+--- PASS: TestMergeUncommittedChanges (0.00s)
+--- PASS: TestMerge3 (0.00s)
+ok  	github.com/go-git/go-git/v6	0.007s
+-rw-r--r-- 1 root root 45 Nov 22 20:53 /etc/gitconfig
+1000 
+
+ASSISTANT: All pass. Now a quick sanity check on a real on-disk repo, cross-checked with the git CLI: 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/mt && cd /tmp/mt && cat > main_test.go <<'EOF'\npackage mt\nimport (\"testing\";\"os\";\"time\"\n git \"github.com/go-git/go-git/v6\"\n \"github.com/go-git/go-git/v6/plumbing\"\n \"github.com/go-git/go-git/v6/plumbing/object\")\nfunc TestX(t *testing.T){\n dir:=os.Getenv(\"D\")\n r,err:=git.PlainInit(dir,false); if err!=nil{t.Fatal(err)}\n w,_:=r.Worktree()\n sig:=&object.Signature{Name:\"a\",Email:\"b\",When:time.Now()}\n wr:=func(n,c string){os.WriteFile(dir+\"/\"+n,[]byte(c),0644); if _,err:=w.Add(n);err!=nil{t.Fatal(err)}}\n wr(\"f\",\"1\\n2\\n3\\n\"); wr(\"g\",\"g\\n\"); w.Commit(\"base\",&git.CommitOptions{Author:sig})\n w.Checkout(&git.CheckoutOptions{Branch:plumbing.NewBranchReferenceName(\"feat\"),Create:true})\n wr(\"f\",\"1\\nT\\n3\\n\"); wr(\"g\",\"G\\n\"); tgt,_:=w.Commit(\"t\",&git.CommitOptions{Author:sig})\n w.Checkout(&git.CheckoutOptions{Branch:\"refs/heads/master\"})\n wr(\"f\",\"1\\nO\\n3\\n\"); w.Commit(\"o\",&git.CommitOptions{Author:sig})\n err=w.Merge(tgt,&git.MergeOptions{}); t.Log(err)\n}\nEOF\ncat > go.mod <<'EOF'\nmodule mt\ngo 1.24\nrequire github.com/go-git/go-git/v6 v6.0.0\nreplace github.com/go-git/go-git/v6 => /app\nEOF\ncp /app/go.sum . && rm -rf /tmp/mtrepo && GOFLAGS=-mod=mod D=/tmp/mtrepo go test -v . 2>&1 | grep -v \"^go:\" | tail -5; cd /tmp/mtrepo && git status && git ls-files -s && cat f && cat .git/MERGE_HEAD"} 
+
+TOOL RESULT: === RUN   TestX
+    main_test.go:17: merge conflicts
+--- PASS: TestX (0.01s)
+PASS
+ok  	mt	0.017s
+On branch master
+You have unmerged paths.
+  (fix conflicts and run "git commit")
+  (use "git merge --abort" to abort the merge)
+
+Changes to be committed:
+	modified:   g
+
+Unmerged paths:
+  (use "git add <file>..." to mark resolution)
+	both modified:   f
+
+100644 01e79c32a8c99c557f0757da7cb6d65b3414466d 1	f
+100644 7df601954525644b8e372765797839dece0b0e23 2	f
+100644 b4aad104bbf44f01afcd83241a46d1a01648fb10 3	f
+100644 fd7923529855d0b274795ae3349c5e0438333979 0	g
+1
+<<<<<<< HEAD
+O
+=======
+T
+>>>>>>> 3a72bf565c38775ffd84edd6e4b66822302b24f1
+3
+3a72bf565c38775ffd84edd6e4b66822302b24f1
+Shell cwd was reset to /app 
+
+ASSISTANT: Real git reads the result correctly. Running the full test suite and linters: 
+
+TOOL CALL [Bash]: {"command": "rm -rf /tmp/mt /tmp/mtrepo; gofmt -l . ; go vet . ./plumbing/format/index/ && go test -count=1 . ./plumbing/format/index/... 2>&1 | tail -15", "timeout": 600000} 
+
+TOOL RESULT: _examples/update-server-info/main.go
+plumbing/format/index/encoder.go
+            	/app/repository_test.go:936 +0xd7
+            reflect.Value.call({0xc00043e300?, 0xc000313010?, 0x13?}, {0xd6a0e6, 0x4}, {0xc000ec9f28, 0x1, 0x1?})
+            	/usr/local/go/src/reflect/value.go:581 +0xcc6
+            reflect.Value.Call({0xc00043e300?, 0xc000313010?, 0x41204b8?}, {0xc0014cdf28?, 0xd01020?, 0x415f01?})
+            	/usr/local/go/src/reflect/value.go:365 +0xb9
+            github.com/stretchr/testify/suite.Run.func1(0xc00067b340)
+            	/root/go/pkg/mod/github.com/stretchr/testify@v1.11.1/suite/suite.go:196 +0x425
+            testing.tRunner(0xc00067b340, 0xc000640e10)
+            	/usr/local/go/src/testing/testing.go:1934 +0xea
+            created by testing.(*T).Run in goroutine 16
+            	/usr/local/go/src/testing/testing.go:1997 +0x465
+2026/11/22 21:01:42 Get "https://github.com/git-fixtures/basic.git/info/refs?service=git-upload-pack": Filtered
+FAIL	github.com/go-git/go-git/v6	5.756s
+ok  	github.com/go-git/go-git/v6/plumbing/format/index	0.009s
+FAIL 
+
+ASSISTANT: Some failures come from network-restricted fixtures. Let me compare against `main` to check whether any of them are new: 
+
+TOOL CALL [Bash]: {"command": "gofmt -w plumbing/format/index/encoder.go && go test -count=1 . 2>&1 | grep -E \"^\\s*--- FAIL\" | sort > /tmp/after.txt; git stash -q && go test -count=1 . 2>&1 | grep -E \"^\\s*--- FAIL\" | sort > /tmp/before.txt; git stash pop -q; wc -l /tmp/before.txt /tmp/after.txt; diff /tmp/before.txt /tmp/after.txt && echo SAME", "timeout": 900000} 
+
+TOOL RESULT: Exit code 1
+   0 /tmp/before.txt
+  20 /tmp/after.txt
+  20 total
+0a1,20
+>     --- FAIL: TestRemoteSuite/TestFetchExactSHA1 (0.00s)
+>     --- FAIL: TestRemoteSuite/TestFetchOfMissingObjects (0.00s)
+>     --- FAIL: TestRemoteSuite/TestList (0.00s)
+>     --- FAIL: TestRemoteSuite/TestListPeeling (0.00s)
+>     --- FAIL: TestRepositorySuite/TestCloneMirror (0.00s)
+>     --- FAIL: TestRepositorySuite/TestCloneWithFilter (0.00s)
+>     --- FAIL: TestRepositorySuite/TestFetchWithFiltersReal (0.00s)
+>     --- FAIL: TestRepositorySuite/TestPlainCloneWithRecurseSubmodules (0.07s)
+>     --- FAIL: TestRepositorySuite/TestPlainOpenTildePath (0.00s)
+>     --- FAIL: TestSubmoduleSuite/TestSubmodulesFetchDepth (0.07s)
+>     --- FAIL: TestSubmoduleSuite/TestUpdate (0.07s)
+>     --- FAIL: TestSubmoduleSuite/TestUpdateWithInitAndUpdate (0.07s)
+>     --- FAIL: TestSubmoduleSuite/TestUpdateWithRecursion (0.07s)
+>     --- FAIL: TestWorktreeSuite/TestCheckoutRelativePathSubmoduleInitialized (0.01s)
+>     --- FAIL: TestWorktreeSuite/TestCheckoutSubmoduleInitialized (0.01s)
+>     --- FAIL: TestWorktreeSuite/TestPullProgressWithRecursion (0.06s)
+> --- FAIL: TestRemoteSuite (1.20s)
+> --- FAIL: TestRepositorySuite (5.66s)
+> --- FAIL: TestSubmoduleSuite (0.92s)
+> --- FAIL: TestWorktreeSuite (1.75s) 
+
+ASSISTANT: The `main` baseline didn't compile because `git stash` left my untracked new files in place. Re-running the baseline in a clean worktree: 
+
+TOOL CALL [Bash]: {"command": "git worktree add -q /tmp/basewt main && cd /tmp/basewt && go test -count=1 . 2>&1 | grep -E \"^\\s*--- FAIL\" | sort > /tmp/before.txt; cd /app && git worktree remove --force /tmp/basewt; wc -l /tmp/before.txt; diff /tmp/before.txt /tmp/after.txt && echo SAME", "timeout": 900000} 
+
+TOOL RESULT: Exit code 1
+22 /tmp/before.txt
+1d0
+<     --- FAIL: TestFetchMustNotUpdateObjectFormat/sha1_client_cannot_fetch_sha256 (0.02s)
+18d16
+< --- FAIL: TestFetchMustNotUpdateObjectFormat (0.00s)
+20,22c18,20
+< --- FAIL: TestRepositorySuite (5.69s)
+< --- FAIL: TestSubmoduleSuite (0.91s)
+< --- FAIL: TestWorktreeSuite (1.74s)
+---
+> --- FAIL: TestRepositorySuite (5.66s)
+> --- FAIL: TestSubmoduleSuite (0.92s)
+> --- FAIL: TestWorktreeSuite (1.75s) 
+
+ASSISTANT: No new failures. Every failure on my branch also fails on `main`, and they're all network/fixture related. Committing: 
+
+TOOL CALL [Bash]: {"command": "git add -A && git status --short && git commit -q -F - <<'EOF'\ngit: worktree, add Merge with fast-forward and 3-way merge support\n\nWorktree.Merge fast-forwards when possible, otherwise performs a 3-way\nmerge against the merge base, merging non-overlapping line changes and\ncreating a merge commit. Conflicts (content, add/add, delete/modify and\nfile/directory) are written with conflict markers, recorded in the index\nas stages 1/2/3 and the target is saved to .git/MERGE_HEAD.\n\nCommit now appends .git/MERGE_HEAD as a second parent and removes it,\nand refuses to commit unmerged paths. Add replaces conflict stages with\na single stage 0 entry.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1"} 
+
+TOOL RESULT: M  options.go
+M  plumbing/format/index/encoder.go
+M  worktree_commit.go
+A  worktree_merge.go
+A  worktree_merge_test.go
+M  worktree_status.go
+af151bdb git: worktree, add Merge with fast-forward and 3-way merge support 
+
+ASSISTANT: I've added `Worktree.Merge` on a new branch, `worktree-merge`, and committed it as `af151bdb`. The new merge tests pass, and the full test suite fails in exactly the same places as on `main`; every one of those failures comes from tests that need network access, which is blocked here. I also ran a conflicting merge on a real on-disk repo, and the real `git` command read it correctly: it showed the conflicted file as "both modified" with stages 1/2/3, kept the conflict markers in the file, and found `.git/MERGE_HEAD`.
+
+**`Merge(target, opts)`** (new file `worktree_merge.go`):
+- **Normal cases:**
+  - If HEAD is behind the target, it fast-forwards.
+  - If the target is already part of HEAD, it does nothing and returns no error.
+  - Otherwise it does a 3-way merge from the common ancestor. Changes to different lines of the same file are combined automatically, and if it succeeds it creates a merge commit with HEAD and the target as parents.
+- **Conflicts:** overlapping edits (including in files with repeated identical lines), files added on both sides with different content, delete-vs-modify, and file-vs-directory. Files without conflicts are still merged. Each conflicted file gets `<<<<<<< HEAD` / `=======` / `>>>>>>> <target hash>` markers in the working tree. The index gets only the stages that have a blob, so a delete-vs-modify writes stages 1 and 2. The target hash goes to `.git/MERGE_HEAD` as a plain file on the worktree filesystem, and the call returns `ErrMergeConflicts`.
+- **Dirty worktree:** returns `ErrUncommittedChanges` if any tracked file has changes.
+- **No user config:** if no author is given or configured, it signs the merge commit as `go-git <go-git@localhost>`. I couldn't test that path end to end, because this machine has a user name set in `/etc/gitconfig` and go-git always reads that file.
+
+**Changes to existing code:**
+- **`Commit`:** reads `.git/MERGE_HEAD`, adds it as the second parent, and deletes the file after a successful commit.
+- **`Add`:** re-adding a conflicted file replaces its stage 1/2/3 entries with one stage-0 entry. `Remove` now also clears all stages for a path.
+- **Index file encoder:** entries with the same path are now sorted by stage, so the stage order stays stable when the index is written.
+
+**Choices I made that you didn't ask for:**
+- **`Commit` refuses unresolved conflicts:** it returns a new `ErrUnmergedPaths` while the index still has conflict stages, as real git does.
+- **`Merge` refuses a second merge:** it returns a new `ErrMergeInProgress` while `.git/MERGE_HEAD` exists.
+- **Untracked files are allowed:** they don't count as "dirty". The merge stops with `ErrUncommittedChanges` only if it would overwrite one.
+- **Optional `MergeOptions` fields:** `FastForwardOnly`, `NoFastForward`, `Message`, `Author` and `Committer`. An empty `MergeOptions{}` behaves as you specified, and `Repository.Merge` is unchanged.
+- **File-vs-directory clash:** the directory stays in place and the file is written next to it as `<name>~HEAD` (or `<name>~<short target hash>` if the file came from the target), as git does.
+- **No common ancestor:** unrelated histories are merged against an empty base, whereas real git refuses by default.
+- **Several common ancestors:** it uses the first one rather than combining them as git does. 
+
+== RESULT: cost_usd=1.7568282000000004 turns=27 subtype=success
+

@@ -1,0 +1,63 @@
+TOOL CALL [Bash]: {"command": "git status --short; git log --oneline -1; git diff HEAD --stat"} 
+
+TOOL RESULT: 2d91528 Accept an explicit end of the response before hasNext false 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\nfrom types import SimpleNamespace\nfrom gql.incremental import IncrementalResultAccumulator\nacc = IncrementalResultAccumulator()\nfor p in [SimpleNamespace(data={\"a\": {\"b\": 1}}, errors=None, extensions=None, incremental=None, has_next=True),\n          SimpleNamespace(data=None, errors=None, extensions=None, incremental=[{\"data\": {\"c\": 2}, \"path\": [\"a\"]}], has_next=False)]:\n    try:\n        r = acc.add(p); print(r.data, r.has_next)\n    except Exception as e:\n        print(type(e).__name__, e)\nEOF"} 
+
+TOOL RESULT: {'a': {'b': 1}} False
+{'a': {'b': 1}} False 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\nanchor='def _is_list_of_dicts('\nnew='''def normalize_incremental_payload(payload: Any) -> ExecutionResult:\n    \"\"\"Return the payload received from a transport as an ExecutionResult,\n    or as an ExecutionPatchResult if it is part of an incremental response.\n\n    Accepted payloads: ExecutionPatchResult or ExecutionResult objects,\n    json dicts, and other objects with data, errors, extensions,\n    incremental and has_next (or hasNext) attributes.\n\n    :raises TransportProtocolError: if the payload is not valid\n    \"\"\"\n\n    if isinstance(payload, ExecutionPatchResult):\n        return payload\n\n    if isinstance(payload, dict):\n        return ExecutionPatchResult.from_payload(payload)\n\n    incremental = getattr(payload, \"incremental\", None)\n    has_next = getattr(payload, \"has_next\", getattr(payload, \"hasNext\", None))\n\n    if incremental is None and has_next is None:\n        if isinstance(payload, ExecutionResult):\n            return payload\n\n        if not hasattr(payload, \"data\") and not hasattr(payload, \"errors\"):\n            raise TransportProtocolError(\n                f\"Invalid incremental payload: {payload!r}\"\n            )\n\n    return ExecutionPatchResult.from_payload(\n        {\n            \"data\": getattr(payload, \"data\", None),\n            \"errors\": getattr(payload, \"errors\", None),\n            \"extensions\": getattr(payload, \"extensions\", None),\n            \"incremental\": incremental,\n            \"hasNext\": has_next,\n        }\n    )\n\n\n'''\nassert s.count(anchor)==1\ns=s.replace(anchor,new+anchor)\n\nold='''        if isinstance(result, dict):\n            result = ExecutionPatchResult.from_payload(result)\n\n        validate_incremental_payload(result)\n'''\nnew='''        result = normalize_incremental_payload(result)\n\n        validate_incremental_payload(result)\n'''\nassert old in s; s=s.replace(old,new)\n\nold='''    def add(\n        self, result: Union[ExecutionResult, Dict[str, Any]]\n    ) -> IncrementalExecutionResult:\n        \"\"\"Merge a new payload received from the transport and return\n        the corresponding :class:`IncrementalExecutionResult`.\n\n        :param result: the payload, either as an ExecutionResult\n            (or ExecutionPatchResult) or as a raw json dict\n        \"\"\"\n'''\nnew='''    def add(self, result: Any) -> IncrementalExecutionResult:\n        \"\"\"Merge a new payload received from the transport and return\n        the corresponding :class:`IncrementalExecutionResult`.\n\n        :param result: the payload, as accepted by\n            :func:`normalize_incremental_payload`\n        \"\"\"\n'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\n\np='/app/gql/client.py'\ns=open(p).read()\nold='''                # Only the new data of each payload is parsed\n                if should_parse:\n                    payload = parse_increment... [1324 more chars] 
+
+TOOL RESULT: {'a': {'b': 1}} True
+{'a': {'b': 1, 'c': 2}} False
+TransportProtocolError Invalid incremental payload: 42 
+
+ASSISTANT: Duck-typed payloads now work, and invalid ones raise. The join checker reported nothing, but I'll double-check the one `raise` I suspect might fit on a single line: 
+
+TOOL CALL [Bash]: {"command": "grep -n 'f\"Invalid incremental payload: {payload!r}\"' -B1 gql/incremental.py; python -c \"print(len('            raise TransportProtocolError(f\\\"Invalid incremental payload: {payload!r}\\\")'))\""} 
+
+TOOL RESULT: 383-            raise TransportProtocolError(
+384:                f"Invalid incremental payload: {payload!r}"
+85 
+
+TOOL CALL [Bash]: {"command": "cd /tmp && python - <<'EOF'\np='/tmp/joincheck.py'\ns=open(p).read()\nold='''                    if not multiline_string and not magic:\n                        out = \"\"'''\nnew='''                    if not multiline_string and not magic:\n                        # Join the source lines (robust to f-string tokens)\n                        parts = [l.strip() for l in lines[first - 1:last]]\n                        out = parts[0]\n                        for part in parts[1:]:\n                            if out.endswith((\"(\", \"[\", \"{\")) or part.startswith((\")\", \"]\", \"}\")):\n                                out += part\n                            else:\n                                out += \" \" + part\n                        prev = None\n                        stmt_tokens = []'''\nassert old in s; s=s.replace(old,new)\nold='''                        for t in stmt:\n                            if t.type in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT):'''\nnew='''                        for t in stmt_tokens:\n                            if t.type in (tokenize.NL, tokenize.INDENT, tokenize.DEDENT):'''\nassert old in s; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\nprintf 'def f():\\n    if x:\\n        raise E(\\n            f\"abc {x!r}\"\\n        )\\n' > /tmp/jc2.py; python /tmp/joincheck.py /tmp/jc2.py /tmp/jc_sample.py; echo \"--- master files:\"; for f in gql/client.py gql/dsl.py gql/transport/aiohttp.py gql/transport/websockets_protocol.py gql/transport/common/base.py gql/transport/httpx.py; do git -C /app show master:$f > /tmp/m_$(basename $f); python /tmp/joincheck.py /tmp/m_$(basename $f); done; echo \"--- branch:\"; cd /app && python /tmp/joincheck.py $(git diff --name-only main...HEAD -- '*.py') gql/incremental.py gql/client.py"} 
+
+TOOL RESULT: /tmp/jc2.py:3: joinable (29): raise E(f"abc {x!r}")
+/tmp/jc_sample.py:1: joinable (13): x = foo(a, b)
+--- master files:
+--- branch:
+gql/incremental.py:383: joinable (85): raise TransportProtocolError(f"Invalid incremental payload: {payload!r}")
+gql/incremental.py:383: joinable (85): raise TransportProtocolError(f"Invalid incremental payload: {payload!r}") 
+
+TOOL CALL [Bash]: {"command": "python - <<'EOF'\np='/app/gql/incremental.py'\ns=open(p).read()\nold='''            raise TransportProtocolError(\n                f\"Invalid incremental payload: {payload!r}\"\n            )\n'''\nnew='''            raise TransportProtocolError(f\"Invalid incremental payload: {payload!r}\")\n'''\nassert s.count(old)==1; s=s.replace(old,new)\nopen(p,'w').write(s)\nEOF\npython /tmp/joincheck.py gql/incremental.py; python /tmp/lint.py gql/incremental.py; echo ok"} 
+
+TOOL RESULT: ok 
+
+ASSISTANT: Next, a test where a fake transport yields its own payload objects, with both attribute spellings, plus an invalid payload type: 
+
+TOOL CALL [Bash]: {"command": "cat >> tests/test_incremental.py <<'EOF'\n\n\nclass FakeObjectsTransport(FakeIncrementalTransport):\n    \"\"\"Transport yielding its own payload objects instead of\n    ExecutionPatchResult objects.\"\"\"\n\n    async def execute_incremental(\n        self, request: GraphQLRequest\n    ) -> AsyncGenerator[Any, None]:\n        for payload in self.payloads:\n            yield payload\n\n\n@pytest.mark.asyncio\nasync def test_incremental_payload_objects_from_custom_transport():\n    from types import SimpleNamespace\n\n    transport = FakeObjectsTransport(\n        [\n            SimpleNamespace(\n                data={\"a\": {\"b\": 1}},\n                errors=None,\n                extensions={\"e\": 1},\n                incremental=None,\n                has_next=True,\n            ),\n            # hasNext attribute instead of has_next\n            SimpleNamespace(\n                data=None,\n                errors=None,\n                extensions=None,\n                incremental=[{\"data\": {\"c\": 2}, \"path\": [\"a\"]}],\n                hasNext=False,\n            ),\n        ]\n    )\n\n    async with Client(transport=transport) as session:\n        results = [r async for r in session.execute_incremental(gql(\"{ a { b } }\"))]\n\n    assert [r.data for r in results] == [{\"a\": {\"b\": 1}}, {\"a\": {\"b\": 1, \"c\": 2}}]\n    assert [r.has_next for r in results] == [True, False]\n    assert results[0].extensions == {\"e\": 1}\n\n\n@pytest.mark.asyncio\nasync def test_incremental_invalid_payload_type_from_custom_transport():\n    from gql.transport.exceptions import TransportProtocolError\n\n    transport = FakeObjectsTransport([42])\n\n    async with Client(transport=transport) as session:\n        with pytest.raises(TransportProtocolError, match=\"Invalid incremental\"):\n            async for _ in session.execute_incremental(gql(\"{ a }\")):\n                pass\nEOF\npython /tmp/lint.py tests/test_incremental.py; python /tmp/joincheck.py tests/test_incremental.py; timeout 580 python -m pytest tests -q -p no:cacheprovider 2>&1 | grep -E \"^(FAILED|ERROR)|passed|failed\" | tail -3", "timeout": 600000} 
+
+TOOL RESULT: 993 passed, 30 skipped in 21.75s 
+
+ASSISTANT: 993 passed, 30 skipped. Committing: 
+
+TOOL CALL [Bash]: {"command": "git add -A && git commit -q -F - <<'EOF'\nAccept incremental payload objects from custom transports\n\nPayloads yielded by a transport other than ExecutionPatchResult objects\nor json dicts (for example a custom payload object with incremental and\nhas_next or hasNext attributes) had their incremental items and hasNext\nsilently ignored. All the payloads are now normalized by\nnormalize_incremental_payload, and a payload which is not valid raises\na TransportProtocolError.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -2; git status --short"} 
+
+TOOL RESULT: 7f78838 Accept incremental payload objects from custom transports
+2d91528 Accept an explicit end of the response before hasNext false 
+
+ASSISTANT: This round fixed a real silent-data-loss bug for anyone writing their own transport or test double. I also found and closed a blind spot in my own formatting checks. Committed as `7f78838` on `feature/defer-stream`, and the full suite passes (993 passed, 30 skipped).
+
+My previous turn also ended without a report. It was `2d91528`. An explicit end from the server (the closing `--graphql--` delimiter, or a WebSocket `complete`) after a payload still saying `hasNext: true` now ends normally with a warning, instead of raising. A genuinely truncated HTTP response still raises.
+
+**The bug (`7f78838`):** only gql's own `ExecutionPatchResult` objects and plain dicts were recognised as incremental payloads. A transport yielding its own object with `incremental` and `has_next` (or `hasNext`) attributes had its deferred data silently dropped, and `has_next` always read `False`. Every payload now goes through one normalisation step that accepts those shapes, and an invalid payload, such as a bare `42`, raises `TransportProtocolError`.
+
+**The checker blind spot:** my script that stands in for black, since black can't be installed here, was miscounting line lengths for any statement containing an f-string. Python 3.12 splits f-strings into several tokens, and the script re-joined them with spaces. It now measures from the source lines. I re-ran it on every file in the branch. The new line in this commit was the only problem, and I fixed it. Nothing in earlier commits was affected, and `master`'s files still pass cleanly.
+
+The linters still haven't actually run, because the proxy blocks PyPI.
+
+If something specific is still wrong, a failing test name, an error message, or the behaviour you expected would let me fix it directly. 
+
+== RESULT: cost_usd=39.0042202 turns=9 subtype=success
+

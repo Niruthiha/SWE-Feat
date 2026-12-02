@@ -1,0 +1,152 @@
+ASSISTANT: No details again. One check I've never run is **`cargo doc`**. Boa's CI builds docs, and broken intra-doc links in my new doc comments would only show up there. Running it, with warnings filtered to the files I touched: 
+
+TOOL CALL [Bash]: {"command": "RUSTDOCFLAGS=\"-D warnings\" timeout 900 cargo doc --offline -p boa_engine --no-deps 2>&1 | grep -E \"^(warning|error)\" -A6 | head -40; echo \"exit: ${PIPESTATUS[0]}\"", "timeout": 1000000} 
+
+TOOL RESULT: exit: 0 
+
+TOOL CALL [Bash]: {"command": "RUSTDOCFLAGS=\"-D warnings\" timeout 900 cargo doc --offline -p boa_engine --no-deps --document-private-items 2>&1 | grep -E \"^(warning|error)\" -A8 | head -40; echo \"exit: ${PIPESTATUS[0]}\"; git stash list | head -2", "timeout": 1000000} 
+
+TOOL RESULT: error: unresolved link to `JsValue`
+ --> core/engine/src/value/inner/nan_boxed.rs:3:12
+  |
+3 | //! This [`JsValue`] is a float using `NaN` values to represent an inner
+  |            ^^^^^^^ no item named `JsValue` in scope
+  |
+  = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+  = note: `-D rustdoc::broken-intra-doc-links` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(rustdoc::broken_intra_doc_links)]`
+--
+error: unresolved link to `JsValue`
+  --> core/engine/src/value/inner/nan_boxed.rs:51:12
+   |
+51 | //! This [`JsValue`] inner type is a NaN-boxed value, which is a 64-bits value
+   |            ^^^^^^^ no item named `JsValue` in scope
+   |
+   = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+
+error: unresolved link to `JsValue`
+   --> core/engine/src/value/inner/nan_boxed.rs:324:19
+    |
+324 | /// A NaN-boxed [`JsValue`]'s inner.
+    |                   ^^^^^^^ no item named `JsValue` in scope
+    |
+    = help: to escape `[` and `]` characters, add '\' before them like `\[` or `\]`
+
+error: could not document `boa_engine`
+exit: 101 
+
+TOOL CALL [Bash]: {"command": "timeout 900 cargo doc --offline -p boa_engine --no-deps --document-private-items 2>&1 | grep -E \"^ *--> \" | sed 's/:[0-9]*:[0-9]*$//' | sort | uniq -c | sort -rn | head; echo; timeout 900 cargo doc --offline -p boa_engine --no-deps --document-private-items 2>&1 | grep -E \"^ *--> core/engine/src/(context|job|vm/mod|vm/opcode/await|module|script|builtins/promise|builtins/async_generator)\" -B6 | head -40", "timeout": 1000000} 
+
+TOOL RESULT:       1  --> core/engine/src/value/inner/nan_boxed.rs
+      1   --> core/engine/src/value/inner/nan_boxed.rs
+      1    --> core/engine/src/value/inner/nan_boxed.rs 
+
+TOOL CALL [Bash]: {"command": "git status --short && git branch evaluation-cancellation-history evaluation-cancellation && git checkout -q -b rebuild main && git show 926a9da6 --stat | tail -3 && git cherry-pick 926a9da6 2>&1 | tail -1 && git log --oneline -2"} 
+
+TOOL RESULT:  core/engine/src/module/source.rs |  2 +-
+ core/engine/tests/module.rs      | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+ 2 files changed, 34 insertions(+), 1 deletion(-)
+83ade414 Fix panic when a module throws after its async dependency settles
+70409a50 normalize header values in Headers (#5119) 
+
+ASSISTANT: The first fix applied cleanly onto `main`. The second was originally made on top of the cancellation changes to the same function, so a cherry-pick may conflict. Trying: 
+
+TOOL CALL [Bash]: {"command": "git cherry-pick ad000ea9 2>&1 | tail -3; git status --short | head; git diff --stat HEAD 2>/dev/null | tail -2"} 
+
+TOOL RESULT: [rebuild d6be7188] Propagate uncatchable errors of async modules instead of panicking
+ Date: Sun Nov 22 23:47:33 2026 +0000
+ 2 files changed, 30 insertions(+), 4 deletions(-) 
+
+TOOL CALL [Bash]: {"command": "git show HEAD -- core/engine/src/module/source.rs | grep \"^[-+] \" ; cargo build --offline -p boa_engine 2>&1 | grep -E \"^(error|warning)|Finished\" | head -3"} 
+
+TOOL RESULT: -                self.execute_async(module_self, context);
++                self.execute_async(module_self, context)?;
+-    fn execute_async(&self, module_self: &Module, context: &mut Context) {
++    fn execute_async(&self, module_self: &Module, context: &mut Context) -> JsResult<()> {
++        //
++        // Abrupt completions of the module body reject `capability`, except for uncatchable
++        // errors (e.g. runtime limits), which must be propagated to the caller.
+-            .expect("async modules cannot directly throw");
+-            m_src.execute_async(&m, context);
++            m_src.execute_async(&m, context)?;
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.66s 
+
+ASSISTANT: Both fixes now sit directly on `main` and build there. Next, the feature commit: I'll take the final tree from the old branch, commit it, and check that the result is identical to the backup: 
+
+TOOL CALL [Bash]: {"command": "git checkout evaluation-cancellation-history -- . && git status --short && git commit -q -F - <<'E'\nAdd evaluation cancellation with parent/child handles\n\nHosts can now cancel evaluations (scripts, modules and their phases, and\nqueued jobs) without discarding the `Context`.\n\n`EvaluationHandle` is a cancellable handle forming a parent/child tree.\nCancelling a handle cancels all its descendants but never its ancestors.\nCancellation is first-wins: `cancel`/`cancel_with_reason` return whether\nthe call performed the first effective cancellation, and the first reason\ncan't be replaced. `cancellation_reason` returns the reason of the nearest\ncancelled ancestor unless the handle has its own; without a custom reason\nit is an `Error` named `AbortError`. Clones share their state, and handles\ncan be captured by engine closures.\n\nNew entry points:\n- `Context::{new_evaluation_handle, new_child_evaluation_handle,\n  eval_with_evaluation, enqueue_job_with_evaluation,\n  run_jobs_with_evaluation}`\n- `Script::evaluate_with_evaluation`\n- `Module::{evaluate_with_evaluation, load_link_evaluate_with_evaluation}`\n\nCancellation checkpoints:\n- Before starting an evaluation, and between the load, link and evaluate\n  phases of `load_link_evaluate_with_evaluation`.\n- Before each VM instruction of code running under a cancelled handle, or\n  nested in an evaluation whose handle is cancelled. This raises the new\n  uncatchable `EngineError::Cancelled`, which the entry points turn into\n  the cancellation reason. The check only walks the handle lineage again\n  after some handle got cancelled, so its cost is negligible.\n- Before each job associated with a handle. Jobs are associated with the\n  handle passed to `enqueue_job_with_evaluation`, or with the handle of the\n  code that enqueues them; promise reactions use the handle of the code\n  that registered them. Jobs of a cancelled handle are skipped.\n  `enqueue_job_with_evaluation` and `run_jobs_with_evaluation` fail\n  without enqueueing or running anything if the handle is already\n  cancelled.\n\nNothing is left pending or corrupted by a cancellation: promises returned\nby the module entry points are rejected with the cancellation reason, as\nare the promises of async functions, async generators and modules\nsuspended under a cancelled handle (engine continuations such as `await`\nresumption, module bookkeeping, dynamic imports and thenable adoption are\nnever skipped, while user code they could reach is still stopped by the\ncheckpoints). Module records are left in a consistent state. This\nbookkeeping only holds weak references.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nE\ngit diff evaluation-cancellation-history --stat | tail -1; echo \"diff lines vs history: $(git diff evaluation-cancellation-history | wc -l)\"; git log --oneline main..HEAD"} 
+
+TOOL RESULT: M  core/engine/src/builtins/async_generator/mod.rs
+M  core/engine/src/builtins/iterable/async_from_sync_iterator.rs
+M  core/engine/src/builtins/promise/mod.rs
+A  core/engine/src/context/evaluation.rs
+M  core/engine/src/context/mod.rs
+M  core/engine/src/error/mod.rs
+M  core/engine/src/job.rs
+M  core/engine/src/lib.rs
+M  core/engine/src/module/mod.rs
+M  core/engine/src/module/source.rs
+M  core/engine/src/script.rs
+A  core/engine/src/tests/evaluation.rs
+M  core/engine/src/tests/mod.rs
+M  core/engine/src/vm/completion_record.rs
+M  core/engine/src/vm/mod.rs
+M  core/engine/src/vm/opcode/await/mod.rs
+M  core/engine/src/vm/opcode/call/mod.rs
+diff lines vs history: 0
+4ccefcdd Add evaluation cancellation with parent/child handles
+d6be7188 Propagate uncatchable errors of async modules instead of panicking
+83ade414 Fix panic when a module throws after its async dependency settles 
+
+TOOL CALL [Bash]: {"command": "/tmp/run_suite.sh d6be7188 /tmp/suite_fix >/dev/null && cd /tmp/suite_fix && { CARGO_TARGET_DIR=/tmp/suite_target_fix timeout 1500 cargo test --offline -p boa_engine --lib 2>&1 | grep -E \"^test result|FAILED$\" | sort; CARGO_TARGET_DIR=/tmp/suite_target_fix timeout 1500 cargo test --offline -p boa_engine --test module 2>&1 | grep -E \"^test |^test result\"; }; rm -rf /tmp/suite_fix /tmp/suite_target_fix", "timeout": 3000000} 
+
+TOOL RESULT: Exit code 1
+test result: FAILED. 1020 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test value::tests::display_object ... FAILED
+test value::tests::display_object_indent ... FAILED
+test test_dynamic_import_non_string_attribute_value ... ok
+test test_dynamic_import_invalid_options ... ok
+test test_json_module_dynamic_import ... ok
+test test_json_module_from_str ... ok
+test test_json_module_static_import_with_attributes ... ok
+test test_json_module_reexport_with_attributes ... ok
+test async_module_hitting_runtime_limit_before_await ... ok
+test test_dynamic_import_symbol_key ... ok
+test sync_module_throwing_after_async_dependency ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+pwd: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory 
+
+TOOL CALL [Bash]: {"command": "git branch -f evaluation-cancellation rebuild && git checkout -q evaluation-cancellation && git branch -D rebuild -q && git status --short && git branch --list 'evaluation-cancellation*' -v | cut -c1-110 && echo \"tree identical to backup: $([ -z \"$(git diff evaluation-cancellation-history)\" ] && echo yes)\""} 
+
+TOOL RESULT: * evaluation-cancellation         4ccefcdd Add evaluation cancellation with parent/child handles
+  evaluation-cancellation-history bc498bdb Check that cancelled evaluations settle their promises at every poi
+tree identical to backup: yes 
+
+ASSISTANT: I rebuilt the branch history into three reviewable commits, and I checked that `cargo doc` builds cleanly. The code is exactly the same as before: zero lines differ from the old branch.
+
+**New history on `evaluation-cancellation`:**
+
+| Commit | What it does |
+|---|---|
+| `83ade414` | Fixes a crash when a module throws after a dependency that uses top-level `await` finishes. The bug was already in Boa: it reported the wrong module as failed. |
+| `d6be7188` | Fixes a crash when a top-level-`await` module hits the recursion or stack-size limit. Also already in Boa: it now returns the error instead of panicking. |
+| `4ccefcdd` | The evaluation-cancellation feature, with a detailed commit message covering the API, where cancellation is checked, and how promises get settled. |
+
+The two Boa fixes don't depend on the feature, so they can be reviewed or merged separately. On plain `main`, the fix-only commit passes the same 1020 unit tests as `main`, and all 9 module integration tests, including the two new regression tests.
+
+**The old 21-commit history is kept** on `evaluation-cancellation-history`. To undo the rewrite: `git branch -f evaluation-cancellation evaluation-cancellation-history`.
+
+**Docs:** `cargo doc` with warnings treated as errors builds the public docs cleanly. With private items included, the only warnings are already-broken links in `value/inner/nan_boxed.rs`, a file this branch doesn't touch.
+
+**Testing**, unchanged from last round since the code is identical: I compared the engine's existing test suite against `main`, using small local stand-ins for its test-only dependencies, which can't be downloaded here. The stand-ins themselves break two tests (`display_object`, `display_object_indent`) on both sides.
+- **Unit tests:** 1065 pass (`main`'s 1020 plus my 45).
+- **Integration tests:** 9 pass.
+- **Doc tests:** 184 pass.
+- Clippy, including on the test code inside the crate, and `cargo fmt --check` are clean.
+
+**Still open:** adding `Cancelled` to the public `EngineError`/`ErasedEngineError` enums breaks outside code that matches on them exhaustively. A few public methods the spec didn't ask for remain; I can remove them if you want.
+
+If something is still wrong, the failing test name or output would let me fix it directly. 
+
+== RESULT: cost_usd=30.55003379999997 turns=10 subtype=success
+

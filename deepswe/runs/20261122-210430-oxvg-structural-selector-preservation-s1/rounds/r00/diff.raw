@@ -1,0 +1,831 @@
+diff --git a/crates/oxvg_ast/Cargo.toml b/crates/oxvg_ast/Cargo.toml
+index eb3a2c6..879943d 100644
+--- a/crates/oxvg_ast/Cargo.toml
++++ b/crates/oxvg_ast/Cargo.toml
+@@ -32,6 +32,7 @@ serialize = ["dep:oxvg_serialize", "oxvg_collections/serialize"]
+ # Includes CSS selection for elements
+ selectors = [
+   "serialize",
++  "dep:bitflags",
+   "dep:selectors",
+   "dep:precomputed-hash",
+   "dep:servo_arc",
+diff --git a/crates/oxvg_ast/src/lib.rs b/crates/oxvg_ast/src/lib.rs
+index 80dca5a..68cac31 100644
+--- a/crates/oxvg_ast/src/lib.rs
++++ b/crates/oxvg_ast/src/lib.rs
+@@ -28,7 +28,7 @@
+ //! When you enable the [`serialize`] feature flag, you can use the [`serialize::Node`] method on
+ //! a [`node::Node`] or [`element::Element`] in conjunction with [`xmlwriter::XmlWriter`] to
+ //! write an SVG document to a buffer or string.
+-#[cfg(feature = "visitor")]
++#[cfg(any(feature = "visitor", feature = "selectors"))]
+ #[macro_use]
+ extern crate bitflags;
+ 
+@@ -54,5 +54,7 @@ pub mod xmlwriter;
+ 
+ #[cfg(feature = "selectors")]
+ pub mod selectors;
++#[cfg(feature = "selectors")]
++pub mod structural;
+ 
+ pub mod style;
+diff --git a/crates/oxvg_ast/src/structural.rs b/crates/oxvg_ast/src/structural.rs
+new file mode 100644
+index 0000000..c6a964d
+--- /dev/null
++++ b/crates/oxvg_ast/src/structural.rs
+@@ -0,0 +1,673 @@
++//! Analysis of how structure-dependent stylesheet selectors bind to a document.
++//!
++//! Some selectors, such as `.a > path`, `rect + circle`, or `path:first-child`, depend on the
++//! arrangement of the document rather than just the attributes of the matched element. Any job
++//! that restructures the document (e.g. flattening groups) may break these matches.
++//!
++//! [`StructuralDependencies`] records which elements take part in a full match of such a
++//! selector, and in which way, so that rewrites can be blocked only where they would actually
++//! disturb an existing match.
++use std::{
++    cell::RefCell,
++    collections::{HashMap, HashSet},
++};
++
++use lightningcss::{
++    printer::PrinterOptions,
++    rules::{CssRule, CssRuleList},
++    selector::{Combinator, Component, Selector as CssSelector},
++    traits::ToCss as _,
++};
++
++use crate::{
++    element::{Element, HashableElement},
++    node::AllocationID,
++    selectors::{SelectElement, Selector},
++};
++
++bitflags! {
++    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++    /// The ways an element's position in the document is relied upon by a matched selector.
++    ///
++    /// An element only ever receives flags when it is the target, or an anchor, of a full
++    /// match of a structure-dependent selector.
++    pub struct Dependency: u16 {
++        /// The element's parent is an anchor, e.g. `path` in `g > path`
++        const parent = 1 << 0;
++        /// An ancestor of the element is an anchor, e.g. `path` in `g path`
++        const ancestor = 1 << 1;
++        /// A previous sibling of the element is an anchor, e.g. `circle` in `rect + circle`
++        const previous_sibling = 1 << 2;
++        /// The element anchors one of it's children, e.g. `g` in `g > path`, or `g:empty`
++        const child = 1 << 3;
++        /// The element anchors one of it's descendants, e.g. `g` in `g path`
++        const descendant = 1 << 4;
++        /// The element anchors a later sibling, e.g. `rect` in `rect + circle`
++        const next_sibling = 1 << 5;
++        /// The element's index amongst it's siblings is relied upon, e.g. `:first-child`
++        const index = 1 << 6;
++        /// The element's index from the end of it's siblings is relied upon, e.g. `:last-child`
++        const last_index = 1 << 7;
++        /// The element is matched with a `:has()` selector, so it's subtree is relied upon
++        const has = 1 << 8;
++        /// The element is matched with a `:has()` selector relative to it's later siblings,
++        /// e.g. `:has(+ path)`, so the structure following it is relied upon
++        const has_sibling = 1 << 9;
++        /// The element is matched with structural selector we can't analyse precisely,
++        /// e.g. `:is(g > path)`
++        const opaque = 1 << 10;
++    }
++}
++
++/// A single compound of a structure-dependent complex selector, e.g. `g.a` in `g.a > path`
++struct Compound {
++    selector: Selector,
++    dependency: Dependency,
++    /// Each `:is()` or `:where()` of the compound, of which one complex selector must match
++    alternatives: Vec<Vec<ComplexSelector>>,
++}
++
++/// A complex selector, split into compounds in parse order
++struct ComplexSelector {
++    compounds: Vec<Compound>,
++    combinators: Vec<Combinator>,
++}
++
++#[derive(Default, Debug)]
++/// A record of elements that take part in matches of structure-dependent selectors.
++///
++/// The record reflects the document at the time it was created, so it should be created
++/// before any rewrites take place.
++pub struct StructuralDependencies<'input, 'arena> {
++    elements: HashMap<HashableElement<'input, 'arena>, Dependency>,
++}
++
++impl<'input, 'arena> StructuralDependencies<'input, 'arena> {
++    /// Records the elements under `root` that take part in matches of structure-dependent
++    /// selectors from the given stylesheets.
++    pub fn new(root: &Element<'input, 'arena>, styles: &[RefCell<CssRuleList<'_>>]) -> Self {
++        let mut result = Self::default();
++        let mut selectors = Vec::new();
++        for css in styles {
++            collect_selectors(&css.borrow().0, &mut selectors);
++        }
++        if selectors.is_empty() {
++            return result;
++        }
++
++        let elements: Vec<_> = std::iter::once(root.clone())
++            .chain(root.breadth_first())
++            .collect();
++        let mut matcher = Matcher::default();
++        for selector in &selectors {
++            let last = selector.compounds.len() - 1;
++            for element in &elements {
++                if matcher.matches(selector, last, element) {
++                    matcher.record(selector, last, element, &mut result.elements);
++                }
++            }
++        }
++        result
++    }
++
++    /// Returns whether no elements depend on the structure of the document
++    pub fn is_empty(&self) -> bool {
++        self.elements.is_empty()
++    }
++
++    /// Returns how the element is relied upon by structure-dependent selectors, if at all.
++    pub fn get(&self, element: &Element<'input, 'arena>) -> Option<Dependency> {
++        self.elements
++            .get(&HashableElement::new(element.clone()))
++            .copied()
++    }
++
++    /// Returns whether removing the element, while moving it's children into it's place,
++    /// would change the elements matched by a structure-dependent selector.
++    pub fn is_flatten_implicated(&self, element: &Element<'input, 'arena>) -> bool {
++        if self.elements.is_empty() {
++            return false;
++        }
++        if self.get(element).is_some() {
++            log::debug!("flatten implicated: element is a selector target or anchor");
++            return true;
++        }
++
++        let flags = |element: &Element<'input, 'arena>| self.get(element).unwrap_or_default();
++        let child_count = element.child_element_count();
++        let has_previous = element.previous_element_sibling().is_some();
++        let has_next = element.next_element_sibling().is_some();
++        for child in element.children_iter() {
++            let child_flags = flags(&child);
++            if child_flags.contains(Dependency::parent)
++                || (has_previous && child_flags.contains(Dependency::index))
++                || (has_next && child_flags.contains(Dependency::last_index))
++            {
++                log::debug!("flatten implicated: child depends on parent or siblings");
++                return true;
++            }
++        }
++
++        // Siblings' indices only stay the same when replaced by a lone child of the same type
++        let keeps_sibling_indices = child_count == 1
++            && element
++                .first_element_child()
++                .is_some_and(|child| child.qual_name() == element.qual_name());
++        let mut previous = element.previous_element_sibling();
++        while let Some(sibling) = previous {
++            let sibling_flags = flags(&sibling);
++            if sibling_flags.contains(Dependency::opaque)
++                || (!keeps_sibling_indices && sibling_flags.contains(Dependency::last_index))
++            {
++                log::debug!("flatten implicated: previous sibling depends on later siblings");
++                return true;
++            }
++            previous = sibling.previous_element_sibling();
++        }
++        let mut next = element.next_element_sibling();
++        while let Some(sibling) = next {
++            let sibling_flags = flags(&sibling);
++            if sibling_flags.contains(Dependency::opaque)
++                || (!keeps_sibling_indices && sibling_flags.contains(Dependency::index))
++            {
++                log::debug!("flatten implicated: next sibling depends on previous siblings");
++                return true;
++            }
++            next = sibling.next_element_sibling();
++        }
++
++        if element
++            .breadth_first()
++            .any(|descendant| flags(&descendant).contains(Dependency::opaque))
++        {
++            log::debug!("flatten implicated: descendant has opaque structural dependency");
++            return true;
++        }
++
++        // `:has()` may rely on any part of the subtree of the element or it's later siblings
++        let mut current = Some(element.clone());
++        while let Some(node) = current {
++            let mut sibling = node.previous_element_sibling();
++            while let Some(s) = sibling {
++                if flags(&s).contains(Dependency::has_sibling) {
++                    log::debug!("flatten implicated: previous sibling uses `:has()`");
++                    return true;
++                }
++                sibling = s.previous_element_sibling();
++            }
++            current = node.parent_element();
++            if current
++                .as_ref()
++                .is_some_and(|parent| flags(parent).contains(Dependency::has))
++            {
++                log::debug!("flatten implicated: ancestor uses `:has()`");
++                return true;
++            }
++        }
++
++        false
++    }
++}
++
++#[derive(Default)]
++/// Memoised matching of complex selectors, keyed by selector, compound, and element
++struct Matcher {
++    matches: HashMap<(*const ComplexSelector, usize, AllocationID), bool>,
++    recorded: HashSet<(*const ComplexSelector, usize, AllocationID)>,
++}
++
++impl Matcher {
++    /// Returns the elements the compound to the left of `index` must match, according to the
++    /// combinator between them.
++    fn candidates<'input, 'arena>(
++        selector: &ComplexSelector,
++        index: usize,
++        element: &Element<'input, 'arena>,
++    ) -> Vec<Element<'input, 'arena>> {
++        match selector.combinators[index - 1] {
++            Combinator::Child => element.parent_element().into_iter().collect(),
++            Combinator::Descendant => {
++                std::iter::successors(element.parent_element(), Element::parent_element).collect()
++            }
++            Combinator::NextSibling => element.previous_element_sibling().into_iter().collect(),
++            Combinator::LaterSibling => std::iter::successors(
++                element.previous_element_sibling(),
++                Element::previous_element_sibling,
++            )
++            .collect(),
++            _ => unreachable!("unsupported combinators are removed while collecting"),
++        }
++    }
++
++    /// Returns whether the compound at `index`, and the remainder of the selector to the left
++    /// of it, matches `element`.
++    fn matches(&mut self, selector: &ComplexSelector, index: usize, element: &Element) -> bool {
++        let key = (std::ptr::from_ref(selector), index, element.id());
++        if let Some(result) = self.matches.get(&key) {
++            return *result;
++        }
++
++        let compound = &selector.compounds[index];
++        let matched = compound
++            .selector
++            .matches_naive(&SelectElement::new(element.clone()))
++            && compound.alternatives.iter().all(|alternatives| {
++                alternatives.iter().any(|alternative| {
++                    self.matches(alternative, alternative.compounds.len() - 1, element)
++                })
++            })
++            && (index == 0
++                || Self::candidates(selector, index, element)
++                    .iter()
++                    .any(|candidate| self.matches(selector, index - 1, candidate)));
++        self.matches.insert(key, matched);
++        matched
++    }
++
++    /// Records each element taking part in a match of the compound at `index` with `element`,
++    /// which is known to be part of a full match of the selector.
++    #[allow(clippy::mutable_key_type)]
++    fn record<'input, 'arena>(
++        &mut self,
++        selector: &ComplexSelector,
++        index: usize,
++        element: &Element<'input, 'arena>,
++        elements: &mut HashMap<HashableElement<'input, 'arena>, Dependency>,
++    ) {
++        if !self
++            .recorded
++            .insert((std::ptr::from_ref(selector), index, element.id()))
++        {
++            return;
++        }
++
++        let compound = &selector.compounds[index];
++        let mut dependency = compound.dependency;
++        if index > 0 {
++            dependency |= match selector.combinators[index - 1] {
++                Combinator::Child => Dependency::parent,
++                Combinator::Descendant => Dependency::ancestor,
++                _ => Dependency::previous_sibling,
++            };
++        }
++        if index + 1 < selector.compounds.len() {
++            dependency |= match selector.combinators[index] {
++                Combinator::Child => Dependency::child,
++                Combinator::Descendant => Dependency::descendant,
++                _ => Dependency::next_sibling,
++            };
++        }
++        *elements
++            .entry(HashableElement::new(element.clone()))
++            .or_default() |= dependency;
++
++        for alternatives in &compound.alternatives {
++            for alternative in alternatives {
++                let last = alternative.compounds.len() - 1;
++                if self.matches(alternative, last, element) {
++                    self.record(alternative, last, element, elements);
++                }
++            }
++        }
++        if index > 0 {
++            for candidate in Self::candidates(selector, index, element) {
++                if self.matches(selector, index - 1, &candidate) {
++                    self.record(selector, index - 1, &candidate, elements);
++                }
++            }
++        }
++    }
++}
++
++/// Collects the structure-dependent selectors of each style rule
++fn collect_selectors(rules: &[CssRule<'_>], selectors: &mut Vec<ComplexSelector>) {
++    for rule in rules {
++        match rule {
++            CssRule::Style(style) => {
++                selectors.extend(
++                    style
++                        .selectors
++                        .0
++                        .iter()
++                        .filter(|selector| is_structural(selector))
++                        .filter_map(complex_selector),
++                );
++            }
++            CssRule::Media(media) => collect_selectors(&media.rules.0, selectors),
++            CssRule::Container(container) => collect_selectors(&container.rules.0, selectors),
++            CssRule::Supports(supports) => collect_selectors(&supports.rules.0, selectors),
++            CssRule::LayerBlock(layer) => collect_selectors(&layer.rules.0, selectors),
++            _ => {}
++        }
++    }
++}
++
++/// Splits a selector into compounds which can each be matched independently.
++///
++/// Parts of the selector that can't be matched statically (e.g. `:hover`) are discarded, which
++/// may cause more elements to be considered as matching.
++///
++/// Returns `None` when the selector can't be analysed.
++#[allow(clippy::too_many_lines)]
++fn complex_selector(selector: &CssSelector<'_>) -> Option<ComplexSelector> {
++    let mut compounds = vec![];
++    let mut combinators = vec![];
++    let mut components: Vec<Component<'_>> = vec![];
++    let mut dependency = Dependency::empty();
++    let mut alternatives = vec![];
++
++    for component in selector.iter_raw_parse_order_from(0) {
++        match component {
++            Component::Combinator(combinator) => {
++                let combinator = match combinator {
++                    Combinator::Child => Combinator::Child,
++                    Combinator::Descendant | Combinator::DeepDescendant | Combinator::Deep => {
++                        Combinator::Descendant
++                    }
++                    Combinator::NextSibling => Combinator::NextSibling,
++                    Combinator::LaterSibling => Combinator::LaterSibling,
++                    // Pseudo-elements, slots, and parts are discarded
++                    Combinator::PseudoElement | Combinator::SlotAssignment | Combinator::Part => {
++                        continue
++                    }
++                };
++                compounds.push(compound(
++                    &mut components,
++                    &mut dependency,
++                    &mut alternatives,
++                )?);
++                combinators.push(combinator);
++            }
++            Component::Nth(data) => {
++                if data.ty.is_from_end() || data.ty.is_only() {
++                    dependency |= Dependency::last_index;
++                }
++                if !data.ty.is_from_end() {
++                    dependency |= Dependency::index;
++                }
++                components.push(component.clone());
++            }
++            Component::NthOf(data) => {
++                let ty = data.nth_data().ty;
++                if ty.is_from_end() || ty.is_only() {
++                    dependency |= Dependency::last_index;
++                }
++                if !ty.is_from_end() {
++                    dependency |= Dependency::index;
++                }
++                if data.selectors().iter().any(is_structural) {
++                    dependency |= Dependency::opaque;
++                }
++            }
++            Component::Empty => {
++                dependency |= Dependency::child;
++                components.push(component.clone());
++            }
++            Component::Has(list) => {
++                dependency |= Dependency::has;
++                if list.iter().any(|relative| {
++                    matches!(
++                        relative.iter_raw_parse_order_from(0).next(),
++                        Some(Component::Combinator(
++                            Combinator::NextSibling | Combinator::LaterSibling
++                        ))
++                    )
++                }) {
++                    dependency |= Dependency::has_sibling;
++                }
++            }
++            Component::Negation(list) if list.iter().all(is_simple) => {
++                components.push(component.clone());
++            }
++            Component::Is(list) | Component::Where(list) | Component::Any(_, list) => {
++                if let Some(list) = list.iter().map(complex_selector).collect() {
++                    alternatives.push(list);
++                } else if list.iter().any(is_structural) {
++                    dependency |= Dependency::opaque;
++                }
++            }
++            Component::Negation(list) => {
++                if list.iter().any(is_structural) {
++                    dependency |= Dependency::opaque;
++                }
++            }
++            Component::Host(Some(selector)) | Component::Slotted(selector) => {
++                if is_structural(selector) {
++                    dependency |= Dependency::opaque;
++                }
++            }
++            Component::NonTSPseudoClass(_)
++            | Component::PseudoElement(_)
++            | Component::Part(_)
++            | Component::Host(None)
++            | Component::Nesting => {}
++            _ => components.push(component.clone()),
++        }
++    }
++    compounds.push(compound(
++        &mut components,
++        &mut dependency,
++        &mut alternatives,
++    )?);
++
++    Some(ComplexSelector {
++        compounds,
++        combinators,
++    })
++}
++
++/// Creates a compound from the gathered components
++fn compound(
++    components: &mut Vec<Component<'_>>,
++    dependency: &mut Dependency,
++    alternatives: &mut Vec<Vec<ComplexSelector>>,
++) -> Option<Compound> {
++    let mut components = std::mem::take(components);
++    // Within a compound, raw parse-order iteration yields the components in reverse
++    components.reverse();
++    let mut selector = if components.is_empty() {
++        String::new()
++    } else {
++        CssSelector::from(components)
++            .to_css_string(PrinterOptions::default())
++            .ok()?
++    };
++    if selector.trim().is_empty() {
++        selector = String::from("*");
++    }
++    let selector = match Selector::new(&selector) {
++        Ok(selector) => selector,
++        Err(error) => {
++            log::debug!("unable to analyse selector {selector}: {error:?}");
++            return None;
++        }
++    };
++    Some(Compound {
++        selector,
++        dependency: std::mem::take(dependency),
++        alternatives: std::mem::take(alternatives),
++    })
++}
++
++/// Whether the selector is a compound made up of only non-structural, static parts
++fn is_simple(selector: &CssSelector<'_>) -> bool {
++    selector.iter_raw_parse_order_from(0).all(|component| {
++        matches!(
++            component,
++            Component::ExplicitAnyNamespace
++                | Component::ExplicitNoNamespace
++                | Component::DefaultNamespace(_)
++                | Component::Namespace(..)
++                | Component::ExplicitUniversalType
++                | Component::LocalName(_)
++                | Component::ID(_)
++                | Component::Class(_)
++                | Component::AttributeInNoNamespaceExists { .. }
++                | Component::AttributeInNoNamespace { .. }
++                | Component::AttributeOther(_)
++        )
++    })
++}
++
++/// Whether the selector depends on the structure of the document
++fn is_structural(selector: &CssSelector<'_>) -> bool {
++    selector
++        .iter_raw_parse_order_from(0)
++        .any(|component| match component {
++            Component::Combinator(_)
++            | Component::Root
++            | Component::Empty
++            | Component::Scope
++            | Component::Nth(_)
++            | Component::NthOf(_)
++            | Component::Has(_) => true,
++            Component::Negation(list)
++            | Component::Is(list)
++            | Component::Where(list)
++            | Component::Any(_, list) => list.iter().any(is_structural),
++            Component::Host(Some(selector)) | Component::Slotted(selector) => {
++                is_structural(selector)
++            }
++            _ => false,
++        })
++}
++
++#[cfg(test)]
++mod test {
++    use lightningcss::stylesheet::{ParserOptions, StyleSheet};
++    use oxvg_collections::{element::ElementId, name::Prefix};
++
++    use super::StructuralDependencies;
++    use crate::{
++        arena::Allocator,
++        document::Document,
++        element::Element,
++        node::{NodeData, Ref},
++    };
++
++    /// Builds a tree from a description like `svg(g.a(path),rect)`
++    fn build<'input, 'arena>(
++        source: &mut &str,
++        parent: &Element<'input, 'arena>,
++        document: &Document<'input, 'arena>,
++        allocator: &Allocator<'input, 'arena>,
++        elements: &mut Vec<(String, Element<'input, 'arena>)>,
++    ) {
++        loop {
++            let end = source.find(['(', ',', ')']).unwrap_or(source.len());
++            let label = &source[..end];
++            *source = &source[end..];
++            let (name, class) = label.split_once('.').unwrap_or((label, ""));
++            let element = document.create_element(
++                ElementId::new(Prefix::SVG, name.to_string().into()),
++                allocator,
++            );
++            if !class.is_empty() {
++                element.class_list().add(class.to_string().into());
++            }
++            parent.append_child(element.0);
++            elements.push((label.to_string(), element.clone()));
++            if source.starts_with('(') {
++                *source = &source[1..];
++                build(source, &element, document, allocator, elements);
++                assert!(source.starts_with(')'));
++                *source = &source[1..];
++            }
++            if source.starts_with(',') {
++                *source = &source[1..];
++            } else {
++                return;
++            }
++        }
++    }
++
++    /// Returns which labelled elements can be flattened without breaking matches
++    fn implicated(css: &'static str, tree: &str) -> Vec<String> {
++        let values = Allocator::new_values();
++        let mut arena = Allocator::new_arena();
++        let allocator = Allocator::new(&mut arena, &values);
++        let root: Ref<'_, '_> = allocator.alloc(NodeData::Document);
++        let root = Element::new(root).unwrap();
++        let document = Document(root.clone());
++        let mut elements = vec![];
++        build(&mut &*tree, &root, &document, &allocator, &mut elements);
++
++        let style = StyleSheet::parse(css, ParserOptions::default()).unwrap();
++        let styles = vec![std::cell::RefCell::new(style.rules)];
++        let dependencies = StructuralDependencies::new(&root, &styles);
++        elements
++            .into_iter()
++            .filter(|(label, element)| {
++                label.starts_with('g') && dependencies.is_flatten_implicated(element)
++            })
++            .map(|(label, _)| label)
++            .collect()
++    }
++
++    #[test]
++    fn structural_dependencies() {
++        // Anchor of a child combinator
++        assert_eq!(
++            implicated(".a > path { fill: red }", "svg(g.a(path),g.b(path))"),
++            vec!["g.a"]
++        );
++        // Only the full relationship is protected
++        assert!(implicated(".a > path { fill: red }", "svg(g.a(circle),g(path))").is_empty());
++        // Descendant anchor and intermediates
++        assert_eq!(
++            implicated(".a path { fill: red }", "svg(g.a(g.x(path)),g.y(path))"),
++            vec!["g.a"]
++        );
++        // Target is a group
++        assert_eq!(
++            implicated("rect + g { fill: red }", "svg(rect,g.t(path),g.u(path))"),
++            vec!["g.t"]
++        );
++        // Index of a child changes when the group has previous siblings
++        assert_eq!(
++            implicated(
++                "path:first-child { fill: red }",
++                "svg(g.a(path),rect,g.b(path),g.c(circle))"
++            ),
++            vec!["g.b"]
++        );
++        // Index of later siblings changes when the group has many children
++        assert_eq!(
++            implicated(
++                "rect:nth-child(3) { fill: red }",
++                "svg(g.a(path,path),circle,rect,g.b(path,path))"
++            ),
++            vec!["g.a"]
++        );
++        // Dynamic pseudo-classes are ignored, but structure is still preserved
++        assert_eq!(
++            implicated(".a:hover > path { fill: red }", "svg(g.a(path),g.b(path))"),
++            vec!["g.a"]
++        );
++        // Later sibling combinators are unaffected by flattening a group between them
++        assert!(implicated("rect ~ path { fill: red }", "svg(rect,g.a(path))").is_empty());
++        // `:has()` relies on the subtree of the matched element
++        assert_eq!(
++            implicated(
++                ".a:has(> path) { fill: red }",
++                "svg(g.a(g.x(path)),g.b(path))"
++            ),
++            vec!["g.a", "g.x"]
++        );
++        // Selectors that can't be analysed precisely protect their surroundings
++        assert_eq!(
++            implicated(":is(.a > path) { fill: red }", "svg(g.a(path),g.b(circle))"),
++            vec!["g.a"]
++        );
++        // Non-structural selectors don't implicate anything
++        assert!(implicated(".a { fill: red } path { fill: blue }", "svg(g.a(path))").is_empty());
++        // Media queries are considered
++        assert_eq!(
++            implicated(
++                "@media screen { .a > path { fill: red } }",
++                "svg(g.a(path),g.b(path))"
++            ),
++            vec!["g.a"]
++        );
++    }
++}
+diff --git a/crates/oxvg_optimiser/src/jobs/collapse_groups.rs b/crates/oxvg_optimiser/src/jobs/collapse_groups.rs
+index 0932c08..cd0635a 100644
+--- a/crates/oxvg_optimiser/src/jobs/collapse_groups.rs
++++ b/crates/oxvg_optimiser/src/jobs/collapse_groups.rs
+@@ -4,6 +4,7 @@ use lightningcss::{properties::PropertyId, vendor_prefix::VendorPrefix};
+ use oxvg_ast::{
+     element::Element,
+     get_attribute, has_attribute, is_element,
++    structural::StructuralDependencies,
+     visitor::{Context, PrepareOutcome, Visitor},
+ };
+ use oxvg_collections::{
+@@ -45,15 +46,31 @@ impl<'input, 'arena> Visitor<'input, 'arena> for CollapseGroups {
+ 
+     fn prepare(
+         &self,
+-        _document: &Element<'input, 'arena>,
+-        _context: &mut Context<'input, 'arena, '_>,
++        document: &Element<'input, 'arena>,
++        context: &mut Context<'input, 'arena, '_>,
+     ) -> Result<PrepareOutcome, Self::Error> {
+-        Ok(if self.0 {
+-            PrepareOutcome::none
+-        } else {
+-            PrepareOutcome::skip
+-        })
++        if !self.0 {
++            return Ok(PrepareOutcome::skip);
++        }
++        // Structural matches must be determined before any group is flattened, as flattening
++        // removes the anchors that selectors depend on.
++        context.query_has_stylesheet(document);
++        let structural_dependencies =
++            StructuralDependencies::new(document, &context.query_has_stylesheet_result);
++        State {
++            structural_dependencies,
++        }
++        .start_with_context(document, context)?;
++        Ok(PrepareOutcome::skip)
+     }
++}
++
++struct State<'input, 'arena> {
++    structural_dependencies: StructuralDependencies<'input, 'arena>,
++}
++
++impl<'input, 'arena> Visitor<'input, 'arena> for State<'input, 'arena> {
++    type Error = JobsError<'input>;
+ 
+     fn exit_element(
+         &self,
+@@ -70,6 +87,10 @@ impl<'input, 'arena> Visitor<'input, 'arena> for CollapseGroups {
+         if !is_element!(element, G) || !element.has_child_elements() {
+             return Ok(());
+         }
++        if self.structural_dependencies.is_flatten_implicated(element) {
++            log::debug!("collapse_groups: not collapsing: implicated by structural selector");
++            return Ok(());
++        }
+ 
+         move_attributes_to_child(element);
+         flatten_when_all_attributes_moved(element);
+@@ -493,5 +514,31 @@ fn collapse_groups() -> anyhow::Result<()> {
+         )
+     )?);
+ 
++    insta::assert_snapshot!(test_config(
++        r#"{ "collapseGroups": true }"#,
++        Some(
++            r#"<svg xmlns="http://www.w3.org/2000/svg">
++    <!-- Should preserve groups only where implicated by structural selectors -->
++    <style>
++        .a > path { fill: red }
++        rect + g { stroke: red }
++    </style>
++    <g class="a">
++        <path d="..."/>
++    </g>
++    <g class="b">
++        <path d="..."/>
++    </g>
++    <rect/>
++    <g fill="red">
++        <path d="..."/>
++    </g>
++    <g fill="red">
++        <path d="..."/>
++    </g>
++</svg>"#
++        )
++    )?);
++
+     Ok(())
+ }
+diff --git a/crates/oxvg_optimiser/src/jobs/snapshots/oxvg_optimiser__jobs__collapse_groups__collapse_groups-15.snap b/crates/oxvg_optimiser/src/jobs/snapshots/oxvg_optimiser__jobs__collapse_groups__collapse_groups-15.snap
+new file mode 100644
+index 0000000..f00b7c9
+--- /dev/null
++++ b/crates/oxvg_optimiser/src/jobs/snapshots/oxvg_optimiser__jobs__collapse_groups__collapse_groups-15.snap
+@@ -0,0 +1,19 @@
++---
++source: crates/oxvg_optimiser/src/jobs/collapse_groups.rs
++expression: "test_config(r#\"{ \"collapseGroups\": true }\"#,\nSome(r#\"<svg xmlns=\"http://www.w3.org/2000/svg\">\n    <!-- Should preserve groups only where implicated by structural selectors -->\n    <style>\n        .a > path { fill: red }\n        rect + g { stroke: red }\n    </style>\n    <g class=\"a\">\n        <path d=\"...\"/>\n    </g>\n    <g class=\"b\">\n        <path d=\"...\"/>\n    </g>\n    <rect/>\n    <g fill=\"red\">\n        <path d=\"...\"/>\n    </g>\n    <g fill=\"red\">\n        <path d=\"...\"/>\n    </g>\n</svg>\"#))?"
++---
++<svg xmlns="http://www.w3.org/2000/svg">
++    <!-- Should preserve groups only where implicated by structural selectors -->
++    <style>
++        .a>path{fill:red}rect+g{stroke:red}
++    </style>
++    <g class="a">
++        <path d=""/>
++    </g>
++    <path d="" class="b"/>
++    <rect/>
++    <g fill="red">
++        <path d=""/>
++    </g>
++    <path d="" fill="red"/>
++</svg>

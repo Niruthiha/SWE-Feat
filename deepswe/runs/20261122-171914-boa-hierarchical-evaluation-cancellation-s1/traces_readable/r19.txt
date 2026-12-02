@@ -1,0 +1,230 @@
+ASSISTANT: No details again. I've gone over the behaviour, robustness, performance, history and docs. One thing I haven't looked at is whether the repo expects **user-facing documentation or an example** for a new host-facing feature. Boa has `docs/` and `examples/` directories, and a maintainer would likely ask how a host is supposed to use this. Checking what's there and how features are usually documented: 
+
+TOOL CALL [Bash]: {"command": "ls docs examples examples/src/bin 2>/dev/null | head -60; head -30 CHANGELOG.md"} 
+
+TOOL RESULT: docs:
+boa_object.md
+bytecompiler.md
+debugging.md
+img
+native_object.md
+profiling.md
+shapes.md
+string.md
+vm.md
+
+examples:
+Cargo.toml
+README.md
+scripts
+src
+
+examples/src/bin:
+classes.rs
+closures.rs
+commuter_visitor.rs
+derive.rs
+host_defined.rs
+jsarray.rs
+jsarraybuffer.rs
+jsasyncgenerator.rs
+jsdate.rs
+jsgeneratorfunction.rs
+jsmap.rs
+jspromise.rs
+jsregexp.rs
+jsset.rs
+jstypedarray.rs
+jsweakmap.rs
+jsweakset.rs
+loadfile.rs
+loadstring.rs
+module_fetch_async.rs
+modulehandler.rs
+modules.rs
+properties.rs
+runtime_limits.rs
+smol_event_loop.rs
+symbol_visitor.rs
+synthetic.rs
+tokio_event_loop.rs
+try_into_js_derive.rs
+# CHANGELOG
+
+## [v0.21.0 (2025-10-21)](https://github.com/boa-dev/boa/compare/v0.20...v0.21)
+
+### Feature Enhancements
+
+- Build out Temporal's `ZonedDateTime` and `Now` by @nekevss in https://github.com/boa-dev/boa/pull/4068
+- Add valueOf methods to the Temporal builtins by @nekevss in https://github.com/boa-dev/boa/pull/4079
+- Add more `ZonedDateTime` method implementations by @nekevss in https://github.com/boa-dev/boa/pull/4095
+- Cleanup CLI to use eyre + refactor patterns by @jedel1043 in https://github.com/boa-dev/boa/pull/4108
+- Move methods of `JsString` to `JsStr` by @jedel1043 in https://github.com/boa-dev/boa/pull/4106
+- Implement `Error.isError` by @jedel1043 in https://github.com/boa-dev/boa/pull/4114
+- Improve implementation of example `JobQueue`s by @jedel1043 in https://github.com/boa-dev/boa/pull/4111
+- Implement `PlainDate` string methods by @nekevss in https://git... [1821 more chars] 
+
+TOOL CALL [Bash]: {"command": "cat examples/src/bin/runtime_limits.rs | head -50; grep -n \"\\[\\[bin\\]\\]\\|autobins\\|\\[dependencies\\]\" -A3 examples/Cargo.toml | head; cat examples/README.md | head -30"} 
+
+TOOL RESULT: use boa_engine::{Context, JsValue, Source};
+
+fn main() {
+    // Create the JavaScript context.
+    let mut context = Context::default();
+
+    // -----------------------------------------
+    //  Loop Iteration Limit
+    // -----------------------------------------
+
+    // Set the context's runtime limit on loops to 10 iterations.
+    context.runtime_limits_mut().set_loop_iteration_limit(10);
+
+    // The code below iterates 5 times, so no error is thrown.
+    let result = context.eval(Source::from_bytes(
+        r"
+            for (let i = 0; i < 5; ++i) { }
+        ",
+    ));
+    assert!(result.is_ok());
+
+    // Here we exceed the limit by 1 iteration and a `RuntimeLimit` error is thrown.
+    //
+    // This error cannot be caught in JavaScript, it can only be caught in Rust code.
+    let result = context.eval(Source::from_bytes(
+        r"
+            try {
+                for (let i = 0; i < 12; ++i) { }
+            } catch (e) {
+
+            }
+        ",
+    ));
+    assert!(result.is_err());
+
+    // Preventing an infinite loop
+    let result = context.eval(Source::from_bytes(
+        r"
+            while (true) { }
+        ",
+    ));
+    assert!(result.is_err());
+
+    // The limit applies to all types of loops.
+    let result = context.eval(Source::from_bytes(
+        r"
+            for (let e of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) { }
+        ",
+    ));
+    assert!(result.is_err());
+12:[dependencies]
+13-boa_engine = { workspace = true, features = ["annex-b", "float16", "x... [497 more chars] 
+
+TOOL CALL [Write]: {"file_path": "/app/examples/src/bin/evaluation_cancellation.rs", "content": "// This example shows how a host can cancel evaluations (scripts, modules and queued jobs)\n// with `EvaluationHandle`s, without discarding the `Context`.\n\nuse std::{cell::Cell, rc::Rc};\n\nuse boa_engine::{\n    Context, EvaluationHandle, JsValue, Module, NativeFunction, Source,\n    builtins::promise::PromiseState, job::NativeJob, js_string, property::Attribute,\n};\n\nfn main() {\n    let mut context = Context::default();\n\n    // -----------------------------------------\n    //  Cancelling a running script\n    // -----------------------------------------\n\n    // Every evaluation can run under an evaluation handle, which can be cancelled at any time.\n    let handle = context.new_evaluation_handle();\n\n    // A host function that cancels the evaluation once it has been called 100 times, e.g. to\n    // implement a watchdog. Handles can be captured by native functions and jobs.\n    let watchdog = NativeFunction::from_copy_closure_with_captures(\n        |_, _, (handle, calls): &(EvaluationHandle, Rc<Cell<u32>>), _| {\n            calls.set(calls.get() + 1);\n            if calls.get() == 100 {\n                handle.cancel_with_reason(js_string!(\"too many calls\"));\n            }\n            Ok(JsValue::undefined())\n        },\n        (handle.clone(), Rc::default()),\n    );\n    context\n        .register_global_builtin_callable(js_string!(\"watchdog\"), 0, watchdog)\n        .expect(\"the watchdog shouldn't exist yet\");\n\n    // The cancellation stops the script right away, even inside an infinite loop. JavaScript\n    // code cannot catch it, and the error returned to the host is the cancellation reason.\n    let result = context.eval_with_evaluation(\n        Source::from_bytes(\"try { while (true) { watchdog(); } } catch (e) { 'unreachable' }\"),\n        &handle,\n    );\n    let error = result.expect_err(\"the evaluation was cancelled\");\n    assert_eq!(\n        error.as_opaque(),\n        Some(&JsValue::from(js_string!(\"too many calls\")))\n    );\n\n    // Starting a new evaluation with a cancelled handle fails before running any code.\n    assert!(\n        context\n            .eval_with_evaluation(Source::from_bytes(\"1 + 1\"), &handle)\n            .is_err()\n    );\n\n    // The context itself is still usable.\n    let result = context.eval(Source::from_bytes(\"1 + 1\")).unwrap();\n    assert_eq!(result, JsValue::from(2));\n\n    // -----------------------------------------\n    //  Parent and child handles\n    // -----------------------------------------\n\n    let parent = context.new_evaluation_handle();\n    let child = context.new_child_evaluation_handle(&parent);\n\n    // Cancelling a child doesn't cancel its parent...\n    assert!(child.cancel_with_reason(js_string!(\"child reason\")));\n    assert!(!parent.is_cancelled());\n\n    // ...but cancelling a parent cancels all its descendants. The first cancellation of a\n    // h... [2814 more chars] 
+
+TOOL RESULT: File created successfully at: /app/examples/src/bin/evaluation_cancellation.rs (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'E'\np='examples/src/bin/evaluation_cancellation.rs'\ns=open(p).read()\ndef rep(a,b):\n    global s\n    assert s.count(a)==1, a[:60]; s=s.replace(a,b)\nrep('''use std::{cell::Cell, rc::Rc};\n\nuse boa_engine::{\n    Context, EvaluationHandle, JsValue, Module, NativeFunction, Source,\n    builtins::promise::PromiseState, job::NativeJob, js_string, property::Attribute,\n};''','''use boa_engine::{\n    Context, EvaluationHandle, JsValue, Module, NativeFunction, Source,\n    builtins::promise::PromiseState,\n    gc::{Gc, GcRefCell},\n    job::PromiseJob,\n    js_string,\n};''')\nrep('''        |_, _, (handle, calls): &(EvaluationHandle, Rc<Cell<u32>>), _| {\n            calls.set(calls.get() + 1);\n            if calls.get() == 100 {\n                handle.cancel_with_reason(js_string!(\"too many calls\"));\n            }\n            Ok(JsValue::undefined())\n        },\n        (handle.clone(), Rc::default()),''','''        |_, _, (handle, calls): &(EvaluationHandle, Gc<GcRefCell<u32>>), _| {\n            *calls.borrow_mut() += 1;\n            if *calls.borrow() == 100 {\n                handle.cancel_with_reason(js_string!(\"too many calls\"));\n            }\n            Ok(JsValue::undefined())\n        },\n        (handle.clone(), Gc::new(GcRefCell::new(0))),''')\nrep('''            NativeJob::new(|_| unreachable!(\"the job was cancelled\")).into_promise_job(),''','''            PromiseJob::new(|_| unreachable!(\"the job was cancelled\")).into(),''')\nrep('''    let _ = Attribute::all();\n}''','''}''')\nopen(p,'w').write(s)\nE\ntimeout 900 cargo build --offline -p boa_examples --bin evaluation_cancellation 2>&1 | grep -E \"^(error|warning)|Finished\" -A6 | head -30", "timeout": 1000000} 
+
+TOOL RESULT: error: failed to download `async-channel v2.5.0`
+
+Caused by:
+  attempting to make an HTTP request, but --offline was specified 
+
+TOOL CALL [Bash]: {"command": "mkdir -p /tmp/exrun/src && cd /tmp/exrun && printf '[package]\\nname = \"exrun\"\\nversion = \"0.1.0\"\\nedition = \"2024\"\\n\\n[dependencies]\\nboa_engine = { path = \"/app/core/engine\", features = [\"annex-b\", \"float16\", \"xsum\", \"temporal\"] }\\n\\n[workspace]\\n' > Cargo.toml && cp /app/Cargo.lock . && cp /app/examples/src/bin/evaluation_cancellation.rs src/main.rs && CARGO_TARGET_DIR=/app/target timeout 900 cargo run --offline 2>&1 | grep -E \"^(error|warning)|panicked|Finished|Running\" -A6 | head -30; echo \"exit: ${PIPESTATUS[0]}\"; CARGO_TARGET_DIR=/app/target timeout 900 cargo clippy --offline 2>&1 | grep -E \"^(error|warning)\" -A6 | head -20", "timeout": 1000000} 
+
+TOOL RESULT:     Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.12s
+     Running `/app/target/debug/exrun`
+exit: 0
+Shell cwd was reset to /app 
+
+TOOL CALL [Bash]: {"command": "grep -n \"^\\[lints\\]\" -A2 examples/Cargo.toml; sed -n '/^\\[workspace.lints.rust\\]/,/^\\[workspace.metadata/p' Cargo.toml | head -60"} 
+
+TOOL RESULT: [workspace.lints.rust]
+# rustc lint groups https://doc.rust-lang.org/rustc/lints/groups.html
+warnings = "warn"
+future_incompatible = { level = "warn", priority = -1 }
+let_underscore = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_compatibility = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+rust_2021_compatibility = { level = "warn", priority = -1 }
+unused = { level = "warn", priority = -1 }
+
+# rustc allowed-by-default lints https://doc.rust-lang.org/rustc/lints/listing/allowed-by-default.html
+missing_docs = "warn"
+macro_use_extern_crate = "warn"
+meta_variable_misuse = "warn"
+missing_abi = "warn"
+missing_copy_implementations = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents = "warn"
+noop_method_call = "warn"
+single_use_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_crate_dependencies = "warn"
+unused_import_braces = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+variant_size_differences = "warn"
+
+[workspace.lints.rustdoc]
+# rustdoc lints https://doc.rust-lang.org/rustdoc/lints.html
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+missing_crate_level_docs = "warn"
+private_doc_tests = "warn"
+invalid_codeblock_attributes = "warn"
+invalid_rust_codeblocks = "warn"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+# clippy allowed by default
+dbg_macro = "warn"
+... [408 more chars] 
+
+ASSISTANT: The examples crate doesn't opt into the workspace lints (no `[lints]` table), so default clippy is what CI applies to it. To be tidy anyway, a pedantic pass: 
+
+TOOL CALL [Bash]: {"command": "cd /tmp/exrun && touch src/main.rs && CARGO_TARGET_DIR=/app/target timeout 900 cargo clippy --offline -- -W clippy::pedantic 2>&1 | grep -E \"^(error|warning)\" -A6 | head -20; cd /app && rustfmt --edition 2024 --check examples/src/bin/evaluation_cancellation.rs && echo fmt-ok", "timeout": 1000000} 
+
+TOOL RESULT: fmt-ok 
+
+ASSISTANT: Pedantic clippy and rustfmt are clean too. Committing the example as a separate commit on top of the feature: 
+
+TOOL CALL [Bash]: {"command": "git add examples/src/bin/evaluation_cancellation.rs && git commit -q -m \"Add an example of evaluation cancellation\n\nShows how a host can stop a runaway script with a watchdog, use parent\nand child handles, and cancel queued jobs and module evaluations without\ndiscarding the context.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\" && git log --oneline main..HEAD && git status --short; rm -rf /tmp/exrun"} 
+
+TOOL RESULT: e85a5c76 Add an example of evaluation cancellation
+4ccefcdd Add evaluation cancellation with parent/child handles
+d6be7188 Propagate uncatchable errors of async modules instead of panicking
+83ade414 Fix panic when a module throws after its async dependency settles 
+
+ASSISTANT: I added a usage example for hosts (commit `e85a5c76`). That was the gap left once behaviour, robustness, performance, history and docs were all covered. Nothing else on the branch changed.
+
+**The example** is `examples/src/bin/evaluation_cancellation.rs`, in the same style as the existing `runtime_limits.rs` example: every step is checked with an assertion. It shows a host:
+- **Stopping a runaway script:** a watchdog native function cancels the handle and breaks out of `while (true)`. JavaScript `try`/`catch` can't swallow the cancellation, and the error the host gets back is the reason it gave.
+- **Reusing the `Context`:** a cancelled handle refuses to start new evaluations, while the `Context` itself keeps working.
+- **Using parent and child handles:** cancelling a parent cancels its children, cancelling a child doesn't touch the parent, the first reason wins, and the default reason is an `AbortError`.
+- **Cancelling queued jobs:** both native jobs and promise callbacks are skipped once their handle is cancelled.
+- **Cancelling a module:** cancelling between load and evaluate rejects the module's promise with the reason, and the module body never runs.
+
+**How I checked it:** the examples crate depends on packages (`async-channel`) that can't be downloaded here, so I couldn't build it in place. Instead I compiled and ran the file unchanged as its own program, against the same `boa_engine` with the examples crate's features. It ran to the end with all assertions passing. Clippy, including its strict pedantic checks, and rustfmt are clean on it.
+
+**The branch** now has four commits on top of `main`:
+
+| Commit | What it does |
+|---|---|
+| `83ade414` | Fixes a crash already in Boa: a module throwing after a dependency that uses top-level `await` |
+| `d6be7188` | Fixes a crash already in Boa: a top-level-`await` module hitting a runtime limit |
+| `4ccefcdd` | The evaluation-cancellation feature |
+| `e85a5c76` | The usage example |
+
+The old 21-commit history is still on `evaluation-cancellation-history`.
+
+The engine's test results are unchanged from last round, since the engine code didn't change: 1065 unit tests (`main`'s 1020 plus my 45), 9 integration tests and 184 doc tests pass. The only failures are two that the stand-ins for the test-only dependencies (which can't be downloaded here) break on `main` too.
+
+If something is still wrong, the failing test name or output, or the requirement you think isn't met, would let me fix it directly. 
+
+== RESULT: cost_usd=31.66860279999997 turns=9 subtype=success
+

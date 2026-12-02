@@ -1,0 +1,757 @@
+TOOL CALL [Bash]: {"command": "git branch -a && git log --oneline -1 main 2>/dev/null; git log --oneline -1 master; grep -n \"func (d \\*DB) commitWrite\\|func (d \\*DB) Apply\\|func (d \\*DB) applyInternal\\|func (d \\*DB) Close\" *.go | head; wc -l commit.go event.go"} 
+
+TOOL RESULT: * master
+1454d2bc treesteps,invariants: add blank import of errors in off.go files
+db.go:763:func (d *DB) Apply(batch *Batch, opts *WriteOptions) error {
+db.go:779:func (d *DB) ApplyNoSyncWait(batch *Batch, opts *WriteOptions) error {
+db.go:787:func (d *DB) applyInternal(batch *Batch, opts *WriteOptions, noSyncWait bool) error {
+db.go:889:func (d *DB) commitWrite(b *Batch, syncWG *sync.WaitGroup, syncErr *error) (*memTable, error) {
+db.go:1531:func (d *DB) Close() error {
+  519 commit.go
+ 1452 event.go
+ 1971 total 
+
+TOOL CALL [Bash]: {"command": "git checkout -b batch-durable-events && sed -n 740,900p db.go"} 
+
+TOOL RESULT: Switched to a new branch 'batch-durable-events'
+// that use DeleteRange). RangeKeyDelete removes all range keys within the
+// bounds, including those with or without suffixes.
+//
+// It is safe to modify the contents of the arguments after RangeKeyDelete
+// returns.
+func (d *DB) RangeKeyDelete(start, end []byte, opts *WriteOptions) error {
+	b := newBatch(d)
+	_ = b.RangeKeyDelete(start, end, opts)
+	if err := d.Apply(b, opts); err != nil {
+		return err
+	}
+	// Only release the batch on success.
+	return b.Close()
+}
+
+// Apply the operations contained in the batch to the DB. If the batch is large
+// the contents of the batch may be retained by the database. If that occurs
+// the batch contents will be cleared preventing the caller from attempting to
+// reuse them.
+//
+// It is safe to modify the contents of the arguments after Apply returns.
+//
+// Apply returns ErrInvalidBatch if the provided batch is invalid in any way.
+func (d *DB) Apply(batch *Batch, opts *WriteOptions) error {
+	return d.applyInternal(batch, opts, false)
+}
+
+// ApplyNoSyncWait must only be used when opts.Sync is true and the caller
+// does not want to wait for the WAL fsync to happen. The method will return
+// once the mutation is applied to the memtable and is visible (note that a
+// mutation is visible before the WAL sync even in the wait case, so we have
+// not weakened the durability semantics). The caller must call Batch.SyncWait
+// to wait for the WAL fsync. The caller must not Close the batch without
+// firs... [4007 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1,140p commit.go && grep -n \"func (p \\*commitPipeline)\" commit.go"} 
+
+TOOL RESULT: // Copyright 2018 The LevelDB-Go and Pebble Authors. All rights reserved. Use
+// of this source code is governed by a BSD-style license that can be found in
+// the LICENSE file.
+
+package pebble
+
+import (
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/cockroachdb/crlib/crtime"
+	"github.com/cockroachdb/pebble/batchrepr"
+	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/record"
+)
+
+// commitQueue is a lock-free fixed-size single-producer, multi-consumer
+// queue. The single producer can enqueue (push) to the head, and consumers can
+// dequeue (pop) from the tail.
+//
+// It has the added feature that it nils out unused slots to avoid unnecessary
+// retention of objects.
+type commitQueue struct {
+	// headTail packs together a 32-bit head index and a 32-bit tail index. Both
+	// are indexes into slots modulo len(slots)-1.
+	//
+	// tail = index of oldest data in queue
+	// head = index of next slot to fill
+	//
+	// Slots in the range [tail, head) are owned by consumers.  A consumer
+	// continues to own a slot outside this range until it nils the slot, at
+	// which point ownership passes to the producer.
+	//
+	// The head index is stored in the most-significant bits so that we can
+	// atomically add to it and the overflow is harmless.
+	headTail atomic.Uint64
+
+	// slots is a ring buffer of values stored in this queue. The size must be a
+	// power of 2. A slot is in use until *both* the tail index has moved beyond
+	// it and the slot value has been set to nil. Th... [3696 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 140,519p commit.go"} 
+
+TOOL RESULT: 	// the memtable the batch should be applied to. Serial execution enforced by
+	// commitPipeline.mu.
+	write func(b *Batch, wg *sync.WaitGroup, err *error) (*memTable, error)
+}
+
+// A commitPipeline manages the stages of committing a set of mutations
+// (contained in a single Batch) atomically to the DB. The steps are
+// conceptually:
+//
+//  1. Write the batch to the WAL and optionally sync the WAL
+//  2. Apply the mutations in the batch to the memtable
+//
+// These two simple steps are made complicated by the desire for high
+// performance. In the absence of concurrency, performance is limited by how
+// fast a batch can be written (and synced) to the WAL and then added to the
+// memtable, both of which are outside the purview of the commit
+// pipeline. Performance under concurrency is the primary concern of the commit
+// pipeline, though it also needs to maintain two invariants:
+//
+//  1. Batches need to be written to the WAL in sequence number order.
+//  2. Batches need to be made visible for reads in sequence number order. This
+//     invariant arises from the use of a single sequence number which
+//     indicates which mutations are visible.
+//
+// Taking these invariants into account, let's revisit the work the commit
+// pipeline needs to perform. Writing the batch to the WAL is necessarily
+// serialized as there is a single WAL object. The order of the entries in the
+// WAL defines the sequence number order. Note that writing to the WAL is
+// extremely fast, usually just a ... [14001 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -rn \"func (d \\*DB) newJobID\\|nextJobID\" --include=*.go . | grep -v _test | head; grep -n \"SyncWait\\|fsyncWait\\|commitErr\" batch.go | head -30; grep -n \"type WriteOptions\" -A 30 options.go"} 
+
+TOOL RESULT: open.go:230:	d.mu.nextJobID = 1
+db.go:368:		nextJobID JobID
+db_internals.go:14:func (d *DB) newJobIDLocked() JobID {
+db_internals.go:15:	res := d.mu.nextJobID
+db_internals.go:16:	d.mu.nextJobID++
+db_internals.go:20:func (d *DB) newJobID() JobID {
+355:	// ApplyNoSyncWait, which implies WriteOptions.Sync is true, uses the commit
+356:	// WaitGroup for publishing the seqnum and the fsyncWait WaitGroup for
+359:	// TODO(sumeer): if we find that ApplyNoSyncWait in conjunction with
+360:	// SyncWait is causing higher memory usage because of the time duration
+361:	// between when the sync is already done, and a goroutine calls SyncWait
+362:	// (followed by Batch.Close), we could separate out {fsyncWait, commitErr}
+365:	// could then be called immediately after ApplyNoSyncWait). commitStats
+368:	fsyncWait sync.WaitGroup
+372:	commitErr error
+398:	// TotalDuration is the time spent in DB.{Apply,ApplyNoSyncWait} or
+399:	// Batch.Commit, plus the time waiting in Batch.SyncWait. If there is a gap
+400:	// between calling ApplyNoSyncWait and calling SyncWait, that gap could
+1703:// SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.
+1704:func (b *Batch) SyncWait() error {
+1706:	b.fsyncWait.Wait()
+1707:	if b.commitErr != nil {
+1713:	return b.commitErr
+1717:// after Batch.Commit, DB.Apply. If DB.ApplyNoSyncWait is used, should be
+1718:// called after Batch.SyncWait.
+395:type WriteOptions struct {
+396-	// Sync is whether to sync writes through the OS buffer cache and down onto
+397-	// ... [1190 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"func \\|^type \\|^\\t[A-Z][a-zA-Z]* func\" event.go | head -150; cat db_internals.go | sed -n 1,30p"} 
+
+TOOL RESULT: 28:type TableNum = base.TableNum
+31:type TableInfo = manifest.TableInfo
+33:func tablesTotalSize(tables []TableInfo) uint64 {
+41:func formatFileNums(tables []TableInfo) string {
+53:type DataCorruptionInfo struct {
+68:func (i DataCorruptionInfo) String() string {
+73:func (i DataCorruptionInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+82:type LevelInfo struct {
+89:func (i LevelInfo) String() string {
+94:func (i LevelInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+113:type BlobFileCreateInfo struct {
+122:func (i BlobFileCreateInfo) String() string {
+127:func (i BlobFileCreateInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+133:type BlobFileDeleteInfo struct {
+140:func (i BlobFileDeleteInfo) String() string {
+145:func (i BlobFileDeleteInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+155:type BlobFileRewriteInfo struct {
+177:func (i BlobFileRewriteInfo) String() string {
+182:func (i BlobFileRewriteInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+204:type BlobFileInfo struct {
+219:func blobsTotalSize(blobs []BlobFileInfo) uint64 {
+227:func formatBlobFileNums(blobs []BlobFileInfo) string {
+243:type CompactionInfo struct {
+273:type compactionAnnotations []string
+276:func (ca compactionAnnotations) SafeFormat(w redact.SafePrinter, _ rune) {
+288:func (i CompactionInfo) String() string {
+293:func (i CompactionInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+326:type levelInfos []LevelInfo
+328:func (i levelInfos) SafeFormat(w redact.SafePrinter, _ rune) {
+339:type DiskSlowInfo = vfs.Di... [4853 more chars] 
+
+ASSISTANT: Branch `batch-durable-events` created (note: there is no `main` branch locally, only `master`, so I branched from `master`). Now reading event listener plumbing before implementing. 
+
+TOOL CALL [Bash]: {"command": "sed -n 640,760p event.go && sed -n 1015,1340p event.go"} 
+
+TOOL RESULT: // TableStatsInfo contains the info for a table stats loaded event.
+type TableStatsInfo struct {
+	// JobID is the ID of the job that finished loading the initial tables'
+	// stats.
+	JobID int
+}
+
+func (i TableStatsInfo) String() string {
+	return redact.StringWithoutMarkers(i)
+}
+
+// SafeFormat implements redact.SafeFormatter.
+func (i TableStatsInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+	w.Printf("[JOB %d] all initial table stats loaded", redact.Safe(i.JobID))
+}
+
+// TableValidatedInfo contains information on the result of a validation run
+// on an sstable.
+type TableValidatedInfo struct {
+	JobID int
+	Meta  *manifest.TableMetadata
+}
+
+func (i TableValidatedInfo) String() string {
+	return redact.StringWithoutMarkers(i)
+}
+
+// SafeFormat implements redact.SafeFormatter.
+func (i TableValidatedInfo) SafeFormat(w redact.SafePrinter, _ rune) {
+	w.Printf("[JOB %d] validated table: %s", redact.Safe(i.JobID), i.Meta)
+}
+
+// WALCreateInfo contains info about a WAL creation event.
+type WALCreateInfo struct {
+	// JobID is the ID of the job the caused the WAL to be created.
+	JobID int
+	Path  string
+	// The file number of the new WAL.
+	FileNum base.DiskFileNum
+	// The file number of a previous WAL which was recycled to create this
+	// one. Zero if recycling did not take place.
+	RecycledFileNum base.DiskFileNum
+	Err             error
+}
+
+func (i WALCreateInfo) String() string {
+	return redact.StringWithoutMarkers(i)
+}
+
+// SafeFormat implements redact.SafeFormatter.
+func (i WALCreateInfo) Safe... [10841 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"reflect\\|NumField\" event_test.go | head; grep -n \"EventListener\" options.go open.go db.go | head -20; grep -n \"LoggingEventListener\\|TeeEventListener\" -r --include=*_test.go . | head"} 
+
+TOOL RESULT: ugrep: warning: event_test.go: No such file or directory
+open.go:305:		EventListener:        walEventListenerAdaptor{l: opts.EventListener},
+open.go:870:type walEventListenerAdaptor struct {
+open.go:871:	l *EventListener
+open.go:874:func (l walEventListenerAdaptor) LogCreated(ci wal.CreateInfo) {
+options.go:602:	// EventListener provides hooks to listening to significant DB events such as
+options.go:604:	EventListener *EventListener
+options.go:1678:	if o.EventListener == nil {
+options.go:1679:		o.EventListener = &EventListener{}
+options.go:1681:	o.EventListener.EnsureDefaults(o.Logger)
+options.go:1790:			o.EventListener.DiskSlow(info)
+options.go:1794:// AddEventListener adds the provided event listener to the Options, in addition
+options.go:1796:func (o *Options) AddEventListener(l EventListener) {
+options.go:1797:	if o.EventListener != nil {
+options.go:1798:		l = TeeEventListener(l, *o.EventListener)
+options.go:1800:	o.EventListener = &l
+db.go:2418:	// This function will call EventListener.WriteStallBegin at most once.  If
+db.go:2419:	// it does call it, it will call EventListener.WriteStallEnd once before
+db.go:2433:				d.opts.EventListener.WriteStallBegin(WriteStallBeginInfo{
+db.go:2460:				d.opts.EventListener.WriteStallBegin(WriteStallBeginInfo{
+db.go:2473:			d.opts.EventListener.WriteStallEnd()
+db_test.go:1678:	tel := TeeEventListener(MakeLoggingEventListener(testutils.Logger{T: t}), el)
+event_listener_test.go:48:			lel := MakeLoggingEventListener(&memLog)
+event_listene... [646 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 340,445p event_listener_test.go; sed -n 1,80p event_listener_test.go | grep -n \"testdata\\|datadriven\""} 
+
+TOOL RESULT: // Errorf implements the Logger.Errorf interface.
+func (l redactLogger) Errorf(format string, args ...interface{}) {
+	l.logger.Errorf("%s", redact.Sprintf(format, args...).Redact())
+}
+
+// Fatalf implements the Logger.Fatalf interface.
+func (l redactLogger) Fatalf(format string, args ...interface{}) {
+	l.logger.Fatalf("%s", redact.Sprintf(format, args...).Redact())
+}
+
+func TestEventListenerRedact(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	// The vast majority of event listener fields logged are safe and do not
+	// need to be redacted. Verify that the rare, unsafe error does appear in
+	// the log redacted.
+	var log base.InMemLogger
+	l := MakeLoggingEventListener(redactLogger{logger: &log})
+	l.WALDeleted(WALDeleteInfo{
+		JobID:   5,
+		FileNum: base.DiskFileNum(20),
+		Err:     errors.Errorf("unredacted error: %s", "unredacted string"),
+	})
+	require.Equal(t, "[JOB 5] WAL delete error: unredacted error: ‹×›\n", log.String())
+}
+
+func TestEventListenerEnsureDefaultsSetsAllCallbacks(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	e := EventListener{}
+	e.EnsureDefaults(nil)
+	testAllCallbacksSetInEventListener(t, e)
+}
+
+func TestMakeLoggingEventListenerSetsAllCallbacks(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	e := MakeLoggingEventListener(nil)
+	testAllCallbacksSetInEventListener(t, e)
+}
+
+type mockLogger struct {
+	infoFunc  func(format string, args ...interface{})
+	errorFunc func(format string, args ...interface{})
+	fatalFunc func(format string, args ...interface{})
+}
+
+func (l... [1865 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"^type Metrics struct\" -A 12 metrics.go; grep -n \"WAL struct\" -B2 -A30 metrics.go | head -50; grep -n \"func (d \\*DB) Metrics\" -A 30 db.go | head -50"} 
+
+TOOL RESULT: 205:type Metrics struct {
+206-	BlockCache CacheMetrics
+207-	Compact    CompactMetrics
+208-	Ingest     IngestMetrics
+209-	Flush      FlushMetrics
+210-	Filter     FilterMetrics
+211-	Levels     AllLevelMetrics
+212-
+213-	MemTable struct {
+214-		// The number of bytes allocated by memtables and large (flushable)
+215-		// batches.
+216-		Size uint64
+217-		// The count of memtables.
+346-	Uptime time.Duration
+347-
+348:	WAL struct {
+349-		// Number of live WAL files.
+350-		Files int64
+351-		// Number of obsolete WAL files.
+352-		ObsoleteFiles int64
+353-		// Physical size of the obsolete WAL files.
+354-		ObsoletePhysicalSize uint64
+355-		// Size of the live data in the WAL files. Note that with WAL file
+356-		// recycling this is less than the actual on-disk size of the WAL files.
+357-		Size uint64
+358-		// Physical size of the WAL files on-disk. With WAL file recycling,
+359-		// this is greater than the live data in WAL files.
+360-		//
+361-		// TODO(sumeer): it seems this does not include ObsoletePhysicalSize.
+362-		// Should the comment be updated?
+363-		PhysicalSize uint64
+364-		// Number of logical bytes written to the WAL.
+365-		BytesIn uint64
+366-		// Number of bytes written to the WAL.
+367-		BytesWritten uint64
+368-		// Failover contains failover stats. Empty if failover is not enabled.
+369-		Failover wal.FailoverStats
+370-	}
+371-
+372-	// DeletePacer are metrics from the delete pacer, which manages obsolete file
+373-	// deletion. These can be relevant if free disk space is unexpl... [1423 more chars] 
+
+TOOL CALL [Bash]: {"command": "grep -n \"newCommitPipeline\\|d := &DB{\" -A3 open.go | head -20; sed -n 1531,1575p db.go; sed -n 1695,1730p batch.go; grep -n \"func (b \\*Batch) Reset\\|func (b \\*Batch) release\\|commitStats = \\|b.commitErr = nil\\|func (b \\*Batch) SeqNum\" -A3 batch.go | head -40"} 
+
+TOOL RESULT: 151:	d := &DB{
+152-		cacheHandle:         opts.Cache.NewHandle(),
+153-		dirname:             dirname,
+154-		opts:                opts,
+--
+224:	d.commit = newCommitPipeline(commitEnv{
+225-		logSeqNum:     &d.mu.versions.logSeqNum,
+226-		visibleSeqNum: &d.mu.versions.visibleSeqNum,
+227-		apply:         d.commitApply,
+func (d *DB) Close() error {
+	if err := d.closed.Load(); err != nil {
+		panic(err)
+	}
+	d.compactionSchedulers.Wait()
+	// Compactions can be asynchronously started by the CompactionScheduler
+	// calling d.Schedule. When this Unregister returns, we know that the
+	// CompactionScheduler will never again call a method on the DB. Note that
+	// this must be called without holding d.mu.
+	d.compactionScheduler.Unregister()
+	// Lock the commit pipeline for the duration of Close. This prevents a race
+	// with makeRoomForWrite. Rotating the WAL in makeRoomForWrite requires
+	// dropping d.mu several times for I/O. If Close only holds d.mu, an
+	// in-progress WAL rotation may re-acquire d.mu only once the database is
+	// closed.
+	//
+	// Additionally, locking the commit pipeline makes it more likely that
+	// (illegal) concurrent writes will observe d.closed.Load() != nil, creating
+	// more understable panics if the database is improperly used concurrently
+	// during Close.
+	d.commit.mu.Lock()
+	defer d.commit.mu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Check that the DB is not closed again. If there are two concurrent calls
+	// to DB.Close, the best-effort check at the top ... [2389 more chars] 
+
+TOOL CALL [Bash]: {"command": "sed -n 1606,1670p batch.go; sed -n 340,380p batch.go"} 
+
+TOOL RESULT: func (b *Batch) Reset() {
+	// In some configurations (WAL failover) the commit pipeline may retain
+	// b.data beyond a call to commit the batch. When this happens, b.lifecycle
+	// is nonzero (see the comment above b.lifecycle). In this case it's unsafe
+	// to mutate b.data, so we discard it. Note that Reset must not be called on
+	// a closed batch, so v > 0 implies a non-zero ref count and not
+	// batchClosedBit being set.
+	if v := b.lifecycle.Load(); v > 0 {
+		b.data = nil
+	}
+	b.reset()
+}
+
+func (b *Batch) reset() {
+	// Zero out the struct, retaining only the fields necessary for manual
+	// reuse.
+	b.batchInternal = batchInternal{
+		data:     b.data,
+		comparer: b.comparer,
+		opts:     b.opts,
+		index:    b.index,
+		db:       b.db,
+	}
+	b.applied.Store(false)
+	if b.data != nil {
+		if cap(b.data) > b.opts.maxRetainedSizeBytes {
+			// If the capacity of the buffer is larger than our maximum
+			// retention size, don't re-use it. Let it be GC-ed instead.
+			// This prevents the memory from an unusually large batch from
+			// being held on to indefinitely.
+			b.data = nil
+		} else {
+			// Otherwise, reset the buffer for re-use.
+			b.data = b.data[:batchrepr.HeaderLen]
+			clear(b.data)
+		}
+	}
+	if b.index != nil {
+		b.index.Init(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+	}
+}
+
+func (b *Batch) grow(n int) {
+	newSize := len(b.data) + n
+	if uint64(newSize) >= maxBatchSize {
+		panic(ErrBatchTooLarge)
+	}
+	if newSize > cap(b.data) {
+		newCap := 2 * cap(b.data)
+		for newCap < ... [2274 more chars] 
+
+ASSISTANT: I've mapped the commit pipeline, batch lifecycle, and listener plumbing; now writing the durability tracker (`durability.go`) and wiring it into commit, Close, metrics, and the event listener. 
+
+TOOL CALL [Write]: {"file_path": "/app/durability.go", "content": "// Copyright 2026 The LevelDB-Go and Pebble Authors. All rights reserved. Use\n// of this source code is governed by a BSD-style license that can be found in\n// the LICENSE file.\n\npackage pebble\n\nimport (\n\t\"container/heap\"\n\t\"context\"\n\t\"reflect\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"time\"\n\n\t\"github.com/cockroachdb/crlib/crtime\"\n\t\"github.com/cockroachdb/errors\"\n\t\"github.com/cockroachdb/pebble/internal/base\"\n\t\"github.com/cockroachdb/redact\"\n)\n\n// BatchDurableInfo contains the info for a BatchDurable event. The event is\n// fired exactly once for every batch committed with WriteOptions.Sync=true,\n// once the WAL sync for the batch has completed (successfully or not).\ntype BatchDurableInfo struct {\n\t// JobID is the ID assigned to this durability notification. It may be\n\t// passed to DB.WaitForJobDurability while it remains within the retention\n\t// window.\n\tJobID int\n\t// SeqNum is the sequence number of the first record in the batch.\n\tSeqNum base.SeqNum\n\t// Err is non-nil if the WAL sync failed.\n\tErr error\n\t// ApplyDuration is the wall-clock time spent applying the batch to the\n\t// memtable.\n\tApplyDuration time.Duration\n\t// SyncDuration is the wall-clock time between the batch being written to\n\t// the WAL and the WAL sync completing being observed by the committer.\n\tSyncDuration time.Duration\n\t// CorrelationID is WriteOptions.CommitCorrelationID.\n\tCorrelationID uint64\n\t// BatchSize is the encoded size of the batch in bytes.\n\tBatchSize int\n\t// KeyCount is the number of records in the batch.\n\tKeyCount uint32\n}\n\nfunc (i BatchDurableInfo) String() string {\n\treturn redact.StringWithoutMarkers(i)\n}\n\n// SafeFormat implements redact.SafeFormatter.\nfunc (i BatchDurableInfo) SafeFormat(w redact.SafePrinter, _ rune) {\n\tif i.Err != nil {\n\t\tw.Printf(\"[JOB %d] batch durability error: seqnum %d (correlation %d): %s\",\n\t\t\tredact.Safe(i.JobID), i.SeqNum, redact.Safe(i.CorrelationID), i.Err)\n\t\treturn\n\t}\n\tw.Printf(\"[JOB %d] batch durable: seqnum %d (correlation %d), %d keys, %s, apply %.3fs, sync %.3fs\",\n\t\tredact.Safe(i.JobID), i.SeqNum, redact.Safe(i.CorrelationID), redact.Safe(i.KeyCount),\n\t\tredact.Safe(humanizeBytes(i.BatchSize)), redact.Safe(i.ApplyDuration.Seconds()),\n\t\tredact.Safe(i.SyncDuration.Seconds()))\n}\n\nfunc humanizeBytes(n int) string {\n\treturn redact.Sprintf(\"%d B\", n).StripMarkers()\n}\n\n// noopBatchDurable is the default BatchDurable handler installed by\n// EventListener.EnsureDefaults. It is a named function so that we can detect\n// whether the user configured a BatchDurable handler.\nfunc noopBatchDurable(BatchDurableInfo) {}\n\n// batchDurableConfigured returns true if f is a user-provided BatchDurable\n// handler (i.e. neither nil nor the default no-op).\nfunc batchDurableConfigured(f func(BatchDurableInfo)) bool {\n\treturn f != nil && reflect.ValueOf(f).Pointer() != reflect.Valu... [14213 more chars] 
+
+TOOL RESULT: File created successfully at: /app/durability.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\np='durability.go'\ns=open(p).read()\ns=s.replace('''\tw.Printf(\"[JOB %d] batch durable: seqnum %d (correlation %d), %d keys, %s, apply %.3fs, sync %.3fs\",\n\t\tredact.Safe(i.JobID), i.SeqNum, redact.Safe(i.CorrelationID), redact.Safe(i.KeyCount),\n\t\tredact.Safe(humanizeBytes(i.BatchSize)), redact.Safe(i.ApplyDuration.Seconds()),\n\t\tredact.Safe(i.SyncDuration.Seconds()))\n}\n\nfunc humanizeBytes(n int) string {\n\treturn redact.Sprintf(\"%d B\", n).StripMarkers()\n}\n''','''\tw.Printf(\"[JOB %d] batch durable: seqnum %d (correlation %d), %d keys, %d bytes, apply %.6fs, sync %.6fs\",\n\t\tredact.Safe(i.JobID), i.SeqNum, redact.Safe(i.CorrelationID), redact.Safe(i.KeyCount),\n\t\tredact.Safe(i.BatchSize), redact.Safe(i.ApplyDuration.Seconds()),\n\t\tredact.Safe(i.SyncDuration.Seconds()))\n}\n''')\ns=s.replace('''func (d *DB) WaitForJobDurabilityContext(ctx context.Context, jobID int) error {\n\tif d.durability.disabled {\n\t\treturn nil\n\t}\n\t// Job IDs are only handed out once the job's WAL sync has completed, so the\n\t// outcome of any known job is available without blocking.\n\terr := d.durability.jobResult(JobID(jobID))\n\tif err == nil {\n\t\treturn nil\n\t}\n\tif errors.Is(err, errDurableJobUnknown) || errors.Is(err, errDurableJobExpired) {\n\t\treturn err\n\t}\n\t// A WAL sync error for the job.\n\treturn err\n}''','''func (d *DB) WaitForJobDurabilityContext(ctx context.Context, jobID int) error {\n\tif d.durability.disabled {\n\t\treturn nil\n\t}\n\t// Job IDs are only handed out once the job's WAL sync has completed, so the\n\t// outcome of any known job is available without blocking and ctx is never\n\t// consulted.\n\treturn d.durability.jobResult(JobID(jobID))\n}''')\nopen(p,'w').write(s)\nEOF"} 
+
+TOOL RESULT: (Bash completed with no output) 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\nimport re\ndef sub(p, old, new, cnt=1):\n    s=open(p).read()\n    assert s.count(old)==cnt, (p, old[:60], s.count(old))\n    s=s.replace(old,new)\n    open(p,'w').write(s)\n\nsub('batch.go','''\tcommitStats BatchCommitStats\n\n\tcommitErr error\n''','''\tcommitStats BatchCommitStats\n\n\tcommitErr error\n\n\t// durable holds the state used to fire EventListener.BatchDurable for\n\t// synced commits.\n\tdurable batchDurableState\n''')\nsub('batch.go','''func (b *Batch) SyncWait() error {\n\tnow := crtime.NowMono()\n\tb.fsyncWait.Wait()\n\tif b.commitErr != nil {\n\t\tb.db = nil // prevent batch reuse on error\n\t}\n\twaitDuration := now.Elapsed()\n''','''func (b *Batch) SyncWait() error {\n\tnow := crtime.NowMono()\n\tb.fsyncWait.Wait()\n\tif d := b.durable.pending; d != nil {\n\t\tb.durable.syncDuration = b.durable.walWritten.Elapsed()\n\t\td.notifyBatchDurable(b, b.commitErr)\n\t}\n\tif b.commitErr != nil {\n\t\tb.db = nil // prevent batch reuse on error\n\t}\n\twaitDuration := now.Elapsed()\n''')\nsub('options.go','''\tSync bool\n}\n\n// Sync specifies''','''\tSync bool\n\n\t// CommitCorrelationID is an opaque caller-provided identifier that is\n\t// passed through to EventListener.BatchDurable as\n\t// BatchDurableInfo.CorrelationID.\n\tCommitCorrelationID uint64\n}\n\n// Sync specifies''')\nsub('commit.go','''\t// Apply the batch to the memtable.\n\tif err := p.env.apply(b, mem); err != nil {''','''\tvar applyStart crtime.Mono\n\tif syncWAL {\n\t\tapplyStart = crtime.NowMono()\n\t\tb.durable.walWritten = applyStart\n\t}\n\n\t// Apply the batch to the memtable.\n\tif err := p.env.apply(b, mem); err != nil {''')\nsub('commit.go','''\t// Publish the batch sequence number.\n\tp.publish(b)\n\n\t<-p.commitQueueSem\n''','''\tif syncWAL {\n\t\tb.durable.applyDuration = applyStart.Elapsed()\n\t}\n\n\t// Publish the batch sequence number.\n\tp.publish(b)\n\n\t<-p.commitQueueSem\n\n\tif syncWAL && !noSyncWait {\n\t\t// publish waited for the WAL sync.\n\t\tb.durable.syncDuration = b.durable.walWritten.Elapsed()\n\t}\n''')\nsub('db.go','''\tif err := d.commit.Commit(batch, sync, noSyncWait); err != nil {\n\t\t// There isn't much we can do on an error here. The commit pipeline will be\n\t\t// horked at this point.\n\t\td.opts.Logger.Fatalf(\"pebble: fatal commit error: %v\", err)\n\t}''','''\tif sync {\n\t\tbatch.durable = batchDurableState{\n\t\t\tsize:          len(batch.data),\n\t\t\tcount:         batch.Count(),\n\t\t\tcorrelationID: opts.CommitCorrelationID,\n\t\t}\n\t}\n\terr := d.commit.Commit(batch, sync, noSyncWait)\n\tif sync && !batch.Empty() {\n\t\tbatch.durable.seqNum = batch.SeqNum()\n\t\tif noSyncWait && err == nil {\n\t\t\t// The WAL sync completes asynchronously; the notification is fired\n\t\t\t// from Batch.SyncWait.\n\t\t\tbatch.durable.pending = d\n\t\t} else {\n\t\t\td.notifyBatchDurable(batch, err)\n\t\t}\n\t}\n\tif err != nil {\n\t\t// There isn't much we can do on an error here. The commit pipeline... [221 more chars] 
+
+TOOL RESULT: 186:	LogData(data []byte, opts *WriteOptions) error
+206:	RangeKeySet(start, end, suffix, value []byte, opts *WriteOptions) error
+216:	RangeKeyUnset(start, end, suffix []byte, opts *WriteOptions) error
+1275:func (b *Batch) Empty() bool {
+1276-	return batchrepr.IsEmpty(b.data)
+1277-}
+1278-
+1279-// Len returns the current size of the batch in bytes.
+1280-func (b *Batch) Len() int { 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\ndef sub(p, old, new, cnt=1):\n    s=open(p).read()\n    assert s.count(old)==cnt, (p, old[:60], s.count(old))\n    s=s.replace(old,new)\n    open(p,'w').write(s)\nsub('db.go','''\tif sync {\n\t\tbatch.durable = batchDurableState{\n\t\t\tsize:          len(batch.data),\n\t\t\tcount:         batch.Count(),\n\t\t\tcorrelationID: opts.CommitCorrelationID,\n\t\t}\n\t}''','''\tif sync {\n\t\tbatch.durable = batchDurableState{\n\t\t\tsize:  len(batch.data),\n\t\t\tcount: batch.Count(),\n\t\t}\n\t\tif opts != nil {\n\t\t\tbatch.durable.correlationID = opts.CommitCorrelationID\n\t\t}\n\t}''')\nsub('durability.go','''\tif err == nil {\n\t\tif count == 0 {\n\t\t\tcount = 1\n\t\t}\n\t\tif last := seqNum + base.SeqNum(count) - 1; last > t.mu.highest {\n\t\t\tt.mu.highest = last\n\t\t}''','''\tif err == nil {\n\t\t// Syncing the WAL makes this batch and every earlier record durable. A\n\t\t// batch with no records (e.g. LogData only) does not consume seqNum, so\n\t\t// only the records before it become durable.\n\t\tif end := seqNum + base.SeqNum(count); end > 0 && end-1 > t.mu.highest {\n\t\t\tt.mu.highest = end - 1\n\t\t}''')\nEOF\ngrep -n \"^\\tclosedCh\\|^\\tcommit \\+\\*commitPipeline\" db.go"} 
+
+TOOL RESULT: 302:	commit *commitPipeline
+317:	closedCh    chan struct{} 
+
+TOOL CALL [Bash]: {"command": "sed -n 296,305p db.go; sed -n 220,235p open.go; grep -n \"DisableWAL\" open.go | head"} 
+
+TOOL RESULT: 	dirs *resolvedDirs
+
+	fileCache            *fileCacheHandle
+	newIters             tableNewIters
+	tableNewRangeKeyIter keyspanimpl.TableNewSpanIter
+
+	commit *commitPipeline
+
+	// readState provides access to the state needed for reading without needing
+	// to acquire DB.mu.
+			}
+		}
+	}()
+
+	d.commit = newCommitPipeline(commitEnv{
+		logSeqNum:     &d.mu.versions.logSeqNum,
+		visibleSeqNum: &d.mu.versions.visibleSeqNum,
+		apply:         d.commitApply,
+		write:         d.commitWrite,
+	})
+	d.mu.nextJobID = 1
+	d.mu.mem.nextSize = min(opts.MemTableSize, initialMemTableSize)
+	d.mu.compact.cond.L = &d.mu.Mutex
+	d.mu.compact.inProgress = make(map[compaction]struct{})
+	d.mu.compact.noOngoingFlushStartTime = crtime.NowMono()
+	d.mu.snapshots.snapshotList.init() 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\ndef sub(p, old, new, cnt=1):\n    s=open(p).read()\n    assert s.count(old)==cnt, (p, old[:60], s.count(old))\n    s=s.replace(old,new)\n    open(p,'w').write(s)\nsub('db.go','''\tcommit *commitPipeline\n\n''','''\tcommit *commitPipeline\n\n\t// durability tracks which sequence numbers have been made durable by synced\n\t// commits. See DB.WaitForDurability.\n\tdurability durabilityTracker\n\n''')\nsub('open.go','''\t\twrite:         d.commitWrite,\n\t})\n\td.mu.nextJobID = 1\n''','''\t\twrite:         d.commitWrite,\n\t})\n\td.durability.init(opts.DisableWAL, batchDurableConfigured(opts.EventListener.BatchDurable))\n\td.mu.nextJobID = 1\n''')\nsub('db.go','''\td.closed.Store(errors.WithStack(ErrClosed))\n\tclose(d.closedCh)\n''','''\td.closed.Store(errors.WithStack(ErrClosed))\n\tclose(d.closedCh)\n\td.durability.close(ErrClosed)\n''')\nsub('db.go','''\tmetrics.Compact.NumProblemSpans = d.problemSpans.Len()\n''','''\tmetrics.Compact.NumProblemSpans = d.problemSpans.Len()\n\tmetrics.DurableCommitCount, metrics.DurableCommitDuration = d.durability.metrics()\n''')\nsub('metrics.go','''\tUptime time.Duration\n''','''\tUptime time.Duration\n\n\t// DurableCommitCount is the number of synced commits whose WAL sync\n\t// completed successfully. Only accumulated when EventListener.BatchDurable\n\t// is configured.\n\tDurableCommitCount uint64\n\t// DurableCommitDuration is the cumulative time spent in the WAL sync phase\n\t// of the commits counted by DurableCommitCount (not the total commit\n\t// time). Only accumulated when EventListener.BatchDurable is configured.\n\tDurableCommitDuration time.Duration\n''')\n# event listener\nsub('event.go','''\t// PossibleAPIMisuse is invoked when a possible API misuse is detected.\n\tPossibleAPIMisuse func(PossibleAPIMisuseInfo)\n}''','''\t// PossibleAPIMisuse is invoked when a possible API misuse is detected.\n\tPossibleAPIMisuse func(PossibleAPIMisuseInfo)\n\n\t// BatchDurable is invoked exactly once for every batch committed with\n\t// WriteOptions.Sync=true, after the WAL sync for the batch completes,\n\t// whether or not the sync succeeded. It is invoked on the committing\n\t// goroutine (from Batch.SyncWait when DB.ApplyNoSyncWait is used) and must\n\t// not block. It is never invoked for unsynced commits or when the WAL is\n\t// disabled.\n\tBatchDurable func(BatchDurableInfo)\n}''')\nsub('event.go','''\tif l.PossibleAPIMisuse == nil {\n\t\tl.PossibleAPIMisuse = func(info PossibleAPIMisuseInfo) {}\n\t}\n}''','''\tif l.PossibleAPIMisuse == nil {\n\t\tl.PossibleAPIMisuse = func(info PossibleAPIMisuseInfo) {}\n\t}\n\tif l.BatchDurable == nil {\n\t\tl.BatchDurable = noopBatchDurable\n\t}\n}''')\nsub('event.go','''\t\tPossibleAPIMisuse: func(info PossibleAPIMisuseInfo) {\n\t\t\tlogger.Infof(\"%s\", info)\n\t\t},\n\t}\n}''','''\t\tPossibleAPIMisuse: func(info PossibleAPIMisuseInfo) {\n\t\t\tlogger.Infof(\"%s\", info)\n\t\t},\n\t\tBatchDurable: func(info BatchDurableInfo) {\n\t\t\t//... [1240 more chars] 
+
+TOOL RESULT: (Bash completed with no output) 
+
+ASSISTANT: Core wiring builds. Now writing tests (including a WAL sync failure case) and then running the package test suite. 
+
+TOOL CALL [Bash]: {"command": "grep -rln \"injected sync\\|errorfs.ErrInjected\" --include=*_test.go . | head; grep -n \"func TestDBWALSyncError\\|Fatalf\" db_test.go | head"} 
+
+TOOL RESULT: external_test.go
+error_test.go
+compaction_test.go
+ingest_test.go
+sstable/random_test.go
+wal/failover_manager_test.go
+sstable/reader_iter_test.go
+sstable/reader_test.go
+record/log_writer_test.go
+vfs/atomicfs/marker_test.go
+86:		t.Fatalf("attempts: got 0, want > 0")
+146:				t.Fatalf("%s: cloneFileSystem failed: %v", tc.dirname, err)
+152:				t.Fatalf("%s: Open failed: %v", tc.dirname, err)
+157:					t.Fatalf("%s: Get(%q) failed: %v", tc.dirname, key, err)
+160:					t.Fatalf("%s: Get(%q): got %q, want %q", tc.dirname, key, got, want)
+168:				t.Fatalf("%s: Close failed: %v", tc.dirname, err)
+252:				t.Fatalf("#%d %s: %v", i, tc, err)
+261:				t.Fatalf("#%d %s: %v", i, tc, err)
+272:				t.Fatalf("#%d %s: %v", i, tc, err)
+284:			t.Fatalf("#%d %s: bad test case: %q", i, tc, s) 
+
+TOOL CALL [Bash]: {"command": "grep -n \"^type File interface\" -A40 vfs/vfs.go | grep -n \"Sync\"; grep -n \"func (fs \\*memFS) Create\\|ReuseForWrite\\|OpenReadWrite\" vfs/vfs.go | head"} 
+
+TOOL RESULT: 16:40-	Sync() error
+18:42-	// SyncTo requests that a prefix of the file's data be synced to stable
+20:44-	// to sync from the beginning of the file. SyncTo is a no-op for
+23:47-	// SyncTo returns a fullSync return value, indicating one of two possible
+26:50-	// If fullSync is false, the first `length` bytes of the file was queued to
+30:54-	// If fullSync is true, the entirety of the file's contents were
+35:59-	SyncTo(length int64) (fullSync bool, err error)
+37:61-	// SyncData requires that all written data be persisted. File metadata is
+38:62-	// not required to be synced. Unsophisticated implementations may call Sync.
+39:63-	SyncData() error
+33:	// WriteAt() is only supported for files that were opened with FS.OpenReadWrite.
+105:	// OpenReadWrite opens the named file for reading and writing. If the file
+107:	OpenReadWrite(name string, category DiskWriteCategory, opts ...OpenOption) (File, error)
+124:	// ReuseForWrite attempts to reuse the file with oldname by renaming it to newname and opening
+129:	ReuseForWrite(oldname, newname string, category DiskWriteCategory) (File, error)
+284:func (defaultFS) OpenReadWrite(
+310:func (fs defaultFS) ReuseForWrite( 
+
+TOOL CALL [Write]: {"file_path": "/app/durability_test.go", "content": "// Copyright 2026 The LevelDB-Go and Pebble Authors. All rights reserved. Use\n// of this source code is governed by a BSD-style license that can be found in\n// the LICENSE file.\n\npackage pebble\n\nimport (\n\t\"context\"\n\t\"fmt\"\n\t\"strings\"\n\t\"sync\"\n\t\"sync/atomic\"\n\t\"testing\"\n\t\"time\"\n\n\t\"github.com/cockroachdb/errors\"\n\t\"github.com/cockroachdb/pebble/internal/base\"\n\t\"github.com/cockroachdb/pebble/vfs\"\n\t\"github.com/stretchr/testify/require\"\n)\n\ntype batchDurableRecorder struct {\n\tmu    sync.Mutex\n\tinfos []BatchDurableInfo\n}\n\nfunc (r *batchDurableRecorder) record(info BatchDurableInfo) {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\tr.infos = append(r.infos, info)\n}\n\nfunc (r *batchDurableRecorder) get() []BatchDurableInfo {\n\tr.mu.Lock()\n\tdefer r.mu.Unlock()\n\treturn append([]BatchDurableInfo(nil), r.infos...)\n}\n\nfunc openDurabilityTestDB(t *testing.T, r *batchDurableRecorder, fn func(*Options)) *DB {\n\topts := &Options{FS: vfs.NewMem(), Logger: panicLogger{}}\n\tif r != nil {\n\t\topts.EventListener = &EventListener{BatchDurable: r.record}\n\t}\n\tif fn != nil {\n\t\tfn(opts)\n\t}\n\td, err := Open(\"\", opts)\n\trequire.NoError(t, err)\n\treturn d\n}\n\nfunc TestBatchDurableEvent(t *testing.T) {\n\tvar r batchDurableRecorder\n\td := openDurabilityTestDB(t, &r, nil)\n\tdefer func() { require.NoError(t, d.Close()) }()\n\n\t// Unsynced commits never fire.\n\trequire.NoError(t, d.Set([]byte(\"a\"), []byte(\"1\"), NoSync))\n\trequire.Empty(t, r.get())\n\n\tb := d.NewBatch()\n\trequire.NoError(t, b.Set([]byte(\"b\"), []byte(\"2\"), nil))\n\trequire.NoError(t, b.Set([]byte(\"c\"), []byte(\"3\"), nil))\n\tsize := len(b.Repr())\n\trequire.NoError(t, d.Apply(b, &WriteOptions{Sync: true, CommitCorrelationID: 42}))\n\tseqNum := b.SeqNum()\n\trequire.NoError(t, b.Close())\n\n\tinfos := r.get()\n\trequire.Len(t, infos, 1)\n\tinfo := infos[0]\n\trequire.NoError(t, info.Err)\n\trequire.NotZero(t, info.JobID)\n\trequire.Equal(t, seqNum, info.SeqNum)\n\trequire.Equal(t, uint64(42), info.CorrelationID)\n\trequire.Equal(t, size, info.BatchSize)\n\trequire.Equal(t, uint32(2), info.KeyCount)\n\trequire.Positive(t, info.ApplyDuration)\n\trequire.Positive(t, info.SyncDuration)\n\trequire.Contains(t, info.String(), \"batch durable\")\n\n\t// ApplyNoSyncWait fires once, from SyncWait.\n\tb = d.NewBatch()\n\trequire.NoError(t, b.Set([]byte(\"d\"), []byte(\"4\"), nil))\n\trequire.NoError(t, d.ApplyNoSyncWait(b, Sync))\n\trequire.NoError(t, b.SyncWait())\n\trequire.Len(t, r.get(), 2)\n\trequire.Equal(t, b.SeqNum(), r.get()[1].SeqNum)\n\trequire.Positive(t, r.get()[1].SyncDuration)\n\trequire.NoError(t, b.Close())\n\n\t// Jobs are retrievable.\n\tfor _, info := range r.get() {\n\t\trequire.NoError(t, d.WaitForJobDurability(info.JobID))\n\t}\n\terr := d.WaitForJobDurability(0)\n\trequire.ErrorContains(t, err, \"unknown\")\n\terr = d.WaitForJobDurability(1 << 30)\n\trequir... [7604 more chars] 
+
+TOOL RESULT: File created successfully at: /app/durability_test.go (file state is current in your context — no need to Read it back) 
+
+TOOL CALL [Bash]: {"command": "grep -n \"type panicLogger\" -A3 *_test.go | head -5"} 
+
+TOOL RESULT: error_test.go:29:type panicLogger struct{}
+error_test.go-30-
+error_test.go-31-func (l panicLogger) Infof(format string, args ...interface{})  {}
+error_test.go-32-func (l panicLogger) Errorf(format string, args ...interface{}) {} 
+
+TOOL CALL [Bash]: {"command": "timeout 600 go test -tags invariants -race -run 'Durab|EventListener' -count=1 . 2>&1 | tail -40"} 
+
+TOOL RESULT: --- FAIL: TestEventListener (0.01s)
+    event_listener_test.go:44: 
+          testdata/event_listener:134:
+          flush
+        output didn't match expected:
+          @@ -1,14 +1,14 @@
+           sync-data: wal/000003.log
+           sync-data: wal/000003.log
+           close: wal/000003.log
+           create: wal/000004.log
+           sync: wal
+          -[JOB 2] WAL created 000004
+          -[JOB 3] flushing 1 memtable (100B) to L0
+          +[JOB 3] WAL created 000004
+          +[JOB 4] flushing 1 memtable (100B) to L0
+           create: db/000005.sst
+          -[JOB 3] flushing: sstable created 000005
+          +[JOB 4] flushing: sstable created 000005
+           sync-data: db/000005.sst
+           close: db/000005.sst
+           sync: db
+           get-disk-usage: db
+           create: db/MANIFEST-000006
+          @@ -17,8 +17,8 @@
+           create: db/marker.manifest.000002.MANIFEST-000006
+           sync: db/marker.manifest.000002.MANIFEST-000006
+           close: db/marker.manifest.000002.MANIFEST-000006
+           remove: db/marker.manifest.000001.MANIFEST-000001
+           sync: db
+          -[JOB 3] MANIFEST created 000006
+          -[JOB 3] flushed 1 memtable (100B) to L0 [000005] (688B), in 1.0s (3.0s total), output rate 688B/s
+          +[JOB 4] MANIFEST created 000006
+          +[JOB 4] flushed 1 memtable (100B) to L0 [000005] (688B), in 1.0s (3.0s total), output rate 688B/s
+           
+FAIL
+FAIL	github.com/cockroachdb/pebble	0.260s
+FAIL 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\ndef sub(p, old, new, cnt=1):\n    s=open(p).read()\n    assert s.count(old)==cnt, (p, old[:60], s.count(old))\n    s=s.replace(old,new)\n    open(p,'w').write(s)\np='durability.go'\nsub(p,'''\t// JobID is the ID assigned to this durability notification. It may be\n\t// passed to DB.WaitForJobDurability while it remains within the retention\n\t// window.\n\tJobID int''','''\t// JobID is the ID assigned to this durability notification. BatchDurable\n\t// job IDs form their own sequence starting at 1, independent of the job IDs\n\t// of other events. It may be passed to DB.WaitForJobDurability while it\n\t// remains within the retention window.\n\tJobID int''')\nsub(p,'''// record records the outcome of a synced commit covering sequence numbers\n// [seqNum, seqNum+count). If jobID is non-zero the outcome is retained for\n// WaitForJobDurability.\nfunc (t *durabilityTracker) record(\n\tjobID JobID, seqNum base.SeqNum, count uint32, syncDur time.Duration, err error,\n) {\n\tt.mu.Lock()\n\tdefer t.mu.Unlock()\n''','''// record records the outcome of a synced commit covering sequence numbers\n// [seqNum, seqNum+count). If the BatchDurable listener is configured, a job ID\n// is assigned and the outcome is retained for WaitForJobDurability; otherwise\n// the returned job ID is zero.\nfunc (t *durabilityTracker) record(\n\tseqNum base.SeqNum, count uint32, syncDur time.Duration, err error,\n) (jobID JobID) {\n\tt.mu.Lock()\n\tdefer t.mu.Unlock()\n''')\nsub(p,'''\tif jobID != 0 {\n\t\tt.recordJobLocked(jobID, err)\n\t}\n''','''\tif t.listenerConfigured {\n\t\tjobID = t.mu.maxJob + 1\n\t\tt.recordJobLocked(jobID, err)\n\t}\n''')\nsub(p,'''\t\t\tt.resolveLocked(heap.Pop(&t.mu.waiters).(*durabilityWaiter), nil)\n\t\t}\n\t\treturn\n\t}\n\tif t.mu.firstErr == nil {\n\t\tt.mu.firstErr = err\n\t}\n\tt.failAllLocked(t.mu.firstErr)\n}''','''\t\t\tt.resolveLocked(heap.Pop(&t.mu.waiters).(*durabilityWaiter), nil)\n\t\t}\n\t\treturn jobID\n\t}\n\tif t.mu.firstErr == nil {\n\t\tt.mu.firstErr = err\n\t}\n\tt.failAllLocked(t.mu.firstErr)\n\treturn jobID\n}''')\nsub(p,'''\tt.mu.jobs[jobID] = err\n\tt.mu.maxJob = max(t.mu.maxJob, jobID)''','''\tt.mu.jobs[jobID] = err\n\tt.mu.maxJob = jobID''')\nsub(p,'''\t\tmaxJob     JobID\n\t\tmaxEvicted JobID''','''\t\tmaxJob     JobID\n\t\tmaxEvicted JobID''')\nsub(p,'''\tvar jobID JobID\n\tif d.durability.listenerConfigured {\n\t\tjobID = d.newJobID()\n\t}\n\td.durability.record(jobID, s.seqNum, s.count, syncDur, err)\n''','''\tjobID := d.durability.record(s.seqNum, s.count, syncDur, err)\n''')\nsub(p,'''\tif jobID <= 0 || jobID > t.mu.maxJob {\n\t\treturn errors.Wrapf(errDurableJobUnknown, \"job %d\", errors.Safe(jobID))\n\t}\n\tif err, ok := t.mu.jobs[jobID]; ok {\n\t\treturn err\n\t}\n\tif jobID <= t.mu.maxEvicted {\n\t\treturn errors.Wrapf(errDurableJobExpired, \"job %d\", errors.Safe(jobID))\n\t}\n\treturn errors.Wrapf(errDurableJobUnknown, \"job %d\", errors.Safe(jobID))''','''\tif jobID <= 0 || j... [438 more chars] 
+
+TOOL RESULT: 180:		// maxJob is the highest job ID recorded; maxEvicted is the highest job
+183:		maxEvicted JobID
+247:	if old := t.mu.jobOrder[t.mu.jobNext]; old != 0 {
+249:		t.mu.maxEvicted = max(t.mu.maxEvicted, old)
+251:	t.mu.jobOrder[t.mu.jobNext] = jobID
+[This command modified 1 file you've previously read: durability.go. Call Read before editing.] 
+
+TOOL CALL [Read]: {"file_path": "/app/durability.go", "offset": 150, "limit": 110} 
+
+TOOL RESULT: 150		// disabled is set when the WAL is disabled, in which case all waits succeed
+151		// immediately.
+152		disabled bool
+153		// listenerConfigured is set when the user configured
+154		// EventListener.BatchDurable.
+155		listenerConfigured bool
+156	
+157		pendingWaiters atomic.Int64
+158	
+159		mu struct {
+160			sync.Mutex
+161			highest  base.SeqNum
+162			firstErr error
+163			closeErr error
+164			waiters  durabilityWaiterHeap
+165			// notifySubs is the number of outstanding DurabilityNotify waiters.
+166			notifySubs int
+167	
+168			totalDurable   uint64
+169			totalFailed    uint64
+170			cumulativeSync time.Duration
+171			maxSync        time.Duration
+172			// Accumulated only when listenerConfigured.
+173			metricCount    uint64
+174			metricDuration time.Duration
+175	
+176			// jobs holds the outcome of the most recent durable jobs.
+177			jobs     map[JobID]error
+178			jobOrder [durableJobRetention]JobID
+179			jobNext  int
+180			// maxJob is the highest job ID recorded; maxEvicted is the highest job
+181			// ID evicted from the retention window.
+182			maxJob     JobID
+183			maxEvicted JobID
+184		}
+185	}
+186	
+187	func (t *durabilityTracker) init(disableWAL, listenerConfigured bool) {
+188		t.disabled = disableWAL
+189		t.listenerConfigured = listenerConfigured
+190		t.mu.jobs = make(map[JobID]error)
+191	}
+192	
+193	// errLocked returns the error to report for a sequence number that is not yet
+194	// durable, or nil if waiting should continue.
+195	func (t *durabilityTracker) errLocked() ... [2120 more chars] 
+
+TOOL CALL [Bash]: {"command": "python3 - <<'EOF'\ndef sub(p, old, new, cnt=1):\n    s=open(p).read()\n    assert s.count(old)==cnt, (p, old[:60], s.count(old))\n    s=s.replace(old,new)\n    open(p,'w').write(s)\np='durability.go'\nsub(p,'''\t\t// jobs holds the outcome of the most recent durable jobs.\n\t\tjobs     map[JobID]error\n\t\tjobOrder [durableJobRetention]JobID\n\t\tjobNext  int\n\t\t// maxJob is the highest job ID recorded; maxEvicted is the highest job\n\t\t// ID evicted from the retention window.\n\t\tmaxJob     JobID\n\t\tmaxEvicted JobID\n\t}''','''\t\t// maxJob is the most recently assigned BatchDurable job ID. Job IDs are\n\t\t// assigned densely starting at 1.\n\t\tmaxJob JobID\n\t\t// jobErrs holds the outcome of the most recent durableJobRetention jobs,\n\t\t// indexed by job ID modulo durableJobRetention.\n\t\tjobErrs [durableJobRetention]error\n\t}''')\nsub(p,'''\tt.listenerConfigured = listenerConfigured\n\tt.mu.jobs = make(map[JobID]error)\n}''','''\tt.listenerConfigured = listenerConfigured\n}''')\nsub(p,'''\t\tjobID = t.mu.maxJob + 1\n\t\tt.recordJobLocked(jobID, err)\n\t}''','''\t\tt.mu.maxJob++\n\t\tjobID = t.mu.maxJob\n\t\tt.mu.jobErrs[jobID%durableJobRetention] = err\n\t}''')\nsub(p,'''func (t *durabilityTracker) recordJobLocked(jobID JobID, err error) {\n\tif old := t.mu.jobOrder[t.mu.jobNext]; old != 0 {\n\t\tdelete(t.mu.jobs, old)\n\t\tt.mu.maxEvicted = max(t.mu.maxEvicted, old)\n\t}\n\tt.mu.jobOrder[t.mu.jobNext] = jobID\n\tt.mu.jobNext = (t.mu.jobNext + 1) % durableJobRetention\n\tt.mu.jobs[jobID] = err\n\tt.mu.maxJob = jobID\n}\n\n''','')\nsub(p,'''\tif err, ok := t.mu.jobs[jobID]; ok {\n\t\treturn err\n\t}\n\t// Job IDs are dense, so a job that is no longer retained has been evicted.\n\treturn errors.Wrapf(errDurableJobExpired, \"job %d\", errors.Safe(jobID))''','''\tif jobID <= t.mu.maxJob-durableJobRetention {\n\t\treturn errors.Wrapf(errDurableJobExpired, \"job %d\", errors.Safe(jobID))\n\t}\n\treturn t.mu.jobErrs[jobID%durableJobRetention]''')\nEOF\ngofmt -l . ; timeout 900 go test -tags invariants -race -run 'Durab|EventListener' -count=1 . 2>&1 | tail -40"} 
+
+TOOL RESULT: durability.go
+ok  	github.com/cockroachdb/pebble	1.272s 
+
+TOOL CALL [Bash]: {"command": "gofmt -w durability.go && go vet . && (timeout 1500 go test -tags invariants -count=1 . 2>&1 | tail -30) ; timeout 600 go test -tags invariants ./internal/lint 2>&1 | tail -30", "timeout": 600000} 
+
+TOOL RESULT: ok  	github.com/cockroachdb/pebble	37.526s
+        lint_test.go:54: cannot install "github.com/jordanlewis/gcassert/cmd/gcassert": exit status 1
+            go: downloading github.com/jordanlewis/gcassert v0.0.0-20241223220613-778fb585567f
+            github.com/jordanlewis/gcassert@v0.0.0-20241223220613-778fb585567f: Get "https://proxy.golang.org/github.com/jordanlewis/gcassert/@v/v0.0.0-20241223220613-778fb585567f.zip": Filtered
+            
+    --- FAIL: TestLint/TestStaticcheck (0.01s)
+        lint_test.go:54: cannot install "honnef.co/go/tools/cmd/staticcheck": exit status 1
+            go: downloading honnef.co/go/tools v0.6.1
+            honnef.co/go/tools@v0.6.1: Get "https://proxy.golang.org/honnef.co/go/tools/@v/v0.6.1.zip": Filtered
+            
+    --- FAIL: TestLint/TestRoachVet (0.02s)
+        lint_test.go:54: cannot install "github.com/cockroachdb/pebble/internal/devtools/roachvet": exit status 1
+            go: downloading github.com/cockroachdb/cockroach v0.0.0-20250225003441-0fd08b1c5cc1
+            go: downloading github.com/kisielk/errcheck v1.9.0
+            go: downloading golang.org/x/tools v0.31.0
+            roachvet/main.go:10:2: github.com/cockroachdb/cockroach@v0.0.0-20250225003441-0fd08b1c5cc1: Get "https://proxy.golang.org/github.com/cockroachdb/cockroach/@v/v0.0.0-20250225003441-0fd08b1c5cc1.zip": Filtered
+            roachvet/main.go:11:2: github.com/cockroachdb/cockroach@v0.0.0-20250225003441-0fd08b1c5cc1: Get "https://proxy.golang.org/github.... [1398 more chars] 
+
+TOOL CALL [Bash]: {"command": "timeout 600 go test -tags invariants ./internal/lint 2>&1 | grep -E \"^\\s+--- FAIL\" ; timeout 600 go test -tags invariants ./internal/lint 2>&1 | grep -B2 -A10 \"durab\\|event.go\\|batch.go\\|commit.go\" | head -40"} 
+
+TOOL RESULT:     --- FAIL: TestLint/TestGCAssert (0.01s)
+    --- FAIL: TestLint/TestStaticcheck (0.01s)
+    --- FAIL: TestLint/TestRoachVet (0.01s)
+    --- FAIL: TestLint/TestCrlfmt (0.01s) 
+
+ASSISTANT: Lint failures are only tool-install failures (no network access to the Go proxy), not code findings. Running vet across all packages and a quick check of a few dependent packages: 
+
+TOOL CALL [Bash]: {"command": "go vet -tags invariants ./... 2>&1 | tail -5; timeout 900 go test -tags invariants -count=1 ./tool/... ./wal/... ./record/... 2>&1 | tail -8", "timeout": 900000} 
+
+TOOL RESULT: ok  	github.com/cockroachdb/pebble/tool	0.212s
+ok  	github.com/cockroachdb/pebble/tool/logs	0.027s
+ok  	github.com/cockroachdb/pebble/wal	1.598s
+ok  	github.com/cockroachdb/pebble/record	3.065s 
+
+TOOL CALL [Bash]: {"command": "git diff --stat && git add -A && git commit -q -F - <<'EOF'\ndb: add BatchDurable event and durability wait APIs\n\nPreviously, EventListener covered flushes, compactions and other background\nevents, but nothing signaled when a committed batch became durable. Callers\nthat need to ack clients or propagate to replicas only after a sync write\nhits disk had no hook other than blocking in Apply.\n\nThis change adds EventListener.BatchDurable, fired exactly once per synced\ncommit after the WAL sync completes (including on sync failure). For\nApplyNoSyncWait the event fires from Batch.SyncWait. Unsynced commits and\nDisableWAL never fire it. BatchDurableInfo carries a job ID, the batch seqnum,\nthe error, measured apply and sync durations, the new\nWriteOptions.CommitCorrelationID, the encoded batch size and the key count.\nBatchDurable job IDs form their own dense sequence so that synced commits do\nnot perturb the job IDs of flushes and compactions.\n\nA durabilityTracker on every DB records the highest durable seqnum (a\nsuccessful WAL sync makes all earlier records durable), latches the first\nsync error, and backs new DB methods: WaitForDurability[Context],\nWaitForDurabilityBatch[Context], WaitForJobDurability[Context] (bounded\nretention; \"expired\" vs \"unknown\" errors), DurableState, DurabilityNotify\n(bounded, buffered channels) and DurabilityStats. Waiters are unblocked with\nan error on Close, and durability/close errors take precedence over context\ncancellation. With DisableWAL all waits succeed immediately.\n\nBatchDurable is wired through EnsureDefaults, MakeLoggingEventListener (logs\nfailures only) and TeeEventListener, which preserves the default no-op so the\nDB can detect whether a handler was configured. Metrics gains\nDurableCommitCount and DurableCommitDuration (cumulative WAL sync phase\ntime), accumulated only when BatchDurable is configured.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\ngit log --oneline -1"} 
+
+TOOL RESULT:  batch.go   |  8 ++++++++
+ commit.go  | 15 +++++++++++++++
+ db.go      | 28 +++++++++++++++++++++++++++-
+ event.go   | 27 +++++++++++++++++++++++++++
+ metrics.go |  9 +++++++++
+ open.go    |  1 +
+ options.go |  5 +++++
+ 7 files changed, 92 insertions(+), 1 deletion(-)
+2b969869 db: add BatchDurable event and durability wait APIs 
+
+TOOL CALL [Bash]: {"command": "git show --stat HEAD | tail -12; git status --short"} 
+
+TOOL RESULT:     Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+ batch.go           |   8 +
+ commit.go          |  15 ++
+ db.go              |  28 +++-
+ durability.go      | 485 +++++++++++++++++++++++++++++++++++++++++++++++++++++
+ durability_test.go | 328 ++++++++++++++++++++++++++++++++++++
+ event.go           |  27 +++
+ metrics.go         |   9 +
+ open.go            |   1 +
+ options.go         |   5 +
+ 9 files changed, 905 insertions(+), 1 deletion(-) 
+
+ASSISTANT: I added the `BatchDurable` callback and all the durability wait APIs, and committed them on a new branch, `batch-durable-events`. There is no local `main` branch, so I branched from `master` (HEAD `1454d2bc`). The root package tests pass with `-tags invariants`, and the new tests also pass under `-race`. The `./internal/lint` run failed only because it couldn't download its tools (staticcheck, crlfmt, roachvet, gcassert) without network access. Those linters never ran, so they're still unchecked.
+
+Most of the code is in the new `durability.go`, with tests in `durability_test.go`. The rest is small changes in `commit.go`, `db.go`, `batch.go`, `event.go`, `options.go`, `metrics.go` and `open.go`.
+
+**Behaviour to know about:**
+- **`ApplyNoSyncWait`:** the event fires from `Batch.SyncWait`, because that's the first point where the commit path sees the sync finish. A caller who skips `SyncWait` (already against that method's rules) gets no event. In this mode `SyncDuration` also includes any delay before the caller reaches `SyncWait`.
+- **Job IDs:** `BatchDurable` job IDs are their own sequence starting at 1, separate from flush and compaction job IDs. With the shared counter, every synced commit bumped the job numbers of flushes and compactions; that broke `testdata/event_listener` and would make production logs noisy. Because the sequence has no gaps, telling "expired" from "unknown" is exact: the last 4096 jobs are kept. The trade-off is that a `BatchDurable` job ID can equal a flush's job ID in the logs.
+- **`WaitForJobDurability` never blocks:** a job ID only reaches the caller through the callback, after the sync has finished, so the result is always already stored.
+- **What counts as durable:** each successful synced commit raises the durable mark to the last sequence number in its batch, which also covers earlier unsynced writes (one WAL sync covers everything before it). Two limits:
+  - Writes recovered when the DB reopens don't count until the next synced commit, because the stats have to start at zero.
+  - A batch with no keys (`LogData` only) doesn't use up a sequence number, so waiting on its own `SeqNum` waits for the next synced write.
+- **After a sync failure:** the first error is latched. Every pending and future wait on a sequence number that isn't yet durable returns that error, matching Pebble's existing behaviour where a WAL write failure is permanent. `applyInternal` still calls `Fatalf` on a commit error, so the event fires just before that.
+- **"Configured" detection:** `EnsureDefaults` installs a named no-op, and `TeeEventListener` keeps it when neither side sets a handler. That is how the metrics stay off when no handler is set. `MakeLoggingEventListener` sets a handler that logs failures only, so it counts as configured and turns the metrics on.
+- **Limits:** `DurabilityNotify` allows at most 16,384 outstanding subscriptions; past that the channel already holds an error. Waits with a context that is cancelled are removed from the queue, so they don't build up.
+- **Overhead:** each synced commit takes one extra mutex and two clock reads. Unsynced commits are unaffected. 
+
+== RESULT: cost_usd=1.5345988000000004 turns=32 subtype=success
+
