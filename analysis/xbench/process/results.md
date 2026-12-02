@@ -57,7 +57,7 @@ Full tables are in `tables.md`. Minimal detectable |r| at 80% power: FB .59, SWE
   - Repo-wide searches are rare (0–13%).
   - With distance, DS shifts away from single-file greps (−.45, q<.05). SWE-Pro shifts toward directory-scoped searches (+.36, q<.10; +.36 also for reference places).
   - Interpretation: far-apart changes are searched with directory-scoped queries rather than inside one file. This shows up in 2 benchmarks, through different measures.
-- **Search→read conversion** (a search hit is read in the next 3 calls) drops with places in all three: SWE-Pro −.39 (q<.10), DS −.17, FB −.08. In tertiles: .84→.67 (SWE-Pro) and .64→.40 (DS).
+- **Search→read conversion** (a search hit is read in the next 3 calls) drops with places in all three: SWE-Pro −.39 (q<.10), DS −.17, FB −.08. In tertiles: .84→.67 (SWE-Pro) and .62→.40 (DS).
   - On scattered tasks more searches are confirm/enumerate searches whose hits are not opened.
 - Refinement rate, repeats and the share of search terms taken from the prompt are null everywhere.
 
@@ -78,6 +78,9 @@ Full tables are in `tables.md`. Minimal detectable |r| at 80% power: FB .59, SWE
 - Plan precision and recall are therefore degenerate. The run-level "planning" signal is just more pre-edit narration on scattered tasks: r +.26 to +.46, ns.
 
 **7. Verification: more of it, but it covers a smaller share of what changed.**
+
+In plain terms: after editing, the agent checks its work by running a test, importing a changed module or running a small script. Each check usually aims at one file. When a change is spread over many files, the agent does somewhat more checks, but not enough to keep up, so more of the changed files are never checked directly.
+
 - The number of verification actions rises with places: SWE-Pro +.37, DS +.37 (q<.10), FB +.43 (ns). This does not survive the activity control.
 - **Coverage** = the share of changed production files that some targeted test run, probe import or program run points at. It falls with places:
   - SWE-Pro −.49 (q<.05), FB −.41, DS −.05;
