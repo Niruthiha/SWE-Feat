@@ -16,7 +16,14 @@ The existing analyses (the research questions, the qualitative coding in `analys
 
 ## Where the raw traces are
 
-Every run has its own folder: `<benchmark>/runs/<run id>/`, where `<benchmark>` is `featurebench`, `swebench-pro` or `deepswe`. The run id starts with the date and time, then the task name, then the seed (`-s1`). Some run folders are pilot runs from before the study and are not part of it. The 132 study runs are the ones listed in `runs.csv` (column `run_dir`).
+Every run has its own folder: `<benchmark>/runs/<run id>/`, where `<benchmark>` is `featurebench`, `swebench-pro` or `deepswe`. The run id starts with the date and time, then the task name, then the seed (`-s1`).
+
+**Every run folder in these three directories is a study run: 21 + 61 + 50 = 132, and nothing else.**
+- FeatureBench folders end in `-s1-goalrw` (goal-only prompt).
+- SWE-bench Pro folders end in `-s1-verb` (49) or `-s1` (12).
+- DeepSWE folders end in `-s1`. The 10 from 2026-11-21 were the pilot tasks and are part of the 50.
+
+The loose files in `deepswe/runs/` (`cell-*.log`, `pilot*`) are harness logs, not runs. `runs.csv` lists the same 132 (column `run_dir`).
 
 | File (inside the run folder) | What it is |
 |---|---|
