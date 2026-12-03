@@ -23,7 +23,7 @@ Every run has its own folder: `<benchmark>/runs/<run id>/`, where `<benchmark>` 
 - SWE-bench Pro folders end in `-s1-verb` (49) or `-s1` (12).
 - DeepSWE folders end in `-s1`. The 10 from 2026-11-21 were the pilot tasks and are part of the 50.
 
-The loose files in `deepswe/runs/` (`cell-*.log`, `pilot*`) are harness logs, not runs. `runs.csv` lists the same 132 (column `run_dir`).
+`runs.csv` lists the same 132 (column `run_dir`).
 
 | File (inside the run folder) | What it is |
 |---|---|
