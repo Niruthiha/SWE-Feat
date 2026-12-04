@@ -57,10 +57,27 @@ spot check ──> a person checks a random 10% of tests; report how often the a
    - **Include cross-cutting features on purpose:** permissions and roles, tags, search, and conflicts of interest. They touch many earlier features, which is where design should make a difference. Tag each feature as *local* or *cross-cutting*, and compare the designs on both kinds.
    - Order the features by dependency: accounts → conference settings → submission → assignment → review → decisions → ….
    - Change logs and commit messages can come later, to group and order features, or to build "old snapshot" checkpoints.
-3. **Specs.**
-   - An LLM writes the specs from HotCRP's documentation and from observed requests and responses.
-   - The **agent never sees HotCRP source.** The spec writer may read documentation, but specs must contain only visible behaviour: request, response fields, errors, permissions.
-   - A leak check flags specs that name internal functions, tables or files.
+3. **Specs: one file per feature, plus one shared file.**
+   - **The rule:** a spec may say what is visible from outside the program (address, inputs, outputs, errors, who may do what), and never where or how it is coded. Quick test: could two completely different internal designs both satisfy it?
+     - In the meeting, Christian agreed that the interface is fair to include: "the buttons need to have the same name … that's not giving the back end implementation."
+   - **Sources**, merged by a specification agent:
+     1. *Interface:* the matching part of `devel/openapi.json`: address, parameters, response fields, errors.
+     2. *Behaviour in words:* HotCRP's API documentation for that area (`devel/apidoc/*.md`).
+     3. *Examples:* two or three real request-and-response pairs recorded from the running reference.
+   - **Two layers per spec:**
+     - *Goal:* what the feature does for the user, in plain words, like the goal-only FeatureBench prompts. An LLM writes it from the API docs and the recorded examples.
+     - *Interface contract:* the exact inputs and outputs the tests check, copied from the API description.
+   - **Fixed template:**
+     - what the feature does for the user;
+     - the interface;
+     - who is allowed to use it;
+     - the errors;
+     - the examples.
+   - **Shared file** for the first step: login (bearer tokens), the error format (`{"ok": false, "message_list": [...]}`), and the roles (chair, PC, reviewer, author).
+   - **Automatic checks:**
+     - *Leak check:* no HotCRP file, function, class or table names. Match against a list harvested from the HotCRP source, which the checker may read but the agent may not.
+     - *Coverage check:* every field a test checks must appear in the spec.
+   - The **agent never sees HotCRP source**, only the specs.
 4. **Tests.**
    - Generated as request sequences: set up, act, check the response.
    - Expected answers are **recorded from the reference**, not written by hand. This removes the "is the test right?" problem: the reference defines right.
@@ -138,7 +155,17 @@ Not yet verified (needs the repo checked out):
 
 ## Revised first steps (no agent runs, no API spend)
 
-1. **Pin and run HotCRP.** Clone it at one commit and build a Docker image (PHP + MariaDB + nginx). Load the seed data, create a bearer token, and check that `/api/whoami` (or similar) answers. Snapshot the database for reset.
+1. **Pin and run HotCRP.** ✅ Done 2026-12-04; see `reference/`. The setup:
+   - HotCRP pinned at `0e62c2e` (master, 2 Dec 2026), running on PHP 8.3 with php-fpm, nginx and MariaDB 10.11 in Docker.
+   - Seeded with **HotCRP's own test database** (`test/db.json`), loaded the way its test suite does: 22 users with roles, 30 papers, 55 review assignments, plus a chair account.
+   - Bearer tokens for a chair, a PC member and an author.
+
+   Checks:
+   - `/api/whoami` returns the user and roles.
+   - `/api/papers` returns all papers for the chair and the PC member, none for an author with no papers, and "Unauthorized" with no token.
+   - A write (`/api/tags`) changes state.
+   - `reset.sh` restores the snapshot in 0.6 s, and responses are byte-identical after a reset.
+   - The OpenAPI spec lists **98 operations on 73 paths**.
 2. **List the API.** From `openapi.json`, make a table: operation, method, parameters, auth needed, read or write, area. Group the operations into user-level features (marking local vs cross-cutting) and order them by dependency.
 3. **Determinism check.** Call every read operation twice from a fresh reset, and list the fields that change (time, IDs, tokens). This produces the normalisation rules.
 4. **Pick the 10 pilot features** from the table: user-level features in one dependency chain (for example account → submission → review), including at least 2–3 cross-cutting ones (permissions, tags, search).
