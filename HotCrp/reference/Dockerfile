@@ -9,6 +9,7 @@ COPY nginx.conf /etc/nginx/sites-enabled/default
 COPY options.php /srv/hotcrp/conf/options.php
 COPY seed-options.php /srv/hotcrp/conf/seed-options.php
 COPY seed.php /srv/hotcrp/conf/seed.php
+COPY seed_users.php /srv/hotcrp/conf/seed_users.php
 COPY php.ini /usr/local/etc/php/conf.d/hotcrp.ini
 RUN mkdir -p /srv/hotcrp/filestore /srv/hotcrp/test/var \
  && chown -R www-data:www-data /srv/hotcrp/filestore /srv/hotcrp/test/var \

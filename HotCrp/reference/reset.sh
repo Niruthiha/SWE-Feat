@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Restore the seeded database (including the API tokens) before a test sequence.
+# Restore a snapshot before a test sequence: users (default; users-only state) or seed (full HotCRP test data).
 set -euo pipefail
 cd "$(dirname "$0")"
 export HOTCRP_DIR=${HOTCRP_DIR:-$HOME/features/hotcrp-ref/hotcrp}
-docker compose exec -T db mariadb -uroot -proot < state/seed.sql
+docker compose exec -T db mariadb -uroot -proot < "state/${1:-users}.sql"
