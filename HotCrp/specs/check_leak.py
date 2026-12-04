@@ -36,6 +36,8 @@ for m in re.finditer(r'^\s+`(\w+)`\s+\w', schema, re.M):
 public = set()
 pub_text = (SRC / 'devel' / 'openapi.json').read_text(encoding='utf-8')
 pub_text += ''.join(open(p, encoding='utf-8').read() for p in glob.glob(str(SRC / 'devel' / 'apidoc' / '*.md')))
+# also public: what the API itself returns to any chair (assignment actions, setting descriptions, search actions)
+pub_text += ''.join(open(p, encoding='utf-8').read() for p in glob.glob(str(HERE.parent / 'features' / 'public_api' / '*.json')))
 public |= set(re.findall(r'[A-Za-z_][A-Za-z0-9_.]*', pub_text))
 
 

@@ -87,7 +87,12 @@ for t in tests:
                     need.append(('error field', x))
     for kind, x in dict.fromkeys(need):
         n += 1
-        ok = (x in headings) if kind == 'operation' else (re.search(r'(?<![\w.\[\]])' + re.escape(x) + r'(?![\w\[])', text) is not None)
+        if kind == 'operation':
+            ok = x in headings
+        elif kind == 'search keyword':          # a keyword is usually written with its argument, e.g. `au:TEXT`
+            ok = re.search(r'(?<![\w.\[\]])' + re.escape(x), text) is not None
+        else:
+            ok = re.search(r'(?<![\w.\[\]])' + re.escape(x) + r'(?![\w\[])', text) is not None
         if not ok:
             missing.append(f'{k} ({t["id"]}): {kind} `{x}` not in SHARED.md or the specs up to {k}')
 missing = list(dict.fromkeys(missing))
