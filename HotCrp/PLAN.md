@@ -1,0 +1,143 @@
+# HotCRP rebuild experiment: plan (draft, 2026-12-04)
+
+## Goal
+
+Mini-CRP is the controlled experiment:
+- the **same system**, with the **same features** and the **same tests**;
+- built in **different designs**: the agent's own choice, modular, and information hiding (Parnas), using prompts like the SlopCodeBench pilot's;
+- each design gets the **same new features, one at a time**;
+- we compare **cost, effort and correctness** per feature.
+
+**Why HotCRP.** Mini-CRP (4 core features plus a few more) was too small:
+- every run solved everything;
+- the program fit in the agent's context, so modularity could not pay off.
+
+The system has to grow past what the agent can hold in context, which means hundreds of features.
+
+**The bottleneck is testing, not building.** Shyam started the larger rebuild but could not check by hand that each test matches its feature in all three designs. HotCRP's own tests are PHP, the rebuild is Python, and not every commit has tests.
+
+**The fix (agreed direction):**
+- Real HotCRP is the reference.
+- End-to-end tests run against both HotCRP and each rebuild, at the API level first, then the UI.
+- That fixes the interface (same API, same names). This is fine: the interface is part of the specification, and the implementation is not.
+
+## Pipeline (one pass per feature, automatic; humans only spot-check)
+
+```
+pin HotCRP ──> run it in Docker with a fixed seed dataset (the reference)
+    │
+feature list ──> one feature = one API endpoint (later: one page) of current HotCRP
+    │
+spec writer ──> for each feature: what the user/API sees, no implementation details
+    │
+test generator ──> request sequences sent to the reference; record its answers
+    │
+filters ──> keep a test only if (1) the reference gives the same answer twice from a fresh start,
+    │        (2) it fails on the rebuild *before* the feature and passes on the reference
+    │        (3) after normalising dates, IDs, tokens
+    │
+agent runs ──> 3 designs × same feature order; after each feature run the new tests + all earlier ones
+    │
+measures ──> cost, tokens, tool calls, pass rate, regressions, code size (vs the context limit), change scatter
+    │
+spot check ──> a person checks a random 10% of tests; report how often the automatic filters were right
+```
+
+### Stage notes
+
+1. **Reference.**
+   - Pin one HotCRP commit and run it with its database in Docker.
+   - Load the same seed data every time: users with roles, a conference, papers, reviews.
+   - Reset to that snapshot before every test sequence.
+   - If the clock or random tokens can be fixed (a fake clock, a seeded random), do it. Otherwise strip those fields before comparing.
+2. **Feature list.**
+   - Skip HotCRP's history for now. Its commits mix bug fixes and features, and separating them is the hardest open problem.
+   - Take the current API surface instead: endpoint by endpoint, from HotCRP's API documentation or its route table (to verify).
+   - Order the features by dependency: accounts → conference settings → submission → assignment → review → decisions → ….
+   - Change logs and commit messages can come later, to group and order features, or to build "old snapshot" checkpoints.
+3. **Specs.**
+   - An LLM writes the specs from HotCRP's documentation and from observed requests and responses.
+   - The **agent never sees HotCRP source.** The spec writer may read documentation, but specs must contain only visible behaviour: request, response fields, errors, permissions.
+   - A leak check flags specs that name internal functions, tables or files.
+4. **Tests.**
+   - Generated as request sequences: set up, act, check the response.
+   - Expected answers are **recorded from the reference**, not written by hand. This removes the "is the test right?" problem: the reference defines right.
+   - Comparison:
+     - JSON: same keys and values after normalisation;
+     - pages: labels and visible text only, not layout.
+5. **Linking a test to a feature.**
+   - A test is kept for feature *k* only if it **fails on every design's rebuild at feature k−1** and **passes on the reference**.
+   - This ties tests to features without reading history.
+   - Tests that pass before the feature exists are dropped: they test something else.
+6. **Agent runs.** Reuse the SlopCodeBench harness pattern:
+   - a fresh container per checkpoint;
+   - hidden tests outside the agent's container;
+   - isolation checks;
+   - the design prompt repeated at every checkpoint (`*_every`).
+7. **Outgrowing context.**
+   - Track code size (lines of code, and tokens) after each feature, and report the checkpoint where it passes the context limit.
+   - Optionally cap the agent's context at 100k, as in the SlopCodeBench context experiment, so the limit is reached after tens of features rather than hundreds.
+
+## Pilot (first)
+
+**Goal:** 10 features at the API level, run fully automatically.
+
+**Count:**
+- how many generated tests survive each filter;
+- how many need a human fix;
+- how many the 10% spot check flags.
+
+**Order:**
+1. Reference and tests only, with no agent runs and no API spend beyond spec and test generation. Check that the filters work.
+2. Then one design on the 10 features.
+3. Then all three.
+
+**Success criteria:**
+- at least 80% of generated tests are kept automatically, after the filters;
+- at least 90% of spot-checked tests are judged correct and on-feature;
+- runs are reproducible from a fresh start.
+
+## Risks
+
+- **Much of HotCRP is form-and-page based, not JSON API.** API-level coverage may be thin, and page tests are more brittle.
+- **Login, CSRF tokens, emails and file uploads** need handling in the test runner.
+- **Determinism:** times, IDs, random tokens, and ordering of lists.
+- **Spec leakage:** a spec that describes HotCRP's implementation would bias the designs.
+- **Cost:** hundreds of features × 3 designs × seeds. Estimate it from the pilot before committing.
+
+## Decisions (2026-12-04)
+
+| Question | Decision |
+|---|---|
+| Reuse Shyam's mini-CRP rebuild? | **No. Start fresh.** Reuse only the SlopCodeBench harness pattern (`../../SlopCodeBench`). |
+| Designs | **Three:** default (the agent's own choice), generic modular, Parnas (information hiding). Use the SlopCodeBench `c1` / `c2_modular_every` / `c3_parnas_every` wording, repeated at every feature. |
+| Can the agent see HotCRP source? | **Never.** It gets behaviour specs and the API contract only. HotCRP code stays outside its container. |
+| Context window | **Full context** (no cap). So the code must grow large before modularity can matter: track size per feature and plan for many features. |
+
+## What HotCRP provides (checked 2026-12-04 on github.com/kohler/hotcrp, master)
+
+- **A documented JSON API.**
+  - `devel/openapi.json`: a full OpenAPI spec, about 13,500 lines.
+  - `devel/apidoc/*.md`: per-area docs (account, assignments, comments, documents, events, reviews, revpref, search, session, settings, subadmin, submissions, tags, tasks, tracker, users), with endpoints such as `/paper`, `/papers`, `/reviews` and `/assign`.
+  - This gives the **feature list** (one operation = one candidate feature) and the **interface contract** for free. Specs can be written from these public docs, so no source code is needed.
+- **Authentication:** external apps use **bearer tokens**, made under Account settings → Developer. That suits a test runner.
+- **Install:** PHP ≥ 8.1, MariaDB/MySQL, nginx or Apache with php-fpm. The database is created with `lib/createdb.sh` (or `src/schema.sql`), and options live in `conf/options.php`. There is **no Docker setup**, so we build one.
+- **Its own tests:** `test/check.sh` runs `test/run.php`. There are API test files (`t_paperapi.php`, `t_reviewapi.php`, `t_userapi.php`, `t_uploadapi.php`, …), a seed `test/db.json`, and setup scripts. These could serve as:
+  - a starting seed dataset;
+  - a check that our recorded answers agree with HotCRP's own expectations.
+- **Changelog:** `NEWS.md`, for grouping and ordering features later.
+
+Not yet verified (needs the repo checked out):
+- the number of API operations;
+- which operations only work with a session cookie;
+- how deterministic the responses are.
+
+## Revised first steps (no agent runs, no API spend)
+
+1. **Pin and run HotCRP.** Clone it at one commit and build a Docker image (PHP + MariaDB + nginx). Load the seed data, create a bearer token, and check that `/api/whoami` (or similar) answers. Snapshot the database for reset.
+2. **List the API.** From `openapi.json`, make a table: operation, method, parameters, auth needed, read or write, area. Group the operations into features and order them by dependency.
+3. **Determinism check.** Call every read operation twice from a fresh reset, and list the fields that change (time, IDs, tokens). This produces the normalisation rules.
+4. **Pick the 10 pilot features** from the table: a mix of read and write, all in one area chain (for example, account → submission → review).
+5. **Test generator.** It produces request sequences per feature, records the reference's answers, and applies the filters. Measure how many tests survive and how many need a human fix.
+
+Only after step 5 works do we write the specs and start agent runs.
