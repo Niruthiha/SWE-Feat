@@ -172,3 +172,18 @@ Not yet verified (needs the repo checked out):
 5. **Test generator.** It produces request sequences per feature, records the reference's answers, and applies the filters. Measure how many tests survive and how many need a human fix.
 
 Only after step 5 works do we write the specs and start agent runs.
+
+## Decisions, round 2 (2026-12-04)
+
+- **Cross-cutting tests.** The checked request may call any operation of a feature ≤ k, if set-up uses feature k. This is verified with a **paired test**: the same checked request, with and without the feature-k set-up, must give different answers on the reference. Drop the test where it doesn't. Implemented in `tests/runner.py`.
+- **Step k sees only step-k things.** A test at step k compares only fields named in specs up to k. Its starting data contains only state that features up to k can create.
+  - Implementation: a **users-only fixture**, with no papers, conflicts, tags, reviews or decisions. Everything else is created by API set-up steps.
+  - Users need a fixture because the API has no account-creation operation.
+  - The original HotCRP test seed held 30 papers, 4 PC conflicts and 54 review assignments, and no tags or decisions. It is not used for tests.
+- **Size.** After the pilot, report code size per feature and estimate the feature count at which the program passes the context limit.
+- **Pilot order.**
+  - Checked on the reference: a PC member can submit a review without an assignment, when the chair opens reviewing and allows self-assignment. With self-assignment off it is refused, so assignments did not move earlier.
+  - Comments replace review preferences.
+  - Order: F00 → F01 → F02 → F03 → F07 → F08 → F13 → F17 → F06 → F11.
+- **Leak check.** Names that are part of the public API are excluded from the forbidden list.
+- **Status:** determinism check and test generation done; see `tests/README.md` (59 of 68 tests kept). No agent runs yet.
