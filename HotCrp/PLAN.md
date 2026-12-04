@@ -254,3 +254,4 @@ Only after step 5 works do we write the specs and start agent runs.
   - `tests2/batchNN/` holds per-batch tests and registry fragments;
   - `freeze2.py` freezes each batch (the pilot freeze is unchanged);
   - `runs/grade2.py` grades with every test up to feature k.
+- **Notes between features (user, 2026-12-04):** besides the top-level `DESIGN.md`, `CLAUDE.md`, `AGENTS.md` and `.claude/` (the SlopCodeBench list), the run script also deletes these files **at any depth**, and any **`.git`** folder, since commit messages act as notes. Virtual environments are left alone. Every removal is logged in the step's `steps.log`. Machinery version 2: `d9d49802…`.

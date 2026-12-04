@@ -6,7 +6,7 @@
 # Steps (rules in HotCrp/PLAN.md, "Agent runs: orchestrator rules" and "Catalogue features: rules"):
 #   0. verify frozen inputs (pilot freeze, machinery freeze, batch freezes up to this feature's batch);
 #      restore the workspace from the snapshot taken after step k-1 (so a re-run starts from clean code);
-#   1. delete notes files from the code folder;  2. "fails before": this feature's tests on the code as it is;
+#   1. delete notes (DESIGN.md, CLAUDE.md, AGENTS.md at any depth, .claude/, .git) from the code folder;  2. "fails before": this feature's tests on the code as it is;
 #   3. fresh agent container (empty home: no history, no memory; 100k working context), code folder mounted,
 #      SlopCodeBench prompt + SHARED.md + the new feature's spec only;
 #   4. save transcript and session, redact the account email / org / account ids (step fails if any remain);
@@ -70,11 +70,10 @@ grade () {  # grade <outfile> <last feature id> [--only F]
   python3 -c "import json,sys;json.load(open('$out'))" 2>/dev/null || { echo "[]" > "$out"; echo "grade output unreadable" >> "$out.stderr"; }
 }
 
-# 1. notes files out (same list as the SlopCodeBench reset); nested copies and .git are recorded, not removed
-for n in DESIGN.md CLAUDE.md AGENTS.md; do [ -e "$WS/$n" ] && { rm -f "$WS/$n"; log "removed $n"; }; done
-[ -e "$WS/.claude" ] && { rm -rf "$WS/.claude"; log "removed .claude/"; }
-nested=$(find "$WS" -mindepth 2 \( -name CLAUDE.md -o -name AGENTS.md -o -name DESIGN.md \) -not -path '*/.venv/*' 2>/dev/null | wc -l)
-log "nested notes files: $nested; .git present: $([ -d "$WS/.git" ] && echo yes || echo no)"
+# 1. notes out (user, 2026-12-04): DESIGN.md, CLAUDE.md, AGENTS.md at ANY depth, every .claude/ folder, and any .git
+#    history (commit messages act as notes). Virtual environments are left alone.
+while IFS= read -r p; do rm -rf "$p"; log "removed ${p#$WS/}"; done < <(
+  find "$WS" \( -path '*/.venv' -o -path '*/venv' \) -prune -o        \( -name DESIGN.md -o -name CLAUDE.md -o -name AGENTS.md -o -name .claude -o -name .git \) -print 2>/dev/null)
 
 # 2. "fails before": this feature's tests on the code as it stands (k=0: no code yet)
 if [ "$K" -gt 0 ]; then
