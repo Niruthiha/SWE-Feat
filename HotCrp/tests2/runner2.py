@@ -314,8 +314,11 @@ def construction(t):
 def run_batch(name):
     bd = HERE / name
     tests = json.load(open(bd / 'tests.json', encoding='utf-8'))
-    (bd / 'expected').mkdir(exist_ok=True)
-    for old in (bd / 'expected').glob('*.json'):
+    # a frozen batch is never rewritten: record into _check/ and compare with the frozen answers instead
+    frozen = (HC / f'FROZEN_{name}.json').exists()
+    out_dir = bd / ('_check' if frozen else 'expected')
+    out_dir.mkdir(exist_ok=True)
+    for old in out_dir.glob('*.json'):
         old.unlink()
     rows = []
     for t in tests:
@@ -363,10 +366,16 @@ def run_batch(name):
                                    " (the answer does not depend on the feature's keys or set-up)")
         row['answer'] = json.dumps(a1, ensure_ascii=False)[:400]
         if row['kept']:
-            json.dump(dict(test=t['id'], feature=t['feature'], expected=a1), open(bd / 'expected' / f"{t['id']}.json", 'w', encoding='utf-8'),
+            json.dump(dict(test=t['id'], feature=t['feature'], expected=a1), open(out_dir / f"{t['id']}.json", 'w', encoding='utf-8'),
                       indent=1, ensure_ascii=False)
         rows.append(row)
         print(f"{t['id']:9s} kept={row['kept']} det={row['deterministic']} paired={row['paired']} setup={row['setup'][:100]}", flush=True)
+    if frozen:
+        same = sum(1 for p in (bd / 'expected').glob('*.json') if (out_dir / p.name).exists()
+                   and json.load(open(p, encoding='utf-8')) == json.load(open(out_dir / p.name, encoding='utf-8')))
+        n_exp = len(list((bd / 'expected').glob('*.json')))
+        print(f'{name} is FROZEN: nothing rewritten; {same} of {n_exp} frozen answers reproduced (re-recorded in {name}/_check/)')
+        return
     with open(bd / 'results.csv', 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()

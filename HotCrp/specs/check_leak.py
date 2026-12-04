@@ -49,7 +49,7 @@ forbidden = {n: k for n, k in forbidden.items() if len(n) >= 4 and code_shaped(n
 
 hits = []
 SPECDIR = HERE / sys.argv[1] if len(sys.argv) > 1 else HERE   # e.g. batch01
-for spec in sorted(p for p in SPECDIR.glob("*.md") if p.name != "README.md"):   # README is never shown to the agent
+for spec in sorted(p for p in SPECDIR.glob("*.md") if p.name not in ("README.md", "AUDIT.md")):   # never shown to the agent
     for i, line in enumerate(spec.read_text(encoding='utf-8').splitlines(), 1):
         for w in ('HotCRP', 'PHP'):
             if re.search(r'\b' + w + r'\b', line, re.I):
@@ -59,7 +59,7 @@ for spec in sorted(p for p in SPECDIR.glob("*.md") if p.name != "README.md"):   
                 hits.append(f'{spec.name}:{i}: {tok} ({forbidden[tok]})  | {line.strip()[:120]}')
 
 report = [f'forbidden names harvested: {len(forbidden)} (after removing public API names)',
-          f'specs checked: {len([p for p in SPECDIR.glob("*.md") if p.name != "README.md"])} in {SPECDIR.name}', f'hits: {len(hits)}', ''] + hits
+          f'specs checked: {len([p for p in SPECDIR.glob("*.md") if p.name not in ("README.md", "AUDIT.md")])} in {SPECDIR.name}', f'hits: {len(hits)}', ''] + hits
 (SPECDIR / 'leak_report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
 print('\n'.join(report[:3] + hits[:40]))
 sys.exit(1 if hits else 0)
