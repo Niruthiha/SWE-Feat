@@ -187,3 +187,33 @@ Only after step 5 works do we write the specs and start agent runs.
   - Order: F00 → F01 → F02 → F03 → F07 → F08 → F13 → F17 → F06 → F11.
 - **Leak check.** Names that are part of the public API are excluded from the forbidden list.
 - **Status:** determinism check and test generation done; see `tests/README.md` (59 of 68 tests kept). No agent runs yet.
+
+## Agent runs: orchestrator rules (decided 2026-12-04; not started)
+
+**Cleared before every feature.** This is the same reset as the SlopCodeBench harness (`SlopCodeBench/harness_reset.patch.md`), reused as is:
+- the agent's conversation history and saved memory: `~/.claude` is emptied except `settings.json`, after its traces are saved;
+- notes files in the code folder: `DESIGN.md`, `CLAUDE.md`, `AGENTS.md` and `.claude/`. Notes act as documentation, which is a separate factor from the design of the code;
+- the container: a fresh one each time.
+
+**Kept:** the code from all earlier features. This is the point of the experiment: a new agent arrives at an existing codebase and has to find its way around.
+
+**What the agent receives:**
+- the specification of the **new feature only**, plus the shared file (login, error format, roles, and how to start the server and load the users fixture);
+- **not** the specs of earlier features: it has to learn the existing system from the code.
+  - Checked: SlopCodeBench did the same. Each checkpoint prompt holds only that checkpoint's spec; for example, `eve_industry` checkpoint 2 begins "You're extending the CLI…" and does not repeat part 1.
+- **The prompt:** the SlopCodeBench template. "Implement a program that 100% solves the specification. That is all you need to do." Then the first-feature or continuation line, then the spec.
+- **No design instruction** in the default condition.
+
+**Default first, the other two later.** To keep them comparable:
+1. **Freeze** the specifications and tests before the default run, and reuse exactly those files (record their hashes).
+2. **Keep everything else identical:** feature order, starting data (users fixture), model, Claude Code version and harness.
+3. **Change only the instruction:** the same prompt plus the one design sentence, at every feature, as in SlopCodeBench's `c2_modular_every` and `c3_parnas_every`.
+
+**To settle when building the orchestrator:**
+- How the rebuild is started and graded. The shared file must fix:
+  - the start command and port;
+  - the API prefix (`/api`);
+  - that bearer tokens and user IDs come from the users fixture.
+
+  Grading runs `tests/runner.py` against the rebuild's server, outside the agent's container.
+- Whether to plug this into SlopCodeBench's runner as a custom problem, or write a small runner with the same reset policy. Either way, the reset policy above must be identical.
