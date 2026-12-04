@@ -26,15 +26,15 @@ The system has to grow past what the agent can hold in context, which means hund
 ```
 pin HotCRP ──> run it in Docker with a fixed seed dataset (the reference)
     │
-feature list ──> one feature = one API endpoint (later: one page) of current HotCRP
+feature list ──> one feature = a user-level group of API operations (some deliberately cross-cutting)
     │
 spec writer ──> for each feature: what the user/API sees, no implementation details
     │
-test generator ──> request sequences sent to the reference; record its answers
+test generator ──> per feature k: set-up uses only features < k; the checked request calls feature k;
+    │               send to the reference and record its answers
     │
-filters ──> keep a test only if (1) the reference gives the same answer twice from a fresh start,
-    │        (2) it fails on the rebuild *before* the feature and passes on the reference
-    │        (3) after normalising dates, IDs, tokens
+filters ──> keep a test only if the reference gives the same answer twice from a fresh start
+    │        (after normalising dates, IDs, tokens). Fixed before any agent runs.
     │
 agent runs ──> 3 designs × same feature order; after each feature run the new tests + all earlier ones
     │
@@ -52,7 +52,9 @@ spot check ──> a person checks a random 10% of tests; report how often the a
    - If the clock or random tokens can be fixed (a fake clock, a seeded random), do it. Otherwise strip those fields before comparing.
 2. **Feature list.**
    - Skip HotCRP's history for now. Its commits mix bug fixes and features, and separating them is the hardest open problem.
-   - Take the current API surface instead: endpoint by endpoint, from HotCRP's API documentation or its route table (to verify).
+   - Take the current API surface instead, from HotCRP's API documentation (`devel/openapi.json`).
+   - **A feature is a user-level group of operations, not one operation.** A single operation is usually small and sits in one place, so design cannot matter for it. Examples: "submit and update a paper", "assign reviewers", "write and edit a review".
+   - **Include cross-cutting features on purpose:** permissions and roles, tags, search, and conflicts of interest. They touch many earlier features, which is where design should make a difference. Tag each feature as *local* or *cross-cutting*, and compare the designs on both kinds.
    - Order the features by dependency: accounts → conference settings → submission → assignment → review → decisions → ….
    - Change logs and commit messages can come later, to group and order features, or to build "old snapshot" checkpoints.
 3. **Specs.**
@@ -65,10 +67,12 @@ spot check ──> a person checks a random 10% of tests; report how often the a
    - Comparison:
      - JSON: same keys and values after normalisation;
      - pages: labels and visible text only, not layout.
-5. **Linking a test to a feature.**
-   - A test is kept for feature *k* only if it **fails on every design's rebuild at feature k−1** and **passes on the reference**.
-   - This ties tests to features without reading history.
-   - Tests that pass before the feature exists are dropped: they test something else.
+5. **Linking a test to a feature: by construction.**
+   - A test for feature *k* is built so that:
+     - **the checked request** calls an operation of feature *k*;
+     - **every set-up step** uses only operations of features 1 … *k*−1.
+   - So the link holds before any agent runs, and **the test set does not depend on what the agents built**. All three designs face exactly the same tests.
+   - **"Fails before the feature" becomes a check, not a filter.** Run afterwards: the feature-*k* tests should fail on each design's rebuild at *k*−1. A test that passes there is reported, not silently dropped, because it means an earlier feature already did part of feature *k*'s work.
 6. **Agent runs.** Reuse the SlopCodeBench harness pattern:
    - a fresh container per checkpoint;
    - hidden tests outside the agent's container;
@@ -135,9 +139,9 @@ Not yet verified (needs the repo checked out):
 ## Revised first steps (no agent runs, no API spend)
 
 1. **Pin and run HotCRP.** Clone it at one commit and build a Docker image (PHP + MariaDB + nginx). Load the seed data, create a bearer token, and check that `/api/whoami` (or similar) answers. Snapshot the database for reset.
-2. **List the API.** From `openapi.json`, make a table: operation, method, parameters, auth needed, read or write, area. Group the operations into features and order them by dependency.
+2. **List the API.** From `openapi.json`, make a table: operation, method, parameters, auth needed, read or write, area. Group the operations into user-level features (marking local vs cross-cutting) and order them by dependency.
 3. **Determinism check.** Call every read operation twice from a fresh reset, and list the fields that change (time, IDs, tokens). This produces the normalisation rules.
-4. **Pick the 10 pilot features** from the table: a mix of read and write, all in one area chain (for example, account → submission → review).
+4. **Pick the 10 pilot features** from the table: user-level features in one dependency chain (for example account → submission → review), including at least 2–3 cross-cutting ones (permissions, tags, search).
 5. **Test generator.** It produces request sequences per feature, records the reference's answers, and applies the filters. Measure how many tests survive and how many need a human fix.
 
 Only after step 5 works do we write the specs and start agent runs.
