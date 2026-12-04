@@ -1,0 +1,200 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N016 · Extra document fields (local, M)
+
+## Goal
+
+Besides the paper itself, a conference may ask authors for other files: slides, an appendix as a PDF, an artifact of any type, or a set of supplementary files. The chair adds such document fields to the submission form, authors attach files to them, and everyone who may read the paper's main document can fetch these files and list them.
+
+## Interface
+
+**Submission fields are named by their name.** A custom submission field (an `sf` entry with a numeric `id`) appears in paper objects under its **name**, exactly as written (`"Slides"`, `"Supplement"`), is set on `POST /paper` by sending that name as a key, and messages about it carry that name as `field`.
+
+### `POST /settings`
+
+New `type` values for `sf` entries (`{"id": <number>, "name": ..., "type": ...}`):
+
+| `type` | Holds |
+|---|---|
+| `pdf` | one document, which must be a PDF |
+| `slides` | one document: a PDF or a PowerPoint file (`application/vnd.openxmlformats-officedocument.presentationml.presentation`) was accepted; plain text is refused |
+| `document` | one document of any type; its file name is kept |
+| `attachments` | a list of documents; each normally has a file name (one sent without `filename` is accepted and listed without one) |
+
+### `POST /paper`
+
+**Body: JSON.** A document field is set with a document object, the same form as the main document `submission`:
+
+| Key of the document object | Meaning |
+|---|---|
+| `content` | the file's bytes, as a string |
+| `mimetype` | its MIME type, e.g. `application/pdf`, `text/plain` |
+| `filename` | optional file name, e.g. `artifact.txt` |
+
+| Request key (examples used) | Value |
+|---|---|
+| a `pdf`, `slides` or `document` field, e.g. `Slides`, `Appendix`, `Artifact` | a document object; `false` removes the field's document |
+| an `attachments` field, e.g. `Supplement` | an **array** of document objects. The array **replaces** all files previously attached to the field; order is kept |
+
+A `pdf` field refuses content that is not a PDF, and a `slides` field refuses content that is neither a PDF nor slides (see Errors). As for the main document, the content decides: PDF content (starting `%PDF-`) declared `text/plain` is accepted by a `pdf` field and stored as `application/pdf`. A successful change lists the field's name in `change_list` (e.g. `["Artifact"]`, or `["Slides"]` for a removal).
+
+### `GET /{p}/paper`
+
+A field with a document appears under its name as a document description:
+
+| Response field | Meaning |
+|---|---|
+| `paper.<Name>.hash` | `"sha2-"` followed by the lower-case hex SHA-256 of the content, e.g. `paper.Slides.hash` |
+| `paper.<Name>.mimetype` | MIME type, e.g. `paper.Slides.mimetype`, `paper.Artifact.mimetype` |
+| `paper.<Name>.filename` | the file name, when one was sent, e.g. `paper.Artifact.filename` |
+| `paper.<Name>.size`, `paper.<Name>.timestamp` | size in bytes; time of upload |
+
+An `attachments` field appears as an array of such descriptions, in the order sent: `paper.Supplement[].filename`, `paper.Supplement[].hash`. A field without a document is omitted: after `"Slides": false` the key `Slides` is absent from the paper object (not `false`).
+
+The `paper` object in the `POST /paper` answer has the same form.
+
+### `GET /document`
+
+Returns a document's raw bytes (not JSON), with its MIME type as `Content-Type` (a text type may carry a charset, e.g. `text/plain;charset=UTF-8`), HTTP 200.
+
+| Parameter | Meaning |
+|---|---|
+| `p` | paper number |
+| `dt` | the field's numeric `id` (e.g. `dt=1`); `0` is the main document. The field's name (`dt=Slides`) is also accepted |
+| `file` | for an `attachments` field: the file name of the wanted file, e.g. `file=two.txt`. Required for such fields |
+
+### `GET /documentlist`
+
+| Parameter | Meaning |
+|---|---|
+| `p` | paper number |
+| `dt` | optional: list only this field's documents (numeric `id` or field name) |
+
+| Response field | Meaning |
+|---|---|
+| `dt` | present when `dt` was given: the field's id **as a number**, e.g. `2` (also when `dt` was given as a name) |
+| `document_history` | one entry per current document; an `attachments` field gives one entry per file, in the order attached |
+| `document_history[].dt` | without the `dt` parameter: the **field name** of the entry (`"Slides"`, `"Supplement"`; the main document is `"submission"`) |
+| `document_history[].filename` | file name; omitted for a document sent without one |
+| `document_history[].hash`, `mimetype`, `size` | as in the paper object |
+
+Without `dt`, entries come field by field, whatever the order of attaching: the custom document fields in increasing `id`, then the main document (`"submission"`) **last**. Observed with fields 1–4 and the main document: `["Slides", "Supplement", "Supplement", "Appendix", "Artifact", "submission"]`.
+
+## Changes to earlier features
+
+- **Main document (N011):** documents are no longer only the main `submission`; any document field holds them, and `dt` names any field. An `attachments` field holds several documents at once.
+- **Papers (F03):** paper objects carry document fields under their names.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| defining fields (`POST /settings`) | chairs |
+| setting a field (`POST /paper`) | whoever may edit the paper (F03, with its deadlines) |
+| `GET /document`, `GET /documentlist` | as for the main document: the paper's authors and chairs always; PC members only when they may read the main document (403 before the deadline for a submitted paper) |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| non-PDF content for a `pdf` field | 200 | `false`, `valid: false`, `change_list: []`; nothing saved | exactly three messages, each with field `Appendix` (the field's name) |
+| plain-text content for a `slides` field | 200 | `false`, `valid: false`, `change_list: []` | three messages, each with field `Slides` |
+| `GET /document` for an `attachments` field without `file`, or with an unknown file name | 404 | `false` | `doc` |
+| `GET /document` by a reader not allowed (see above) | 403 | `false` | none |
+| `GET /documentlist` by a PC member not allowed to read the documents | 200 | `true` | `document_history: []` |
+
+## Examples
+
+In each example the chair has set `{"submission_open": true, "submission_done": "2030-01-01 00:00", "sf": [{"id": "submission", "required": "no"}]}`, then `{"sf": [{"id": 1, "name": "Slides", "type": "slides"}, {"id": 2, "name": "Supplement", "type": "attachments"}, {"id": 3, "name": "Appendix", "type": "pdf"}, {"id": 4, "name": "Artifact", "type": "document"}]}`; Eddie Kohler has submitted paper 1.
+
+Attaching two files and listing them:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"Supplement": [{"content": "data one", "mimetype": "text/plain", "filename": "one.txt"},
+                     {"content": "data two", "mimetype": "text/plain", "filename": "two.txt"}]}
+GET /api/documentlist?p=1&dt=2      (as Eddie Kohler)
+→ 200 {"ok": true, "dt": 2, "document_history": [{"filename": "one.txt", "hash": "sha2-abb9243e...", ...},
+       {"filename": "two.txt", "hash": "sha2-9ca298d5...", ...}], ...}
+GET /api/document?p=1&dt=2&file=two.txt      (as Eddie Kohler)
+→ 200 data two
+```
+
+A document field keeps the file name:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"Artifact": {"content": "zipzip", "mimetype": "text/plain", "filename": "artifact.txt"}}
+→ 200 {"ok": true, "change_list": ["Artifact"],
+       "paper": {"Artifact": {"mimetype": "text/plain", "filename": "artifact.txt", ...}, ...}, ...}
+```
+
+A pdf field refuses text:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"Appendix": {"content": "not a pdf", "mimetype": "text/plain"}}
+→ 200 {"ok": false, "valid": false, "change_list": [],
+       "message_list": [{"field": "Appendix", ...}, {"field": "Appendix", ...}, {"field": "Appendix", ...}]}
+```
