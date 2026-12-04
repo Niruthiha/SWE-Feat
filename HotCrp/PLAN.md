@@ -216,4 +216,4 @@ Only after step 5 works do we write the specs and start agent runs.
   - that bearer tokens and user IDs come from the users fixture.
 
   Grading runs `tests/runner.py` against the rebuild's server, outside the agent's container.
-- Whether to plug this into SlopCodeBench's runner as a custom problem, or write a small runner with the same reset policy. Either way, the reset policy above must be identical.
+- **No separate orchestrator program (decided 2026-12-04).** Claude (this session) runs each feature step by hand, following the rules above: fresh container, reset, new spec plus shared file, agent run, grading with `tests/runner.py`, recording. Each step is logged so it can be repeated exactly. Paid agent runs still need a go-ahead first.
