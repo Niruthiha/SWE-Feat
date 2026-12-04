@@ -2,7 +2,7 @@
 # run_condition.sh <condition> [from_k] [to_k]  Runs feature steps in order; stops only on infrastructure failure.
 # No cost cap (user, 2026-12-04: "cost is fine ... delete the cost limits"); the running total is still printed.
 set -uo pipefail
-COND=$1; FROM=${2:-0}; TO=${3:-9}; HERE=$(realpath "$(dirname "$0")")
+COND=$1; FROM=${2:-0}; TO=${3:-110}; HERE=$(realpath "$(dirname "$0")")
 for k in $(seq "$FROM" "$TO"); do
   bash "$HERE/run_feature.sh" "$COND" "$k" || { echo "STOP: step $k failed (infrastructure)"; exit 1; }
   d=$(ls -d "$HERE/$COND/"$(printf "%02d" "$k")-* "$HERE/$COND/"$(printf "%03d" "$k")-* 2>/dev/null | head -1)

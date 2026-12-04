@@ -40,7 +40,7 @@ _by_id = {f['id']: f for f in FEATS}
 for _frag in sorted(HERE.glob('batch*/features_batch.json')):
     for _e in json.load(open(_frag, encoding='utf-8')):
         _f = _by_id[_e['id']]
-        for _k in ('out', 'in', 'ops'):
+        for _k in ('out', 'in', 'ops', 'actions', 'keywords'):
             if _k in _e:
                 _f[_k] = list(dict.fromkeys(_f.get(_k, []) + _e[_k]))
 ORDER = {f['id']: i for i, f in enumerate(FEATS)}
@@ -50,6 +50,12 @@ KEY_FEATURE = {}
 for f in FEATS:
     for k in f.get('in', []):
         KEY_FEATURE.setdefault(k, f['id'])          # a key belongs to the first feature that introduces it
+VALUE_FEATURE = {}                                   # ('action', name) / ('keyword', 'dec:') -> first feature
+for f in FEATS:
+    for a in f.get('actions', []):
+        VALUE_FEATURE.setdefault(('action', a), f['id'])
+    for kw in f.get('keywords', []):
+        VALUE_FEATURE.setdefault(('keyword', kw), f['id'])
 OPS = []
 for f in FEATS:
     for op in f.get('ops', []):
@@ -88,13 +94,50 @@ def sent_keys(step):
     return keys - NEUTRAL
 
 
-def step_feature(step):
+def step_values(step):
+    """Values that identify a feature: assignment actions (rows sent to /assign) and search keywords in `q`
+    (`word:` prefixes and `#` for tag search)."""
+    vals = []
+    body = step.get('json')
+    if step['path'].split('?')[0] == '/assign' and isinstance(body, list):
+        vals += [('action', r['action']) for r in body if isinstance(r, dict) and isinstance(r.get('action'), str)]
+    q = (step.get('query') or {}).get('q')
+    if isinstance(q, str):
+        vals += [('keyword', m + ':') for m in re.findall(r'(?<![\w#~])([a-z][a-z_-]*):', q)]
+        if re.search(r'(^|[\s(])-?#', q):
+            vals.append(('keyword', '#'))
+    return vals
+
+
+def credit_parts(step):
+    """(operation owner, features of the keys sent, features of the values used, unknown keys, unknown values, op name)"""
     f, name = op_feature(step['method'], step['path'].split('?')[0])
     keys = sent_keys(step)
-    feats = [f] + [KEY_FEATURE[k] for k in keys if k in KEY_FEATURE]
-    unknown = sorted(k for k in keys if k not in KEY_FEATURE)
-    feats = [x for x in feats if x in ORDER]
-    return (max(feats, key=ORDER.get) if feats else None), name, unknown
+    vals = step_values(step)
+    kf = {KEY_FEATURE[k] for k in keys if k in KEY_FEATURE}
+    vf = {VALUE_FEATURE[v] for v in vals if v in VALUE_FEATURE}
+    return (f, kf, vf, sorted(k for k in keys if k not in KEY_FEATURE),
+            sorted(f'{a}={b}' for a, b in vals if (a, b) not in VALUE_FEATURE), name)
+
+
+def step_feature(step):
+    f, kf, vf, unk_k, unk_v, name = credit_parts(step)
+    feats = [x for x in [f, *kf, *vf] if x in ORDER]
+    return (max(feats, key=ORDER.get) if feats else None), name, unk_k + unk_v
+
+
+def strip_keys(step, k):
+    """The same request without the request keys owned by feature k (for the key-paired check)."""
+    s2 = json.loads(json.dumps(step))
+    for part in ('form', 'query'):
+        if isinstance(s2.get(part), dict):
+            s2[part] = {a: b for a, b in s2[part].items() if KEY_FEATURE.get(a) != k}
+    body = s2.get('json')
+    if isinstance(body, dict):
+        s2['json'] = {a: b for a, b in body.items() if KEY_FEATURE.get(a) != k}
+    elif isinstance(body, list):
+        s2['json'] = [{a: b for a, b in r.items() if KEY_FEATURE.get(a) != k} if isinstance(r, dict) else r for r in body]
+    return s2
 
 
 def call(step, env):
@@ -180,6 +223,14 @@ def reset():
     subprocess.run(['bash', str(REF / 'reset.sh')], check=True, capture_output=True)
 
 
+def lock_reference():
+    """One user of the reference at a time (batch authoring, pilot re-runs, probes): exclusive file lock."""
+    import fcntl
+    fh = open(REF / 'state' / '.reference.lock', 'w')
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 def run_once(t, skip=frozenset()):
     env, notes = {}, []
     for i, s in enumerate(t['steps']):
@@ -231,8 +282,9 @@ def construction(t):
         elif ORDER[f] > ORDER[k]:
             errs.append(f'step {i} {name} is credited to later feature {f}')
     cf, cname, cunknown = step_feature(t['check'])
+    c_op, c_kf, c_vf = credit_parts(t['check'])[:3]
     if cunknown:
-        errs.append(f'check sends keys no spec names: {cunknown}')
+        errs.append(f'check sends keys or values no spec names: {cunknown}')
     if cf is None:
         errs.append(f'check {cname}: operation not owned by any feature')
     elif ORDER[cf] > ORDER[k]:
@@ -247,10 +299,16 @@ def construction(t):
     fields = t.get('compare', []) + (t.get('control') or {}).get('compare', []) + [a['field'] for a in t.get('assert', [])]
     if t.get('group') == 'invariant' and not t.get('assert'):
         errs.append('invariant test without assertions')
+    if t.get('group') == 'invariant' and not any(a.get('op') in ('eq', 'len_eq', 'len_ge', 'contains', 'sum_eq') for a in t.get('assert', [])):
+        errs.append('invariant test needs at least one assertion that cannot pass on an empty answer (eq, len_eq, len_ge, contains, sum_eq)')
     bad = [x for x in fields if x not in allowed]
     if bad:
         errs.append(f'compares fields not named by specs <= {k}: {bad}')
-    return errs, [i for i, f in enumerate(credited) if f == k], cf == k
+    # link mode: 'direct' = the check uses k's own operation or k's own action/keyword (as in the pilot);
+    # 'keys' = the check is credited to k only through k's request keys (needs the key-paired check);
+    # 'setup' = only set-up steps are credited to k (needs the paired check)
+    mode = 'direct' if (c_op == k or k in c_vf) else 'keys' if (cf == k and k in c_kf) else 'setup'
+    return errs, [i for i, f in enumerate(credited) if f == k], mode
 
 
 def run_batch(name):
@@ -262,7 +320,7 @@ def run_batch(name):
     rows = []
     for t in tests:
         c = construction(t)
-        errs, k_steps, check_is_k = (c[0], c[1], c[2]) if len(c) == 3 else (c[0], [], False)
+        errs, k_steps, mode = (c[0], c[1], c[2]) if len(c) == 3 else (c[0], [], 'setup')
         row = dict(test=t['id'], feature=t['feature'], group=t.get('group', 'recorded'), kind=KIND.get(t['feature'], '?'), purpose=t.get('purpose', ''),
                    construction='ok' if not errs else ' | '.join(errs), setup='', deterministic='', paired='', kept=0, answer='')
         if errs:
@@ -285,14 +343,24 @@ def run_batch(name):
                 row['paired'] = int(a3 != a1)
         else:
             row['paired'] = 'NA (no feature-k set-up)'
-        # a test linked only through its set-up must show the paired difference (NA is not enough)
-        linked = check_is_k or row['paired'] == 1
+        # key-paired check: a check credited to k only through k's keys must answer differently without them
+        row['key_paired'] = ''
+        if mode == 'keys' and a1 is not None:
+            t2 = dict(t, check=strip_keys(t['check'], t['feature']))
+            if t.get('control'):
+                t2['control'] = dict(t['control'], request=strip_keys(t['control']['request'], t['feature']))
+            reset(); a4, n4 = run_once(t2)
+            row['key_paired'] = int(a4 != a1) if a4 is not None else 'NA (' + n4 + ')'
+        row['link'] = mode
+        # linked: direct; or keys with a key-paired difference; or a paired difference from k's set-up (NA is not enough)
+        linked = mode == 'direct' or row['key_paired'] == 1 or row['paired'] == 1
         holds = t.get('group') != 'invariant' or (a1 is not None and all(a1.get('_assert', [])))
         row['kept'] = int(row['setup'] == 'ok' and row['deterministic'] == 1 and row['paired'] != 0 and linked and holds)
         if not holds:
             row['construction'] = 'invariant does not hold on the reference: ' + json.dumps(a1.get('_assert') if a1 else None)
-        if not linked and row['paired'] != 0:
-            row['construction'] = 'linked only through set-up, but the paired check could not run'
+        if not linked:
+            row['construction'] = (f"not linked to {t['feature']}: link={mode}, key_paired={row['key_paired']}, paired={row['paired']}"
+                                   " (the answer does not depend on the feature's keys or set-up)")
         row['answer'] = json.dumps(a1, ensure_ascii=False)[:400]
         if row['kept']:
             json.dump(dict(test=t['id'], feature=t['feature'], expected=a1), open(bd / 'expected' / f"{t['id']}.json", 'w', encoding='utf-8'),
@@ -326,4 +394,5 @@ def run_pilot():
 
 
 if __name__ == '__main__':
+    _lock = lock_reference()
     run_pilot() if sys.argv[1] == 'pilot' else run_batch(sys.argv[1])

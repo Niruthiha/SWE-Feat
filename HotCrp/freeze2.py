@@ -4,8 +4,8 @@
   python3 HotCrp/freeze2.py batch01 --verify   recompute and compare; exit 1 if anything changed
 
 Frozen per batch: specs/batchNN/*.md (what the agent sees), tests2/batchNN/tests.json, tests2/batchNN/expected/*.json,
-tests2/batchNN/features_batch.json, and the shared machinery used to grade it: tests2/runner2.py, tests2/features.json,
-runs/grade2.py. The pilot freeze (FROZEN.json) is separate and never changes.
+tests2/batchNN/features_batch.json. The shared machinery (runner, registry, grader, run script) is frozen separately
+by freeze_machinery.py, so changing it never invalidates a batch. The pilot freeze (FROZEN.json) never changes.
 """
 import hashlib, json, sys, datetime
 from pathlib import Path
@@ -13,14 +13,14 @@ from pathlib import Path
 H = Path(__file__).resolve().parent
 b = sys.argv[1]
 FILES = (sorted(H.glob(f'specs/{b}/*.md')) + [H / f'tests2/{b}/tests.json', H / f'tests2/{b}/features_batch.json']
-         + sorted(H.glob(f'tests2/{b}/expected/*.json')) + [H / 'tests2/runner2.py', H / 'tests2/features.json', H / 'runs/grade2.py'])
+         + sorted(H.glob(f'tests2/{b}/expected/*.json')))
 
 
 def sha(p):
     return hashlib.sha256(p.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
 
 
-files = {str(p.relative_to(H)).replace('\', '/'): sha(p) for p in FILES}
+files = {p.relative_to(H).as_posix(): sha(p) for p in FILES}
 combined = hashlib.sha256(''.join(f'{k} {v}\n' for k, v in sorted(files.items())).encode()).hexdigest()
 out = H / f'FROZEN_{b}.json'
 if '--verify' in sys.argv:
