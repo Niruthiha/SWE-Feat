@@ -25,16 +25,16 @@ The `source` column names the file or files each row comes from.
 
 | | Count |
 |---|---|
-| **Total new features** | **104** |
+| **Total new features** | **101** (104 drafted; tracks N090–N092 dropped, see the end of this file) |
 | Local | 56 |
-| Cross-cutting | 48 (46%) |
+| Cross-cutting | 45 (45%) |
 | Size S | 27 |
-| Size M | 64 |
-| Size L | 13 |
+| Size M | 62 |
+| Size L | 12 |
 
 Size is relative effort: S is about one setting or operation with a few rules; L reaches across several earlier features or has many rules.
 
-**About the count.** Grouping the features the way HotCRP does gives about 104. I did not pad the list to reach a number. Several candidates were folded into related features or excluded instead (see the end of this file).
+**About the count.** Grouping the features the way HotCRP does gave 104; three track features were then dropped (2026-12-04), leaving 101. I did not pad the list to reach a number. Several candidates were folded into related features or excluded instead (see the end of this file).
 
 ## Build order, in batches
 
@@ -90,10 +90,10 @@ N081 author responses · N082 multiple response rounds and limits · N083 author
 
 *Why this split:* responses have their own settings (`response_active`, `response`). Author comments (`comment_author*`) and the other comment settings are separate. Threads, attachments and `/comments` batching are separate parts of the comment API. `/mentioncompletion` is its own operation, and `cmt:` is its own keyword family.
 
-### Batch 11 — Access policies: tracks and terms (N090–N093; 4 cross-cutting)
-N090 tracks: who sees which papers · N091 tracks: review permissions · N092 tracks: track administrators · N093 clickthrough terms
+### Batch 11 — Submission and review terms (N093; 1 cross-cutting)
+N093 clickthrough terms
 
-*Why this split:* HotCRP sets track permissions per kind (viewing, reviewing, administering) within the `track` setting. Clickthrough terms have their own settings and operation (`/clickthrough`).
+*Why this split:* clickthrough terms have their own settings and operation (`/clickthrough`). The track features first planned for this batch (N090–N092) were dropped; see "Candidates excluded".
 
 ### Batch 12 — Saved searches, formulas, automation (N094–N099; 1 cross-cutting)
 N094 named searches · N095 formulas in search · N096 named formulas · N097 graph data · N098 automatic tags · N099 discussion order
@@ -109,6 +109,7 @@ N100 meeting tracker · N101 tracker configuration · N102 following and activit
 
 | Candidate | Reason |
 |---|---|
+| **Tracks (N090–N092: who sees which papers, review permissions, track administrators)** | Dropped 2026-12-04. Tracks match PC members by their *user tags*, and no API operation sets user tags (checked: `POST /account` only disables, enables or emails an account; `GET /user`, `/pc` and `/whoami` only read; none of the 46 assignment actions targets users; the docs mention user tags only as something read, as `color_classes` on lead, shepherd and administrator names). Supporting them would need user tags in the frozen users fixture, which three features don't justify |
 | OAuth (`/oauthregister`, `/oauthtoken`, `/oauthrevoke`), `/session`, `/reauth`, `/stashmessages` | sign-in and session plumbing, not conference behaviour |
 | `/jserror`, `/cspreport`, `/dismissalert` | browser error reports and UI banners |
 | `/viewoptions`, `/searchcompletion`, search `FACET`/`edit:` display | web-page display state and autocomplete |

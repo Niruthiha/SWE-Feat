@@ -1,0 +1,329 @@
+"""General test runner for all features (pilot F-features + catalogue N-features), batch by batch.
+
+Same rules as the frozen pilot runner (../tests/runner.py), generalised to an ordered registry of all features:
+  features.json : ordered list of {id, name, kind, ops: ["METHOD /path", ...] (operations the feature
+                  introduces), out: [response fields its spec names], in: [request keys it introduces]}
+  batchNN/tests.json, batchNN/expected/<id>.json : tests and recorded reference answers of a batch
+
+Construction rules for a test of feature k:
+  - every set-up step is credited to a feature <= k (latest of: its operation's owner, the owners of the keys it sends);
+  - the check is credited to a feature <= k;
+  - the test is linked to k: EITHER the check is credited to k (k's operation or k's keys),
+    OR some set-up step is credited to k -- then the paired check (run without those steps) must give a
+    different answer (or, for a "cannot see" test, the control's answer must differ);
+  - compared fields are named by specs of features <= k.
+Filters: set-up succeeds (2xx, ok:true, unless "expect_fail"); deterministic over two runs from a reset; paired check.
+Two groups (reported separately):
+  recorded  (default): the answer is recorded from the reference; a rebuild must give the same answer.
+  invariant: "assert" lists conditions on the answer (counts, no conflicted assignee, ...), written by the test
+             author, not recorded. Kept only if every condition holds on the reference in both runs; a rebuild
+             must satisfy the same conditions. Used where HotCRP's exact output is arbitrary (e.g. autoassign).
+Compared answer: HTTP status, ok, listed fields, and for error answers the message_list[].field names.
+
+Run in WSL from the repo root:
+  python3 HotCrp/tests2/runner2.py batch01            run batch01's tests on the reference, record expected/
+  python3 HotCrp/tests2/runner2.py pilot              re-run the 68 pilot tests and compare with their frozen answers
+"""
+import csv, json, os, re, subprocess, sys, urllib.parse, urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HC = HERE.parent
+REF = HC / 'reference'
+BASE = os.environ.get('HOTCRP_URL', 'http://127.0.0.1:8080')
+USERS = {u['email']: u for u in json.load(open(REF / 'state' / 'users.json', encoding='utf-8'))}
+
+FEATS = json.load(open(HERE / 'features.json', encoding='utf-8'))
+# each batch registers the response fields ("out"), request keys ("in") and extra operations of its own features in
+# batchNN/features_batch.json, so batches never edit the shared registry
+_by_id = {f['id']: f for f in FEATS}
+for _frag in sorted(HERE.glob('batch*/features_batch.json')):
+    for _e in json.load(open(_frag, encoding='utf-8')):
+        _f = _by_id[_e['id']]
+        for _k in ('out', 'in', 'ops'):
+            if _k in _e:
+                _f[_k] = list(dict.fromkeys(_f.get(_k, []) + _e[_k]))
+ORDER = {f['id']: i for i, f in enumerate(FEATS)}
+KIND = {f['id']: f['kind'] for f in FEATS}
+OUT = {f['id']: f.get('out', []) for f in FEATS}
+KEY_FEATURE = {}
+for f in FEATS:
+    for k in f.get('in', []):
+        KEY_FEATURE.setdefault(k, f['id'])          # a key belongs to the first feature that introduces it
+OPS = []
+for f in FEATS:
+    for op in f.get('ops', []):
+        m, p = op.split(' ', 1)
+        rx = '^' + re.sub(r'\\\{[a-z]+\\\}', r'[^/]+', re.escape(p)) + '$'
+        OPS.append((m, re.compile(rx), f['id'], op))
+NEUTRAL = {'p', 'q', 'email', 'r', 'c', 'pid', 'action', 'user', 't', 'u'}
+
+
+def op_feature(method, path):
+    for m, rx, f, name in OPS:
+        if m == method and rx.match(path):
+            return f, name
+    return None, f'{method} {path}'
+
+
+def subst(x, env):
+    if isinstance(x, str):
+        return re.sub(r'\$\{(\w+)\}', lambda m: str(env[m.group(1)]), x)
+    if isinstance(x, list):
+        return [subst(v, env) for v in x]
+    if isinstance(x, dict):
+        return {k: subst(v, env) for k, v in x.items()}
+    return x
+
+
+def sent_keys(step):
+    keys = set((step.get('form') or {}).keys()) | set((step.get('query') or {}).keys())
+    body = step.get('json')
+    if isinstance(body, dict):
+        keys |= set(body.keys())
+    elif isinstance(body, list):
+        for row in body:
+            if isinstance(row, dict):
+                keys |= set(row.keys())
+    return keys - NEUTRAL
+
+
+def step_feature(step):
+    f, name = op_feature(step['method'], step['path'].split('?')[0])
+    keys = sent_keys(step)
+    feats = [f] + [KEY_FEATURE[k] for k in keys if k in KEY_FEATURE]
+    unknown = sorted(k for k in keys if k not in KEY_FEATURE)
+    feats = [x for x in feats if x in ORDER]
+    return (max(feats, key=ORDER.get) if feats else None), name, unknown
+
+
+def call(step, env):
+    path = subst(step['path'], env)
+    q = subst(step.get('query') or {}, env)
+    url = BASE + '/api' + path + ('?' + urllib.parse.urlencode(q) if q else '')
+    headers = {}
+    if step.get('as'):
+        headers['Authorization'] = 'Bearer ' + USERS[step['as']]['token']
+    data = None
+    if 'json' in step:
+        data = json.dumps(subst(step['json'], env)).encode()
+        headers['Content-Type'] = 'application/json'
+    elif 'form' in step:
+        data = urllib.parse.urlencode(subst(step['form'], env)).encode()
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+    elif 'raw' in step:                                   # raw body, e.g. text/csv or a file upload
+        data = subst(step['raw'], env).encode()
+        headers['Content-Type'] = step.get('content_type', 'text/plain')
+    req = urllib.request.Request(url, data=data, method=step['method'], headers=headers)
+    try:
+        r = urllib.request.urlopen(req, timeout=60)
+        code, txt = r.status, r.read().decode(errors='replace')
+    except urllib.error.HTTPError as e:
+        code, txt = e.code, e.read().decode(errors='replace')
+    try:
+        return code, json.loads(txt)
+    except ValueError:
+        return code, {'_raw': txt[:2000]}
+
+
+def get(obj, path):
+    def walk(o, ps):
+        if not ps:
+            return o
+        p = ps[0]
+        if p.endswith('[]'):
+            o = o.get(p[:-2]) if isinstance(o, dict) else None
+            if not isinstance(o, list):
+                return '<absent>'
+            return [walk(x, ps[1:]) for x in o]
+        if isinstance(o, dict) and p in o:
+            return walk(o[p], ps[1:])
+        return '<absent>'
+    return walk(obj, path.split('.'))
+
+
+def answer(code, res, fields):
+    ans = {'_status': code, 'ok': res.get('ok', '<absent>')}
+    ans.update({f: get(res, f) for f in fields})
+    if code >= 400 or res.get('ok') is False:
+        ans['message_list[].field'] = get(res, 'message_list[].field')
+    return ans
+
+
+def check_assert(a, res, env):
+    """Invariant assertion on the checked answer: {"field": path, "op": ..., "value": ...}.
+    ops: eq, ne, len_eq, len_le, len_ge, contains, not_contains, all_in (every element in value),
+         disjoint (no element in value), unique (no repeated elements), sum_le / sum_eq (numbers)."""
+    v = get(res, a['field'])
+    x = subst(a.get('value'), env)
+    flat = lambda z: [y for e in z for y in (e if isinstance(e, list) else [e])] if isinstance(z, list) else z
+    try:
+        op = a['op']
+        if op == 'eq': return v == x
+        if op == 'ne': return v != x
+        if op == 'len_eq': return isinstance(v, list) and len(v) == x
+        if op == 'len_le': return isinstance(v, list) and len(v) <= x
+        if op == 'len_ge': return isinstance(v, list) and len(v) >= x
+        if op == 'contains': return isinstance(v, list) and x in flat(v)
+        if op == 'not_contains': return isinstance(v, list) and x not in flat(v)
+        if op == 'all_in': return isinstance(v, list) and all(e in x for e in flat(v))
+        if op == 'disjoint': return isinstance(v, list) and not set(map(str, flat(v))) & set(map(str, x))
+        if op == 'unique': return isinstance(v, list) and len(flat(v)) == len(set(map(str, flat(v))))
+        if op == 'sum_le': return isinstance(v, list) and sum(flat(v)) <= x
+        if op == 'sum_eq': return isinstance(v, list) and sum(flat(v)) == x
+    except Exception:
+        return False
+    return False
+
+
+def reset():
+    subprocess.run(['bash', str(REF / 'reset.sh')], check=True, capture_output=True)
+
+
+def run_once(t, skip=frozenset()):
+    env, notes = {}, []
+    for i, s in enumerate(t['steps']):
+        if i in skip:
+            continue
+        try:
+            code, res = call(s, env)
+        except KeyError as e:
+            return None, f'missing variable {e}'
+        if not (200 <= code < 300 and res.get('ok') is True) and not s.get('expect_fail'):
+            msgs = [m.get('message', '') for m in res.get('message_list', [])][:2] if isinstance(res.get('message_list'), list) else []
+            notes.append(f'set-up step {i} failed: {code} {msgs}')
+        for var, p in (s.get('save') or {}).items():
+            v = get(res, p)
+            if v == '<absent>':
+                notes.append(f'step {i}: could not save {var} from {p}')
+            else:
+                env[var] = v
+    try:
+        code, res = call(t['check'], env)
+    except KeyError as e:
+        return None, f'missing variable {e}'
+    if t.get('group') == 'invariant':
+        # invariant test: the answer is the outcome of each assertion, not the field values
+        ans = {'_status': code, 'ok': res.get('ok', '<absent>'), '_assert': [check_assert(a, res, env) for a in t['assert']]}
+    else:
+        ans = answer(code, res, t['compare'])
+    if t.get('control'):
+        try:
+            c2, r2 = call(t['control']['request'], env)
+        except KeyError as e:
+            return None, f'missing variable {e}'
+        ans['_control'] = answer(c2, r2, t['control']['compare'])
+    return ans, '; '.join(notes)
+
+
+def construction(t):
+    k = t['feature']
+    errs, credited = [], []
+    if k not in ORDER:
+        return [f'unknown feature {k}'], []
+    for i, s in enumerate(t['steps']):
+        f, name, unknown = step_feature(s)
+        credited.append(f)
+        if unknown:
+            errs.append(f'step {i} sends keys no spec names: {unknown}')
+        if f is None:
+            errs.append(f'step {i} {name}: operation not owned by any feature')
+        elif ORDER[f] > ORDER[k]:
+            errs.append(f'step {i} {name} is credited to later feature {f}')
+    cf, cname, cunknown = step_feature(t['check'])
+    if cunknown:
+        errs.append(f'check sends keys no spec names: {cunknown}')
+    if cf is None:
+        errs.append(f'check {cname}: operation not owned by any feature')
+    elif ORDER[cf] > ORDER[k]:
+        errs.append(f'check {cname} is credited to later feature {cf}')
+    if cf != k and k not in credited:
+        errs.append('not linked to the feature: neither the check nor any set-up step is credited to it')
+    if t.get('control'):
+        ctf, ctname, _ = step_feature(t['control']['request'])
+        if ctf is None or ORDER[ctf] > ORDER[k]:
+            errs.append(f'control {ctname} is not credited to a feature <= {k}')
+    allowed = {x for g, fs in OUT.items() if ORDER[g] <= ORDER[k] for x in fs}
+    fields = t.get('compare', []) + (t.get('control') or {}).get('compare', []) + [a['field'] for a in t.get('assert', [])]
+    if t.get('group') == 'invariant' and not t.get('assert'):
+        errs.append('invariant test without assertions')
+    bad = [x for x in fields if x not in allowed]
+    if bad:
+        errs.append(f'compares fields not named by specs <= {k}: {bad}')
+    return errs, [i for i, f in enumerate(credited) if f == k], cf == k
+
+
+def run_batch(name):
+    bd = HERE / name
+    tests = json.load(open(bd / 'tests.json', encoding='utf-8'))
+    (bd / 'expected').mkdir(exist_ok=True)
+    for old in (bd / 'expected').glob('*.json'):
+        old.unlink()
+    rows = []
+    for t in tests:
+        c = construction(t)
+        errs, k_steps, check_is_k = (c[0], c[1], c[2]) if len(c) == 3 else (c[0], [], False)
+        row = dict(test=t['id'], feature=t['feature'], group=t.get('group', 'recorded'), kind=KIND.get(t['feature'], '?'), purpose=t.get('purpose', ''),
+                   construction='ok' if not errs else ' | '.join(errs), setup='', deterministic='', paired='', kept=0, answer='')
+        if errs:
+            rows.append(row)
+            print(f"{t['id']:9s} CONSTRUCTION: {row['construction'][:150]}", flush=True)
+            continue
+        reset(); a1, n1 = run_once(t)
+        reset(); a2, n2 = run_once(t)
+        row['setup'] = 'ok' if a1 is not None and not n1 else (n1 or 'failed')
+        row['deterministic'] = int(a1 == a2 and a1 is not None)
+        if a1 is not None and a1 != a2:
+            row['deterministic'] = 'differs: ' + ', '.join(f for f in a1 if a1.get(f) != (a2 or {}).get(f))
+        if k_steps:
+            reset(); a3, n3 = run_once(t, skip=frozenset(k_steps))
+            if a3 is None:
+                row['paired'] = 'NA (' + n3 + ')'
+            elif t.get('control'):
+                row['paired'] = int(a3.get('_control') != a1.get('_control'))
+            else:
+                row['paired'] = int(a3 != a1)
+        else:
+            row['paired'] = 'NA (no feature-k set-up)'
+        # a test linked only through its set-up must show the paired difference (NA is not enough)
+        linked = check_is_k or row['paired'] == 1
+        holds = t.get('group') != 'invariant' or (a1 is not None and all(a1.get('_assert', [])))
+        row['kept'] = int(row['setup'] == 'ok' and row['deterministic'] == 1 and row['paired'] != 0 and linked and holds)
+        if not holds:
+            row['construction'] = 'invariant does not hold on the reference: ' + json.dumps(a1.get('_assert') if a1 else None)
+        if not linked and row['paired'] != 0:
+            row['construction'] = 'linked only through set-up, but the paired check could not run'
+        row['answer'] = json.dumps(a1, ensure_ascii=False)[:400]
+        if row['kept']:
+            json.dump(dict(test=t['id'], feature=t['feature'], expected=a1), open(bd / 'expected' / f"{t['id']}.json", 'w', encoding='utf-8'),
+                      indent=1, ensure_ascii=False)
+        rows.append(row)
+        print(f"{t['id']:9s} kept={row['kept']} det={row['deterministic']} paired={row['paired']} setup={row['setup'][:100]}", flush=True)
+    with open(bd / 'results.csv', 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    for g in ('recorded', 'invariant'):
+        gr = [r for r in rows if r['group'] == g]
+        if gr:
+            print(f'{g}: {sum(r["kept"] for r in gr)} of {len(gr)} kept')
+    print(f'{sum(r["kept"] for r in rows)} of {len(rows)} tests kept -> {name}/results.csv')
+
+
+def run_pilot():
+    """Consistency check: runner2 must reproduce the frozen pilot answers."""
+    tests = json.load(open(HC / 'tests' / 'pilot_tests.json', encoding='utf-8'))
+    same = 0
+    for t in tests:
+        exp = json.load(open(HC / 'tests' / 'expected' / f"{t['id']}.json", encoding='utf-8'))['expected']
+        reset(); got, _ = run_once(t)
+        errs = construction(t)[0]
+        ok = got == exp and not errs
+        same += ok
+        if not ok:
+            print('DIFF', t['id'], errs or '', json.dumps(got)[:150])
+    print(f'pilot: {same} of {len(tests)} reproduced exactly with runner2')
+
+
+if __name__ == '__main__':
+    run_pilot() if sys.argv[1] == 'pilot' else run_batch(sys.argv[1])

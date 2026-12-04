@@ -240,3 +240,17 @@ Only after step 5 works do we write the specs and start agent runs.
   - how to make the system outgrow the context: many more, finer features, or a context cap after all;
   - or whether to run modular and Parnas at this size anyway, as a pilot of the pipeline.
 - Details: `runs/README.md`.
+
+## Catalogue features: rules (2026-12-04)
+
+- **Scope:** 101 new features (`features/catalogue.*`), built on top of the base app in 13 batches, one batch at a time. The modular and Parnas conditions are not run for now.
+- **Tracks dropped (N090–N092).** No API operation sets user tags: `POST /account` only disables, enables or emails an account; `GET /user`, `/pc` and `/whoami` only read; no assignment action targets users. Listed under "Candidates excluded".
+- **Context window: 100k tokens** (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the CLI minimum) from feature 11 on. This replaces the full-context decision. The base features peaked at 56k per request, so they would have run the same.
+- **Spec gaps (user point 1).** Recorded tests fix the answers but not the spec: a wrong keyword spelling in a spec makes the agent fail through no fault of its own. So after recording, every spec is reconciled with the recorded answers, and an independent audit agent lists disagreements, which are corrected. `tests2/check_coverage2.py` also flags any search keyword, operator, assignment action, settings value, invariant field, compared field, request key, error field or operation that a test uses but the specs up to that feature don't name.
+- **Invariant tests (user point 2)** are a separate group (`"group": "invariant"`, with assertions). They are kept only if every assertion holds on real HotCRP in both runs, and are reported with and without (`summary_v2.tsv` has separate columns).
+- **Feature size (user point 3).** The S/M/L labels from the catalogue are kept in the registry (`tests2/features.json`) and in every run's summary row, so analyses can control for size.
+- **Machinery:**
+  - `tests2/runner2.py` covers all features and reproduces all 68 pilot answers;
+  - `tests2/batchNN/` holds per-batch tests and registry fragments;
+  - `freeze2.py` freezes each batch (the pilot freeze is unchanged);
+  - `runs/grade2.py` grades with every test up to feature k.
