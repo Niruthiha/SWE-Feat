@@ -230,3 +230,13 @@ Only after step 5 works do we write the specs and start agent runs.
 - **Tests:** 68 of 68 kept.
 - **Frozen:** `FROZEN.json`, 85 files, combined SHA-256 `7cc22370da63d43ef909d0c8aa37789804126750a9dd34a2778a9b1ba822aced`.
 - **Next:** default-condition agent runs, only after the user confirms. Every run first checks `python3 HotCrp/freeze.py --verify`.
+
+## Default condition run (2026-12-04)
+
+- **Result:** all 10 features passed (68/68 tests, no regressions, "fails before" held everywhere). It cost $3.63 and took about 9 minutes of agent time.
+- **Final program:** one 1,849-line file, about 15,000 tokens.
+- **The problem:** this is the mini-CRP problem again. The program sits far inside the 1M-token context. At about 1,500 tokens per feature it would need about 650 features to fill the window, and about 65–130 to reach 100–200k.
+- **Decision needed before the other two conditions:**
+  - how to make the system outgrow the context: many more, finer features, or a context cap after all;
+  - or whether to run modular and Parnas at this size anyway, as a pilot of the pipeline.
+- Details: `runs/README.md`.
