@@ -96,6 +96,51 @@ What the first pass shows:
 
 These are counts, not validated measures. None has yet been related to outcomes.
 
+## Did the agent have what it needed, and how much was noise? (`context_coverage.csv`)
+
+The meeting narrowed the question to two parts:
+- Did the agent have everything it needed in its context?
+- How much unnecessary material was in there too?
+
+Both can be computed from the traces. `context_coverage.py` does it for all 132 runs, on the first attempt (main agent, up to its first "done").
+
+**Needed files.** The production files the benchmark's reference change modifies, with tests, docs and config filtered out as in the published analysis. Files the reference change *creates* are counted (`needed_new_files`) but left out of coverage, since the agent could not read a file that did not exist yet. The reference patches are not in the public repo. The script reads them locally and writes only counts and shares: no file names and no patch content.
+
+| Measure | Question | Definition |
+|---|---|---|
+| `coverage_pre_edit` | Did it have what it needed before it started changing code? | Share of needed files the agent **read** (Read tool, or `cat`/`head`/`sed -n`/… on the file) before its first edit |
+| `seen_pre_edit` | The same, looser | Share of needed files whose path or content showed up before the first edit in any way: read, a search-hit line, or named in a command |
+| `coverage_round0` | Did it read them at all? | As `coverage_pre_edit`, by the end of the first attempt |
+| `relevance_all` | How much of the context was the needed code? | Characters of tool output from needed files ÷ all tool-output characters. Reads count toward the file read, search hits toward the file each line names, everything else (tests, builds, listings) counts as not needed. Characters stand in for tokens (about 4 per token) |
+| `relevance_files` | The same, file content only | As above, with only file content (reads and search hits) in the denominator |
+| `wasted_reads`, `wasted_share` | How many reads led nowhere? | Files read that were never edited and are not needed. This is an upper bound: reading an API to understand it is useful but looks the same |
+| `rereads_unchanged` | Did it read the same thing twice? | Reads of a file already read and not edited since |
+| `rereads_after_edit` | — | Reads of a file after editing it: checking its own change, not waste |
+
+**Checks.**
+- Calls before the first edit match the published analysis in all 132 runs.
+- Needed-file counts match the published reference-change size in 130 of 132.
+- On the same denominator, coverage matches the published "needed files found before the first edit" in 128 of 132. In the other 4, the published measure also counts a file as found when a command merely names it, for example `grep` on that file.
+
+**What it shows (medians per run):**
+
+| | FeatureBench (21) | SWE-bench Pro (61) | DeepSWE (50) |
+|---|---|---|---|
+| Needed files | 11 | 3 | 4 |
+| Read before first edit (`coverage_pre_edit`) | 33% | 33% | 100% |
+| Seen before first edit (`seen_pre_edit`) | 47% | 67% | 100% |
+| Read by end of attempt (`coverage_round0`) | 100% | 38% | 100% |
+| Context from needed files (`relevance_all`) | 61% | 34% | 52% |
+| Files read | 24 | 3 | 13 |
+| Read but never edited and not needed (`wasted_share`) | 50% | 33% | 50% |
+| Re-reads of unchanged files | 16 | 1 | 6 |
+
+Reading it:
+- **Having everything before starting is rare in FeatureBench and SWE-bench Pro.** The agent starts editing after reading about a third of the needed files and picks up the rest later. In DeepSWE it usually reads them all first.
+- **In SWE-bench Pro the agent changes needed files it never reads in full.** By the end of the attempt it has read only 38% of them, yet every first attempt passed. This is consistent with editing from search hits (`seen_pre_edit` 67%) rather than from whole files. So "having it in context" can mean a few relevant lines, not the file.
+- **About half of the tool output is not needed code** in FeatureBench and DeepSWE, and two thirds in SWE-bench Pro, where test and build output take a large share.
+- **Missing context does not separate passes from failures.** This is descriptive only, with 4 FeatureBench and 13 DeepSWE failures. In DeepSWE, failed and passed first attempts both read 100% of the needed files (medians). In FeatureBench, failures read fewer before the first edit (21% vs 40%), but there are only 4. This agrees with the failure audit: 13 of 17 failures were in files the agent had edited, and the cause was what the prompt left unsaid.
+
 ## Plan
 
 1. **Rating guide (no API).** Write a CAFE(S) rating guide for the prompt only: clarity, actionability and fidelity, each 0–2, with rules and examples. Build it from the codebook style in `analysis/xbench/failure_audit/codebook_v2.md`.
@@ -121,3 +166,5 @@ These are counts, not validated measures. None has yet been related to outcomes.
 | `cafe-s-your-agent-is-only-as-good-as-its-context.pdf` | The paper |
 | `cafe_signals.py` | Builds `cafe_signals.csv` from the prompts and traces (standard library only) |
 | `cafe_signals.csv` | First-pass prompt and trace signals, one row per run |
+| `context_coverage.py` | Coverage, relevance, wasted reads and re-reads (reads the reference patches locally; run in WSL) |
+| `context_coverage.csv` | Those measures, one row per run (counts and shares only) |
