@@ -2,6 +2,28 @@
 
 No agent runs and no API spend. The tests were written in-session by an LLM (Claude), as data, and checked automatically against real HotCRP.
 
+## Current state (frozen 2026-12-04): 68 of 68 tests kept
+
+Changes since the first run (round-3 decisions):
+- **Fixture.** The fixture holds users (with fixed ids, roles and tokens) and the basic conference set-up (name and abbreviation) only. Tests create everything else through the API. The fixture format and loader are specified in `specs/F00.md`.
+- **IDs of created objects.** They are not compared unless a spec states the numbering rule. Review IDs and comment IDs were dropped. Paper numbers stay, because F03 states the rule (1, 2, 3, … in creation order), and search results are lists of paper numbers.
+- **Error answers.** For any failure, the `field` names in `message_list` are compared too. Message wording never is.
+- **"Cannot see" tests.** They carry a **control** request from a user who *is* allowed to see the object, and the paired check runs on the control. 6 tests use one.
+- **Redesigned tests.**
+  - The two conflict tests that never exercised conflicts: the PC member now reviews first, then is declared conflicted.
+  - "Clear an assignment": now two assignments, one of them cleared.
+- **Display text dropped.** The potential-conflicts check compares only `uid`, `email` and `type`, not the HTML tooltip.
+
+Kept per feature:
+
+| F00 | F01 | F02 | F03 | F07 | F08 | F13 | F17 | F06 | F11 |
+|---|---|---|---|---|---|---|---|---|---|
+| 4 | 5 | 7 | 9 | 7 | 8 | 8 | 6 | 7 | 7 |
+
+All 68 are deterministic (two runs from a reset), and all pass construction and the paired check (or are NA). The specs pass the leak and coverage checks (`../specs/README.md`). Frozen in `../FROZEN.json`.
+
+The sections below describe the **first run** (59 of 68 kept), kept for the record.
+
 ## Files
 
 | File | What it is |

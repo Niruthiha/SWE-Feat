@@ -10,8 +10,10 @@ For each test (see pilot_tests.py for the format):
   2. Set-up must succeed (HTTP 2xx and ok:true), unless a step says "expect_fail".
   3. Determinism: run twice, each from a fresh reset; the compared answer must be identical.
   4. Paired check (tests with feature-k set-up steps): run again without those steps; the compared answer
+     (or, for a "cannot see" test with a control request by a user who IS allowed to see, the control's answer)
      must differ. NA when a removed step defines a variable a later step needs.
-The compared answer = HTTP status, "ok", and the listed fields. A kept test's answer is recorded in
+The compared answer = HTTP status, "ok", the listed fields, and for error answers the fields named in the
+error list (message_list[].field). Message wording is never compared. A kept test's answer is recorded in
 expected/<id>.json; results go to results.csv.
 
 Run in WSL from the repo root:  python3 HotCrp/tests/runner.py [--only F03] [--no-reset]
@@ -139,9 +141,23 @@ def run_once(t, skip=frozenset()):
         code, res = call(t['check'], env)
     except KeyError as e:
         return None, f'missing variable {e}'
-    ans = {'_status': code, 'ok': res.get('ok', '<absent>')}
-    ans.update({f: get(res, f) for f in t['compare']})
+    ans = answer(code, res, t['compare'])
+    if t.get('control'):
+        try:
+            c2, r2 = call(t['control']['request'], env)
+        except KeyError as e:
+            return None, f'missing variable {e}'
+        ans['_control'] = answer(c2, r2, t['control']['compare'])
     return ans, '; '.join(notes)
+
+
+def answer(code, res, fields):
+    """Compared answer: status, ok, the spec-named fields; for error answers also the fields named in error."""
+    ans = {'_status': code, 'ok': res.get('ok', '<absent>')}
+    ans.update({f: get(res, f) for f in fields})
+    if code >= 400 or res.get('ok') is False:
+        ans['message_list[].field'] = get(res, 'message_list[].field')
+    return ans
 
 
 def construction(t):
@@ -172,7 +188,11 @@ def construction(t):
     if KIND[k] == 'cross-cutting' and cf != k and k not in credited:
         errs.append('cross-cutting test: no set-up step is credited to the feature')
     allowed = {f for g, fs in OUT.items() if ORDER.get(g, 99) <= ORDER[k] for f in fs}
-    bad = [f for f in t['compare'] if f not in allowed]
+    bad = [f for f in t['compare'] + (t.get('control') or {}).get('compare', []) if f not in allowed]
+    if t.get('control'):
+        ctf, ctname = op_feature(t['control']['request']['method'], t['control']['request']['path'].split('?')[0])
+        if ctf is None or ctf not in ORDER or ORDER[ctf] > ORDER[k]:
+            errs.append(f'control {ctname} is not an operation of a feature <= {k}')
     if bad:
         errs.append(f'compares fields not named by specs <= {k}: {bad}')
     return errs, [i for i, f in enumerate(credited) if f == k]
@@ -204,7 +224,12 @@ def main():
         if k_steps:
             reset()
             a3, n3 = run_once(t, skip=frozenset(k_steps))
-            row['paired'] = 'NA (' + n3 + ')' if a3 is None else int(a3 != a1)
+            if a3 is None:
+                row['paired'] = 'NA (' + n3 + ')'
+            elif t.get('control'):          # "cannot see" test: the allowed user's answer must change
+                row['paired'] = int(a3.get('_control') != a1.get('_control'))
+            else:
+                row['paired'] = int(a3 != a1)
         else:
             row['paired'] = 'NA (no feature-k set-up)'
         row['kept'] = int(row['construction'] == 'ok' and row['setup'] == 'ok' and row['deterministic'] == 1

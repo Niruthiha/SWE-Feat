@@ -51,9 +51,13 @@ def get(who, path, **q):
 
 
 T = []
-def test(feature, purpose, steps, check, compare):
-    T.append(dict(id=f'{feature}-{sum(t["feature"] == feature for t in T) + 1:02d}', feature=feature,
-                  purpose=purpose, steps=steps, check=check, compare=compare))
+def test(feature, purpose, steps, check, compare, control=None):
+    """control = (request, fields): a user who IS allowed to see the object; used by "cannot see" tests."""
+    t = dict(id=f'{feature}-{sum(t["feature"] == feature for t in T) + 1:02d}', feature=feature,
+             purpose=purpose, steps=steps, check=check, compare=compare)
+    if control:
+        t['control'] = dict(request=control[0], compare=control[1])
+    T.append(t)
 
 WHO = ['email', 'given_name', 'family_name', 'affiliation', 'roles']
 PAPER = ['paper.pid', 'paper.title', 'paper.abstract', 'paper.status', 'paper.submitted']
@@ -126,12 +130,13 @@ test('F07', 'no match', SEARCH_SETUP, get(C, '/search', q='zebra'), ['ids'])
 TAG_SETUP = [open_submissions(), paper(A1, 'Tagged paper')]
 test('F08', 'PC member adds a tag', TAG_SETUP + [tag(P1, 'interesting')], get(P1, '/${pid}/tags'), ['tags'])
 test('F08', 'another PC member sees a shared tag', TAG_SETUP + [tag(P1, 'interesting')], get(P2, '/${pid}/tags'), ['tags'])
-test('F08', 'a private tag is hidden from others', TAG_SETUP + [tag(P1, '~mine')], get(P2, '/${pid}/tags'), ['tags'])
+test('F08', 'a private tag is hidden from others', TAG_SETUP + [tag(P1, '~mine')], get(P2, '/${pid}/tags'), ['tags'],
+     control=(get(P1, '/${pid}/tags'), ['tags']))
 test('F08', 'search by tag (cross-cutting: search)', TAG_SETUP + [tag(P1, 'hot')], get(P2, '/search', q='#hot'), ['ids'])
 test('F08', 'tags appear on the paper for PC (cross-cutting: papers)', TAG_SETUP + [tag(P1, 'hot')],
      get(P2, '/${pid}/paper'), ['paper.tags'])
 test('F08', 'authors do not see tags (cross-cutting: papers)', TAG_SETUP + [tag(P1, 'hot')],
-     get(A1, '/${pid}/paper'), ['paper.tags'])
+     get(A1, '/${pid}/paper'), ['paper.tags'], control=(get(P2, '/${pid}/paper'), ['paper.tags']))
 test('F08', 'list all tags', TAG_SETUP + [tag(P1, 'alpha'), tag(P2, 'beta')], get(P3, '/alltags'), ['tags'])
 test('F08', 'remove a tag', TAG_SETUP + [tag(P1, 'alpha beta'),
      dict(**{'as': P1}, method='POST', path='/${pid}/tags', form={'remove_tags': 'alpha'})], get(P1, '/${pid}/tags'), ['tags'])
@@ -139,21 +144,23 @@ test('F08', 'remove a tag', TAG_SETUP + [tag(P1, 'alpha beta'),
 # ---- F13 write and read reviews (self-assigned) -----------------------------------------------------------
 REV_SETUP = [open_submissions(), paper(A1, 'Reviewed paper'), open_reviews()]
 REV = ['review.pid', 'review.rtype', 'review.status', 'review.OveMer', 'review.RevExp', 'review.reviewer_email']
-test('F13', 'PC member saves a draft review', REV_SETUP, review(P1, submitted=False), ['rid'] + REV)
+test('F13', 'PC member saves a draft review', REV_SETUP, review(P1, submitted=False), REV)
 test('F13', 'PC member submits a review', REV_SETUP, review(P1, merit=4, expertise=3, text='Solid work.'),
-     ['rid'] + REV + ['review.PapSum'])
+     REV + ['review.PapSum'])
 test('F13', 'review missing required fields stays a draft', REV_SETUP,
      dict(**{'as': P1}, method='POST', path='/review', query={'p': '${pid}'}, json={'OveMer': 2, 'submitted': True}),
      ['review.status', 'review.OveMer', 'review.RevExp'])
 test('F13', 'chair reads all reviews', REV_SETUP + [review(P1, merit=4, expertise=3), review(P2, merit=2, expertise=2)], get(C, '/reviews', p='${pid}'),
      ['reviews[].pid', 'reviews[].status', 'reviews[].OveMer', 'reviews[].RevExp', 'reviews[].reviewer_email'])
 test('F13', 'PC member without own review cannot see reviews yet', REV_SETUP + [review(P1, merit=4, expertise=3)],
-     get(P3, '/reviews', p='${pid}'), ['reviews[].OveMer'])
+     get(P3, '/reviews', p='${pid}'), ['reviews[].OveMer'], control=(get(C, '/reviews', p='${pid}'), ['reviews[].OveMer']))
 test('F13', 'PC member sees others after submitting own', REV_SETUP + [review(P1, merit=4, expertise=3), review(P2, merit=2, expertise=2)],
      get(P2, '/reviews', p='${pid}'), ['reviews[].OveMer', 'reviews[].reviewer_email'])
-test('F13', 'author cannot see reviews', REV_SETUP + [review(P1, merit=4, expertise=3)], get(A1, '/reviews', p='${pid}'), [])
+test('F13', 'author cannot see reviews', REV_SETUP + [review(P1, merit=4, expertise=3)], get(A1, '/reviews', p='${pid}'), [],
+     control=(get(C, '/reviews', p='${pid}'), ['reviews[].OveMer']))
 test('F13', 'self-review refused when self-assignment is off', [open_submissions(), paper(A1, 'Closed paper'),
-     open_reviews(self_assign=False)], review(P1), [])
+     open_reviews(self_assign=False)], review(P1), [],
+     control=(get(C, '/settings'), ['settings.review_open', 'settings.review_self_assign']))
 
 # ---- F17 comments ------------------------------------------------------------------------------------------
 COM_SETUP = [open_submissions(), paper(A1, 'Discussed paper'), open_reviews()]
@@ -166,23 +173,25 @@ test('F17', 'a PC member without a review still sees a reviewer-visibility comme
 test('F17', 'reviewer sees reviewer-visibility comment', COM_SETUP + [review(P2, merit=3, expertise=2), comment(P1, 'Reviewers only.')],
      get(P2, '/comments', p='${pid}'), ['comments[].text'])
 test('F17', 'author cannot see PC comments', COM_SETUP + [comment(P1, 'Internal.')],
-     get(A1, '/comments', p='${pid}'), ['comments[].text'])
+     get(A1, '/comments', p='${pid}'), ['comments[].text'], control=(get(C, '/comments', p='${pid}'), ['comments[].text']))
 test('F17', 'author cannot comment by default', COM_SETUP, comment(A1, 'Please accept.', visibility='au'), [])
 
 # ---- F06 conflicts of interest (cross-cutting) ----------------------------------------------------------------
 CON_SETUP = [open_submissions(), paper(A1, 'Conflicted paper'), open_reviews()]
 test('F06', 'author declares a PC conflict', CON_SETUP + [conflict(A1, P1)], get(A1, '/${pid}/paper'), ['paper.pc_conflicts'])
 test('F06', 'conflicted PC member cannot self-assign a review', CON_SETUP + [conflict(A1, P1)], review(P1), [])
-test('F06', 'conflicted PC member cannot see reviews', CON_SETUP + [review(P2, merit=3, expertise=2), review(P3, merit=4, expertise=3), conflict(A1, P1)],
-     get(P1, '/reviews', p='${pid}'), ['reviews[].OveMer'])
+test('F06', 'a PC member who reviewed, then is declared conflicted, sees only their own review',
+     CON_SETUP + [review(P1, merit=4, expertise=3), review(P2, merit=3, expertise=2), conflict(A1, P1)],
+     get(P1, '/reviews', p='${pid}'), ['reviews[].OveMer', 'reviews[].reviewer_email'])
 test('F06', 'conflicted PC member cannot see tags', CON_SETUP + [tag(P2, 'hot'), conflict(A1, P1)],
      get(P1, '/${pid}/tags'), ['tags'])
-test('F06', 'conflicted PC member cannot see comments', CON_SETUP + [review(P2, merit=3, expertise=2), comment(P2, 'Discuss.'), conflict(A1, P1)],
+test('F06', 'a PC member who reviewed, then is declared conflicted, cannot see comments',
+     CON_SETUP + [review(P1, merit=4, expertise=3), review(P2, merit=3, expertise=2), comment(P2, 'Discuss.'), conflict(A1, P1)],
      get(P1, '/comments', p='${pid}'), ['comments[].text'])
 test('F06', 'conflicted paper and tag search', CON_SETUP + [tag(P2, 'hot'), conflict(A1, P1)], get(P1, '/search', q='#hot'), ['ids'])
 test('F06', 'potential conflicts are suggested', [open_submissions(),
      paper(A1, 'Same-affiliation paper', extra={'authors': [{'email': A1}, {'email': 'someone@usc.edu', 'name': 'Some One', 'affiliation': 'University of Southern California'}]})],
-     get(A1, '/potentialconflicts', p='${pid}'), ['potential_conflicts'])
+     get(A1, '/potentialconflicts', p='${pid}'), ['potential_conflicts[].uid', 'potential_conflicts[].email', 'potential_conflicts[].type'])
 
 # ---- F11 assignments (cross-cutting) ----------------------------------------------------------------------
 ASG_SETUP = [open_submissions(), paper(A1, 'Assigned paper'), open_reviews(self_assign=False)]
@@ -199,7 +208,8 @@ test('F11', 'cannot assign a review to a conflicted PC member', ASG_SETUP + [con
      assign([{'pid': '${pid}', 'action': 'primary', 'email': P1}]), [])
 test('F11', 'PC member cannot make assignments', ASG_SETUP,
      assign([{'pid': '${pid}', 'action': 'primary', 'email': P2}], who=P1), [])
-test('F11', 'clear a review assignment', ASG_SETUP + [assign([{'pid': '${pid}', 'action': 'primary', 'email': P2}]),
+test('F11', 'clear one of two review assignments', ASG_SETUP + [assign([{'pid': '${pid}', 'action': 'primary', 'email': P2},
+     {'pid': '${pid}', 'action': 'primary', 'email': P3}]),
      assign([{'pid': '${pid}', 'action': 'clearreview', 'email': P2}])], get(C, '/reviews', p='${pid}'), ['reviews[].reviewer_email'])
 
 json.dump(T, open(Path(__file__).resolve().parent / 'pilot_tests.json', 'w', encoding='utf-8'), indent=1)

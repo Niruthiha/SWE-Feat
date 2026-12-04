@@ -217,3 +217,16 @@ Only after step 5 works do we write the specs and start agent runs.
 
   Grading runs `tests/runner.py` against the rebuild's server, outside the agent's container.
 - **No separate orchestrator program (decided 2026-12-04).** Claude (this session) runs each feature step by hand, following the rules above: fresh container, reset, new spec plus shared file, agent run, grading with `tests/runner.py`, recording. Each step is logged so it can be repeated exactly. Paid agent runs still need a go-ahead first.
+
+## Round 3 (2026-12-04): specs written, checked and frozen
+
+- **Defaults adopted:**
+  - "cannot see" tests carry a control request;
+  - fixed user ids in the fixture;
+  - only the status, `ok`, the spec-named fields and the error `field` names are compared, never message wording.
+- **Fixture:** users, roles and basic conference set-up only; tests create everything else through the API. The format and loader are in `specs/F00.md`. IDs of created objects are compared only where a spec states the numbering rule, which is papers only.
+- **Specs:** `SHARED.md` and F00 were written by hand. F01–F17 were written by three spec agents from the public API description and docs, plus the recorded examples. Every filled-in claim was probed on the reference, and 10 wrong or missing claims were corrected.
+- **Checks:** leak check 0 hits; coverage check 214 of 214 items covered.
+- **Tests:** 68 of 68 kept.
+- **Frozen:** `FROZEN.json`, 85 files, combined SHA-256 `7cc22370da63d43ef909d0c8aa37789804126750a9dd34a2778a9b1ba822aced`.
+- **Next:** default-condition agent runs, only after the user confirms. Every run first checks `python3 HotCrp/freeze.py --verify`.

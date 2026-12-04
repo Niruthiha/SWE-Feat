@@ -34,13 +34,13 @@ OUT = {
             'papers[].status', 'settings.submission_open', 'settings.submission_done'],
     'F07': ['ids'],
     'F08': ['tags', 'paper.tags'],
-    'F13': ['rid', 'review.pid', 'review.rtype', 'review.status', 'review.OveMer', 'review.RevExp',
+    'F13': ['review.pid', 'review.rtype', 'review.status', 'review.OveMer', 'review.RevExp',
             'review.PapSum', 'review.ComAut', 'review.ComPC', 'review.reviewer_email',
             'reviews[].pid', 'reviews[].status', 'reviews[].OveMer', 'reviews[].RevExp',
             'reviews[].reviewer_email', 'settings.review_open', 'settings.review_self_assign'],
-    'F17': ['cid', 'comment.pid', 'comment.text', 'comment.visibility', 'comment.author_email',
+    'F17': ['comment.pid', 'comment.text', 'comment.visibility', 'comment.author_email',
             'comments[].text', 'comments[].visibility', 'comments[].author_email'],
-    'F06': ['paper.pc_conflicts', 'potential_conflicts'],
+    'F06': ['paper.pc_conflicts', 'potential_conflicts[].uid', 'potential_conflicts[].email', 'potential_conflicts[].type'],
     'F11': [],
 }
 
