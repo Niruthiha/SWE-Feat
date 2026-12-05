@@ -27,6 +27,8 @@ Every answer is a JSON object with a boolean `ok`.
   - `message`: human-readable text;
   - `field`: optional; the name of the request field the message is about.
 
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
   The status codes used:
 
   | Status | Meaning |

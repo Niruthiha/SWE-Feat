@@ -7,7 +7,7 @@ Frozen: specs/*.md (what the agent sees), tests/pilot_tests.json, tests/expected
 tests/runner.py, and the fixture the rebuild loads (reference/state/fixture/*.json; not in git because it holds
 tokens, so only its hash is recorded). Also recorded: the pinned HotCRP commit.
 """
-import hashlib, json, sys, datetime
+import hashlib, json, os, sys, datetime
 from pathlib import Path
 
 H = Path(__file__).resolve().parent
@@ -29,6 +29,6 @@ if '--verify' in sys.argv:
     print('frozen hash', old['combined_sha256'][:16], '| now', combined[:16], '|', 'OK' if not changed else f'CHANGED: {changed}')
     sys.exit(1 if changed else 0)
 commit = (H / 'reference/setup.sh').read_text().split('HOTCRP_COMMIT=')[1].split()[0]
-json.dump(dict(frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), hotcrp_commit=commit,
+json.dump(dict(spec_version=int(os.environ.get('SPEC_VERSION', '1')), frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), hotcrp_commit=commit,
                n_files=len(files), combined_sha256=combined, files=files), open(out, 'w', encoding='utf-8'), indent=1)
 print(f'frozen {len(files)} files; combined sha256 {combined}')

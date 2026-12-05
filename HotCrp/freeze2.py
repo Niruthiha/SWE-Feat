@@ -7,7 +7,7 @@ Frozen per batch: specs/batchNN/*.md (what the agent sees), tests2/batchNN/tests
 tests2/batchNN/features_batch.json. The shared machinery (runner, registry, grader, run script) is frozen separately
 by freeze_machinery.py, so changing it never invalidates a batch. The pilot freeze (FROZEN.json) never changes.
 """
-import hashlib, json, sys, datetime
+import hashlib, json, os, sys, datetime
 from pathlib import Path
 
 H = Path(__file__).resolve().parent
@@ -28,6 +28,6 @@ if '--verify' in sys.argv:
     changed = sorted(k for k in set(old['files']) | set(files) if old['files'].get(k) != files.get(k))
     print(f'{b} frozen', old['combined_sha256'][:16], '| now', combined[:16], '|', 'OK' if not changed else f'CHANGED: {changed}')
     sys.exit(1 if changed else 0)
-json.dump(dict(batch=b, frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+json.dump(dict(spec_version=int(os.environ.get('SPEC_VERSION', '1')), batch=b, frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
                n_files=len(files), combined_sha256=combined, files=files), open(out, 'w', encoding='utf-8'), indent=1)
 print(f'{b}: frozen {len(files)} files; combined sha256 {combined}')

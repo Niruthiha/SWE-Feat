@@ -16,13 +16,24 @@ set -euo pipefail
 [ -f "$(dirname "$0")/prompt_$1.txt" ] || { echo "no prompt_$1.txt" >&2; exit 2; }
 COND=$1; K=$2
 HERE=$(realpath "$(dirname "$0")"); HC=$(realpath "$HERE/..")
+# Spec version (PLAN "Spec versions"): version 1 runs live in runs/<cond>/, later versions in runs/v<N>/<cond>/.
+# Every frozen input must declare this version (FROZEN*.json "spec_version"; files without it are version 1).
+SPEC_VERSION=${SPEC_VERSION:-1}
+if [ "$SPEC_VERSION" = 1 ]; then RD=$HERE/$COND; BASE=$HOME/features/hotcrp-runs/$COND
+else RD=$HERE/v$SPEC_VERSION/$COND; BASE=$HOME/features/hotcrp-runs/v$SPEC_VERSION/$COND; fi
+python3 - "$HC" "$SPEC_VERSION" <<'PY' || exit 6
+import glob, json, sys
+bad = [p for p in sorted(glob.glob(sys.argv[1] + '/FROZEN*.json')) if str(json.load(open(p)).get('spec_version', 1)) != sys.argv[2]]
+if bad:
+    sys.exit(f'frozen inputs are not spec version {sys.argv[2]}: {bad}')
+PY
 mapfile -t ORDER < <(python3 -c "import json;[print(f['id']) for f in json.load(open('$HC/tests2/features.json'))]")
 F=${ORDER[$K]}
 read -r BATCH SIZE < <(python3 -c "import json;f=[x for x in json.load(open('$HC/tests2/features.json')) if x['id']=='$F'][0];print(f.get('batch') or 0, f.get('size') or '-')")
 if [ "$BATCH" = 0 ]; then SPEC="$HC/specs/$F.md"; else SPEC="$HC/specs/$(printf 'batch%02d' "$BATCH")/$F.md"; fi
 [ -f "$SPEC" ] || { echo "no spec $SPEC" >&2; exit 3; }
-BASE=$HOME/features/hotcrp-runs/$COND; WS=$BASE/workspace; SNAP=$BASE/after; mkdir -p "$WS" "$SNAP"
-if [ "$K" -lt 10 ]; then LOG=$HERE/$COND/$(printf '%02d' "$K")-$F; else LOG=$HERE/$COND/$(printf '%03d' "$K")-$F; fi
+WS=$BASE/workspace; SNAP=$BASE/after; mkdir -p "$WS" "$SNAP"
+if [ "$K" -lt 10 ]; then LOG=$RD/$(printf '%02d' "$K")-$F; else LOG=$RD/$(printf '%03d' "$K")-$F; fi
 mkdir -p "$LOG"
 IMAGE=hotcrp-agent:1; MODEL=claude-opus-5-5
 # Working context window (user, 2026-12-04): 100k tokens, the CLI minimum. Claude Code summarises older history
@@ -105,6 +116,8 @@ docker exec --user 1000:1000 "$C" claude --version > "$LOG/cli_version.txt" 2>&1
 { echo "context window: $(docker exec "$C" printenv CLAUDE_CODE_AUTO_COMPACT_WINDOW)"
   echo "image: $IMAGE $(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "egress allowlist (agent): $(docker exec scb-egress-agent cat /etc/tinyproxy/filter 2>/dev/null | tr '\n' ' ')"
+  echo "spec version: $SPEC_VERSION"
+  echo "frozen inputs: $(cat "$HC"/FROZEN*.json | sha256sum | cut -d' ' -f1)"
   echo "machinery: $(python3 -c "import json;print(json.load(open('$HC/FROZEN_machinery.json'))['combined_sha256'])")"
   echo "home: $(docker exec --user 1000:1000 "$C" bash -c 'ls -A ~/.claude')"
   echo "work: $(docker exec --user 1000:1000 "$C" bash -c 'ls -A /work | tr "\n" " "')"; } > "$LOG/isolation.txt"
@@ -174,7 +187,7 @@ grade "$LOG/grade.json" "$F"
 
 # 6. measures + snapshots
 tar cf "$LOG/code_snapshot.tar" --owner=0 --group=0 --numeric-owner -C "$WS" --exclude=.venv --exclude=venv --exclude=__pycache__ --exclude='*.pyc' --exclude=data . 2>/dev/null || true
-CTX_WINDOW="$CTX_WINDOW" BATCH="$BATCH" SIZE="$SIZE" python3 - "$LOG" "$WS" "$F" "$K" "$HERE/$COND/summary_v2.tsv" <<'PY'
+CTX_WINDOW="$CTX_WINDOW" BATCH="$BATCH" SIZE="$SIZE" python3 - "$LOG" "$WS" "$F" "$K" "$RD/summary_v2.tsv" <<'PY'
 import json, os, sys
 log, ws, f, k, summ = sys.argv[1:6]
 res, calls, sub_calls, peak, compactions = {}, 0, 0, 0, 0

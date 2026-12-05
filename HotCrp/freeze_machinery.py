@@ -8,7 +8,7 @@ Every run step verifies this and records the machinery hash in its isolation.txt
 version of the runner, registry, grader, run script, prompt template and image recipe produced it. Batch freezes
 (freeze2.py) cover only a batch's specs and tests, so a machinery change never invalidates them.
 """
-import hashlib, json, shutil, sys, datetime
+import hashlib, json, os, shutil, sys, datetime
 from pathlib import Path
 
 H = Path(__file__).resolve().parent
@@ -33,6 +33,6 @@ if out.exists():
     prev = json.load(open(out, encoding='utf-8'))
     (H / 'machinery_versions').mkdir(exist_ok=True)
     shutil.copy(out, H / 'machinery_versions' / f"{prev['combined_sha256'][:16]}.json")
-json.dump(dict(frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), n_files=len(files),
+json.dump(dict(spec_version=int(os.environ.get('SPEC_VERSION', '1')), frozen_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'), n_files=len(files),
                combined_sha256=combined, files=files), open(out, 'w', encoding='utf-8'), indent=1)
 print(f'machinery: frozen {len(files)} files; combined sha256 {combined}')
