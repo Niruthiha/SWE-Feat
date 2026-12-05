@@ -40,7 +40,7 @@ _by_id = {f['id']: f for f in FEATS}
 for _frag in sorted(HERE.glob('batch*/features_batch.json')):
     for _e in json.load(open(_frag, encoding='utf-8')):
         _f = _by_id[_e['id']]
-        for _k in ('out', 'in', 'ops', 'actions', 'keywords'):
+        for _k in ('out', 'in', 'ops', 'actions', 'keywords', 'scopes'):
             if _k in _e:
                 _f[_k] = list(dict.fromkeys(_f.get(_k, []) + _e[_k]))
 ORDER = {f['id']: i for i, f in enumerate(FEATS)}
@@ -56,6 +56,8 @@ for f in FEATS:
         VALUE_FEATURE.setdefault(('action', a), f['id'])
     for kw in f.get('keywords', []):
         VALUE_FEATURE.setdefault(('keyword', kw), f['id'])
+    for sc in f.get('scopes', []):                    # search scopes: values of the `t` parameter
+        VALUE_FEATURE.setdefault(('scope', sc), f['id'])
 OPS = []
 for f in FEATS:
     for op in f.get('ops', []):
@@ -96,11 +98,18 @@ def sent_keys(step):
 
 def step_values(step):
     """Values that identify a feature: assignment actions (rows sent to /assign) and search keywords in `q`
-    (`word:` prefixes and `#` for tag search)."""
+    (`word:` prefixes and `#` for tag search), search actions sent to /searchaction, and scope values of `t`."""
     vals = []
     body = step.get('json')
     if step['path'].split('?')[0] == '/assign' and isinstance(body, list):
         vals += [('action', r['action']) for r in body if isinstance(r, dict) and isinstance(r.get('action'), str)]
+    if step['path'].split('?')[0] == '/searchaction':  # the search action named by the `action` parameter
+        a = (step.get('form') or {}).get('action') or (step.get('query') or {}).get('action')
+        if isinstance(a, str):
+            vals.append(('action', a))
+    sc = (step.get('query') or {}).get('t')
+    if isinstance(sc, str) and sc not in ('s', 'a'):  # F07's scopes (submitted papers, own papers) need no credit
+        vals.append(('scope', sc))
     q = (step.get('query') or {}).get('q')
     if isinstance(q, str):
         vals += [('keyword', m + ':') for m in re.findall(r'(?<![\w#~])([a-z][a-z_-]*):', q)]
@@ -164,9 +173,11 @@ def call(step, env):
     except urllib.error.HTTPError as e:
         code, txt = e.code, e.read().decode(errors='replace')
     try:
-        return code, json.loads(txt)
+        parsed = json.loads(txt)
     except ValueError:
         return code, {'_raw': txt[:2000]}
+    # an answer that is a JSON array (e.g. multi-paper downloads) is wrapped so fields can address it as `_list[]...`
+    return code, parsed if isinstance(parsed, dict) else {'_list': parsed}
 
 
 def get(obj, path):
