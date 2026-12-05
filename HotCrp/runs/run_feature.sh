@@ -13,6 +13,7 @@
 #   5. grade all features <= k in a separate grading container the agent never sees;
 #   6. measures (cost, tool calls, peak context, compactions, code size, size label), code snapshot, workspace snapshot.
 set -euo pipefail
+[ -f "$(dirname "$0")/prompt_$1.txt" ] || { echo "no prompt_$1.txt" >&2; exit 2; }
 COND=$1; K=$2
 HERE=$(realpath "$(dirname "$0")"); HC=$(realpath "$HERE/..")
 mapfile -t ORDER < <(python3 -c "import json;[print(f['id']) for f in json.load(open('$HC/tests2/features.json'))]")
@@ -82,7 +83,7 @@ if [ "$K" -gt 0 ]; then
 fi
 
 # 3. prompt: SlopCodeBench default template + SHARED.md + this feature's spec
-python3 - "$HERE/prompt_default.txt" "$HC/specs/SHARED.md" "$SPEC" "$K" > "$LOG/prompt.txt" <<'PY'
+python3 - "$HERE/prompt_$COND.txt" "$HC/specs/SHARED.md" "$SPEC" "$K" > "$LOG/prompt.txt" <<'PY'
 import sys
 tpl, shared, spec, k = open(sys.argv[1]).read(), open(sys.argv[2]).read(), open(sys.argv[3]).read(), int(sys.argv[4])
 cont = ("Use a virtual environment and ensure that a `requirements.txt` is present with any dependencies you need to solve the problem."

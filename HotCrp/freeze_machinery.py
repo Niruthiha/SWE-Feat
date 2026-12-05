@@ -13,7 +13,8 @@ from pathlib import Path
 
 H = Path(__file__).resolve().parent
 FILES = [H / 'tests2/runner2.py', H / 'tests2/features.json', H / 'tests2/check_coverage2.py', H / 'runs/grade2.py',
-         H / 'runs/run_feature.sh', H / 'runs/run_condition.sh', H / 'runs/prompt_default.txt', H / 'runs/Dockerfile.agent']
+         H / 'runs/run_feature.sh', H / 'runs/run_condition.sh', H / 'runs/prompt_default.txt', H / 'runs/prompt_modular.txt',
+         H / 'runs/Dockerfile.agent']
 
 
 def sha(p):

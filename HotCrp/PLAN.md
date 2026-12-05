@@ -110,7 +110,33 @@ Most features only make sense on top of earlier ones. Reviewer anonymity, for ex
 3. **Automatic checks:**
    - *leak check* (`specs/check_leak.py`): no internal HotCRP name (from its code) may appear in a spec. Public API names, and names the API itself returns in recorded answers, are allowed;
    - *coverage check* (`tests2/check_coverage2.py`): everything a test sends, checks or relies on must be named in the specs up to feature k (fields, request keys, error fields, operations, search keywords, assignment actions, setting values).
-4. **When a later batch finds an earlier spec wrong:** if that batch has not been run yet, the spec is corrected and re-frozen. Otherwise the later feature states the correction under "Changes to earlier features".
+4. **When a later batch finds an earlier spec wrong:** if that batch has not been run yet, the spec is corrected and re-frozen. Otherwise the later feature states the correction under "Changes to earlier features". *(Version 1 rule; from version 2 on, see "Spec versions" below.)*
+5. **Rules added after the version-1 default run (2026-12-05).** Each comes from a failure that the checks above missed:
+   - **A correction is complete and scoped.** It states the whole rule in one feature: the kinds of request it covers, and the ones it does not. It is never split across features with "see N0xx" (F17-03: split between N081 and N084). It never widens a rule beyond what the evidence shows (N058-02: the N059 correction covered every body type, not just JSON/form).
+   - **A set-up step relies only on stated behaviour.** It must be backed by a rule that a spec states for that kind of request, that user and that target. A name that appears somewhere in a spec is not enough, and neither is an example's scene-setting (N093: a plain `review` row for a user with no PC role).
+   - **Spec-only prediction check** (`predict/`), a stronger check for the second rule:
+     - A separate agent in a sealed container sees only `SHARED.md`, the specs up to feature k, the users, and feature k's tests. The tests have no recorded answers and no `purpose` text.
+     - It predicts every answer: each set-up step's success, the check's status, `ok` and compared fields, the control, and invariant assertions. Wherever the specs don't determine a value it must write `UNSPECIFIED` and name the gap.
+     - `predict/compare.py` flags every test with a mismatch, an `UNSPECIFIED` value or a noted gap. A noted gap is flagged even when the prediction is right, because a right guess can hide a gap.
+     - Each flag is reviewed and classed: spec gap (fix the spec), test defect (fix the test) or predictor error (no change).
+     - Validated on N093 before the full run: all 9 tests were flagged at the failing set-up step.
+
+### 7. Spec versions
+
+- **Specs and tests are versioned, never edited silently.** Version 1 is the set frozen before the default run; it is kept as the git tag `specs-v1` and its freeze records live in `versions/v1/`. Version 2 adds the fixes from the prediction check and the rules above. Every change is listed with its reason in `versions/CHANGES_v2.md`.
+- **All three designs (default, modular, Parnas) run on the same version.** Modular and Parnas run only on version 2.
+- **A run on an older version is rerun from the first affected feature**, because later code builds on earlier code. The code snapshot after step k−1 of the old run is the starting point, so steps before the first changed feature are shared.
+- Tests that check a quirk of the reference rather than a stated behaviour are dropped (`runs/DROPPED.txt`: N101-05, N101-07, two tracker quirks). Dropped tests are left out of every report, version-1 results included.
+
+### 8. Reporting: failures by cause
+
+Every run report (`runs/report.py <run>` → `REPORT.md`, `report.csv`, `cost_chart.svg`) gives, per feature:
+- cost, tool calls and compactions;
+- new tests passed, and pass or fail (fail = any graded test fails after the step);
+- failures by cause: **agent** (the spec states it; the code doesn't do it), **spec** (the spec is missing, wrong or misleading), **test** (the test relies on unstated behaviour or is otherwise invalid);
+- code size, and the share of the existing code the agent read.
+
+Causes are reviewed by hand (`runs/<run>/CAUSES.csv`); any failure without a cause is shown as "unreviewed". The spec and test counts measure how much human work the pipeline still needs. The prediction-check flags, and how each was classed, are reported alongside them (`predict/v<N>/`).
 
 ### 6. Freezing and running
 
