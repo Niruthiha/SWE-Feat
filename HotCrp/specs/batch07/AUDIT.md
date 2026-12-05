@@ -182,3 +182,7 @@ Disagreement N066-05 fixed (see Summary).
 ## Tests recommended for dropping
 
 None. Every recorded answer now follows from a stated rule that held on all new arrangements.
+
+## Post-freeze correction (2026-12-04, before any run used batch 7)
+
+The batch 11 audit found that F13's "absent `submitted` saves a draft" is wrong: a body without `submitted` and with every required field set is saved as complete. The correction was added to N059's "Changes to earlier features" (the first unrun spec that writes reviews) and batch 7 re-frozen. No batch-7 test changes.
