@@ -1,0 +1,163 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N079 · Revealing authors of accepted papers (cross-cutting, S)
+
+## Goal
+
+In a blind conference (N008) the committee does not know who wrote a paper while it is being reviewed. Once a paper is accepted and the authors have been told, there is little reason to keep its authors hidden. This feature adds a setting, on by default, that shows PC members the authors of accepted papers once the decision has been released to the authors.
+
+## Interface
+
+### Setting `accepted_author_visibility` (`GET /settings`, `POST /settings`)
+
+`settings.accepted_author_visibility` / `accepted_author_visibility` is a boolean. **Default `true`.** `GET /settings` reports it as `true` or `false`. A value that is not a boolean (for example `"maybe"`) is refused as in N001: HTTP 200, `ok: false`, `valid: false`, field `accepted_author_visibility`, nothing saved.
+
+### The rule
+
+N008 defines when a PC member "may see the paper's authors". This feature adds one more case. While `accepted_author_visibility` is `true`, a PC member (not an author of the paper, not a chair) also may see the authors of a paper when **both** hold:
+
+1. the paper's decision is an accept-class decision (N073), for example `Accepted`;
+2. that decision is **visible to the paper's authors** (N075): `decision_visibility_author` is `yes`, or it is `condition` and the paper matches `decision_visibility_author_condition`.
+
+Notes:
+- A decision visible only to reviewers (`decision_visibility_reviewer` `yes` or `unconflicted`, with `decision_visibility_author` `no`) is **not enough**.
+- Papers with a reject-class (or no) decision stay blind.
+- **External reviewers** (no PC role): one who has **submitted** his review of the paper (and so sees its decision, N075) also sees its authors when 1–2 hold and the setting is `true` (`paper.authors`, `paper.pc_conflicts`, `au:` matches); with the setting `false` he does not. Before submitting his review he sees neither the decision nor the authors.
+- The rule also applies under `author_visibility` `blind_until_review` (to a member without a submitted review) and `optional` (to a paper without `nonblind`), as observed.
+- Chairs and the paper's own authors see the authors anyway (F03, N008).
+- With the setting `false`, only N008's rules apply.
+
+### What the rule reveals (`GET /{p}/paper`, `GET /papers`, `GET /search`)
+
+When the rule lets a PC member see a paper's authors, everything N008 ties to "may see the paper's authors" follows for that paper:
+
+| Where | Effect |
+|---|---|
+| `paper.authors` (incl. `paper.authors[].email`), `paper.contacts` | present |
+| `paper.pc_conflicts` | present (under the default `conflict_visibility`, N071), e.g. `{"jj@cse.ucsc.edu": "administrative"}` for a conflict the chair entered through `/assign` (F06) |
+| `au:` searches and plain words matching an author (`kohler`) | match the paper |
+| `GET /papers` | the paper's entry carries `authors`; other entries stay without |
+| `conflict:any` and other conflict searches (N071) | match the paper by its PC conflicts |
+
+When the rule does not apply (setting `false`, or one of conditions 1–2 fails), these stay hidden from the PC member as in N008 and N071: `paper.authors`, `paper.contacts` and `paper.pc_conflicts` are **absent**, and `au:kohler` and `conflict:any` skip the paper. The paper's decision itself stays visible to the PC member according to N075.
+
+## Changes to earlier features
+
+- **Submission anonymity (N008):** "`blind`: PC members never see authors" no longer holds: a PC member also sees the authors of an accepted paper whose decision is visible to its authors, while `accepted_author_visibility` is `true` (the default). With `decision_visibility_author` at its default `no`, nothing changes.
+- **Search (`au:`, N008) and conflict search (N071):** follow the widened rule.
+- **PC conflicts (`paper.pc_conflicts`, N008, N071):** follow the widened rule.
+- **Settings (F01, N001):** new setting `accepted_author_visibility`.
+
+## Who may use it
+
+- **The setting:** chairs only (F01).
+- **What is revealed:** PC members, and external reviewers after submitting their review, as above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| non-boolean value (`"maybe"`) | 200 | false, `valid: false` | `accepted_author_visibility` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example submissions are blind (the default). Eddie Kohler has submitted papers 1, 2 and 3, and reviewing is open. The chair has set paper 1 to `Accepted` and paper 2 to `Rejected`, entered a conflict between paper 1 and J. J. Garcia-Luna-Aceves, and set `decision_visibility_author` to `yes`:
+
+```
+POST /api/assign   [{"pid": 1, "action": "decision", "decision": "Accepted"}, {"pid": 2, "action": "decision", "decision": "Rejected"}]   (as Jane Chair, chair)
+POST /api/assign   [{"pid": 1, "action": "conflict", "email": "jj@cse.ucsc.edu"}]        (as Jane Chair)
+POST /api/settings   {"decision_visibility_author": "yes"}        (as Jane Chair)
+```
+
+With the default (`true`), a PC member sees paper 1's authors but not paper 2's, and `au:kohler` finds paper 1 only:
+
+```
+GET /api/1/paper        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"authors": [{"email": "kohler@seas.harvard.edu", ...}], "decision": "Accepted", ...}, ...}
+GET /api/2/paper        (as Deborah Estrin)
+→ 200 {"ok": true, "paper": {...}, ...}        (no authors)
+```
+
+Turned off, paper 1 is blind again for the PC:
+
+```
+POST /api/settings   {"accepted_author_visibility": false}        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "settings": {"accepted_author_visibility": false, ...}, ...}
+GET /api/1/paper        (as Deborah Estrin)
+→ 200 {"ok": true, "paper": {"decision": "Accepted", ...}, ...}        (no authors)
+GET /api/search?q=au:kohler        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=conflict:any        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/1/paper        (as Christophe Diot, pc)
+→ 200 {"ok": true, "paper": {...}, ...}        (no pc_conflicts)
+```
+
+A non-boolean value:
+
+```
+POST /api/settings   {"accepted_author_visibility": "maybe"}        (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "accepted_author_visibility", ...}], ...}
+```

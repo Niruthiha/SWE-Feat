@@ -1,0 +1,160 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N077 · Review anonymity (cross-cutting, S)
+
+## Goal
+
+Authors who may read their reviews (N076) normally do not learn who wrote them. Some conferences publish reviewer names, and some let each reviewer choose. This feature adds a setting for the conference's review anonymity policy and a per-review choice for reviewers when the policy allows one.
+
+## Interface
+
+### Setting `review_blind` (`GET /settings`, `POST /settings`)
+
+`settings.review_blind` / `review_blind` is one of:
+
+| Value | Reviews are anonymous to authors … |
+|---|---|
+| `blind` (**default**) | always. The reviewer's choice is ignored |
+| `open` | never. The reviewer's choice is ignored |
+| `optional` | only when the reviewer asked for it: the review was saved with `blind: true` |
+
+Any other value (for example `"maybe"`) is refused as in N001 (HTTP 200, `ok: false`, `valid: false`, nothing saved).
+
+### Request key `blind` (`POST /review`)
+
+`blind` is a boolean key of the review body (JSON), sent with the field values:
+
+- Under `optional`: `true` makes the review anonymous. `false` makes it named, and so does **leaving the key out**: a review saved without `blind` is not anonymous.
+- Under `blind` and `open`: the key is accepted and ignored. `blind: false` under `blind` still gives an anonymous review; `blind: true` under `open` still gives a named one.
+- Reviews saved while the setting was `blind` (with `blind: false` or without the key) stayed anonymous after the setting was changed to `optional`.
+
+### Effect on review objects (`GET /reviews`, `GET /{p}/review`)
+
+| Response field | Meaning |
+|---|---|
+| `reviews[].blind`, `review.blind` | `true` on a review that is anonymous, for every caller who reads it (chairs and reviewers too). **Absent** (not `false`) on a review that is not anonymous, and therefore on every review under `open` |
+
+What the **author** of the paper sees (reviews visible to her under N076):
+
+| Review | `blind` | `reviewer_email` | `reviewer` (display name) |
+|---|---|---|---|
+| anonymous | `true` | absent | absent |
+| not anonymous | absent | the reviewer's email | present; its text is not checked |
+
+This holds both in the list (`GET /reviews?p=N`) and for one review read by ordinal (`GET /{p}/review?r=A`).
+
+Under `open` the chair's list carries no `blind` key either, on complete reviews and on assigned reviews not yet started. The chair keeps seeing every `reviewer_email`, under every value. So did reviewers who may read the paper's other reviews (a PC member and an external reviewer, each after submitting a review), under `blind` and `open` alike; in these observations `review_blind` changed only what authors see of identities. Which reviews a PC member or external reviewer may read is still decided by N052, N053 and N063.
+
+## Changes to earlier features
+
+- **Authors see their reviews (N076):** N076 leaves out `reviewer` and `reviewer_email` for authors. That holds only under the default `blind` and for anonymous reviews under `optional`. Under `open`, and for reviews saved without `blind: true` under `optional`, the author sees `reviewer_email` (and `reviewer`), and the review has no `blind` key.
+- **Reviews (F13, `POST /review`):** new body key `blind`.
+- **Review objects (F13):** new field `blind`, present only on anonymous reviews.
+- **Settings (F01, N001):** new setting `review_blind`.
+
+## Who may use it
+
+- **`review_blind`:** chairs only (F01).
+- **`blind`:** whoever may write the review (F13).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown `review_blind` value (`"maybe"`) | 200 | false, `valid: false` | `review_blind` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example papers 1 and 2 are submitted by Eddie Kohler, reviewing is open, Deborah Estrin and George Varghese have primary review assignments for paper 1, and the chair has set `review_visibility_author` to `yes` (N076).
+
+`optional`: Estrin asks for anonymity, Varghese does not:
+
+```
+POST /api/settings   {"review_visibility_author": "yes", "review_blind": "optional"}        (as Jane Chair, chair)
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "blind": true, "submitted": true}        (as Deborah Estrin, pc)
+POST /api/review?p=1   JSON {"OveMer": 4, "RevExp": 2, "blind": false, "submitted": true}       (as George Varghese, pc)
+GET /api/reviews?p=1        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "blind": true, ...},
+        {"ordinal": "B", "reviewer_email": "varghese@ccrc.wustl.edu", ...}]}
+```
+
+`open`: Estrin's `blind: true` is ignored, and the author reads her review by ordinal:
+
+```
+POST /api/settings   {"review_visibility_author": "yes", "review_blind": "open"}        (as Jane Chair)
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "blind": true, "submitted": true}        (as Deborah Estrin)
+GET /api/1/review?r=A        (as Eddie Kohler)
+→ 200 {"ok": true, "review": {"ordinal": "A", "reviewer_email": "estrin@usc.edu", ...}}        (no blind)
+```
+
+The default `blind`: Estrin's `blind: false` is ignored:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "blind": false, "submitted": true}        (as Deborah Estrin)
+GET /api/reviews?p=1        (as Eddie Kohler)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "blind": true, ...}]}        (no reviewer_email)
+GET /api/settings        (as Jane Chair, after {"review_blind": "optional"})
+→ 200 {"ok": true, "settings": {"review_blind": "optional", ...}, ...}
+```

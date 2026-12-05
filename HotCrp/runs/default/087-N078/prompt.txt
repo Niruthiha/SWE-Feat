@@ -1,0 +1,158 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N078 · Review field visibility and conditions (cross-cutting, M)
+
+## Goal
+
+Not every part of a review is meant for everyone. Some comments are for the committee only, some only for the chairs, and some should reach authors only once they know the decision. Some fields make sense only for certain papers. This feature lets chairs set, for each review field, who may see it (its visibility) and on which papers it is on the form at all (its condition).
+
+## Interface
+
+### Components `visibility` and `condition` of setting `rf` (`GET /settings`, `POST /settings`)
+
+N051's review-field objects gain two components, sent nested in `rf` entries (request keys `rf[].visibility`, `rf[].condition`). Change an existing field by its `id`, as in N051; fields not mentioned keep their values. Two fields may be changed in one request: `{"rf": [{"id": "t01", "visibility": "pconly"}, {"id": "t03", "visibility": "admin"}]}`.
+
+| Component | Meaning |
+|---|---|
+| `visibility` | who may see the field's value in other people's reviews: `au`, `audec`, `re`, `pconly` or `admin` (table below) |
+| `condition` | a search (as in `GET /search`). The field is on the form only for papers that match it. `all` means every paper, e.g. `"condition": "#x"` (papers tagged `x`) |
+
+**Visibility values.** "External reviewer" means one who may read the paper's other reviews (N063, after his own review); "PC member" one who may read them (N052).
+
+| `visibility` | Author (reviews visible under N076) | External reviewer | PC member | Chair |
+|---|---|---|---|---|
+| `au` | yes | yes | yes | yes |
+| `audec` | only once the paper's decision is visible to her (N075) | yes | yes | yes |
+| `re` | no | yes | yes | yes |
+| `pconly` | no | no | yes | yes |
+| `admin` | no | no | no | yes |
+
+- A reviewer always sees every field of **her own** review, whatever its visibility.
+- A field the caller may not see is **absent** from the review object (`reviews[].PapSum`, `reviews[].ComAut`, `reviews[].ComPC`, and the same under `review.`). A visible field that was never filled in is `null`.
+
+**Defaults:** every default field has condition `all`. `s01` Overall merit, `s02` Reviewer expertise, `t01` Paper summary and `t02` Comments for authors have visibility `au`; `t03` Comments for PC has `re`.
+
+**Reporting:** `settings.rf` lists the fields in form order with `settings.rf[].id`, `settings.rf[].visibility` and `settings.rf[].condition`. After `{"rf": [{"id": "t01", "visibility": "audec"}, {"id": "s02", "condition": "#x"}]}`: ids `["s01", "s02", "t01", "t02", "t03"]`, visibilities `["au", "au", "audec", "au", "re"]`, conditions `["all", "#x", "all", "all", "all"]`.
+
+**Validation:** an unknown visibility (for example `"everyone"`) is refused as in N001 (HTTP 200, `ok: false`, `valid: false`, nothing saved), with field `rf/N/visibility` (`N` as in N051). A condition with an unknown keyword (`"bogusword:3"`) is saved as written (`ok: true`) with warnings on fields `rf/N/condition/condition` and `rf/N/condition/presence`; it then matched no paper, so the field was absent from every review for every caller. An empty condition is reported as `all`.
+
+### Effect of a condition (`POST /review`, `GET /reviews`, `GET /{p}/review`)
+
+On a paper that does not match a field's condition:
+- the field is not part of the review form. A review submitted without it is `complete`, even when the field is `required` (Overall merit included);
+- the field's key is **absent** from that paper's review objects, for every caller: chairs, the review's own author, other reviewers and the paper's authors.
+
+## Changes to earlier features
+
+- **Custom review form (N051):** `visibility` and `condition`, "not specified" there, are now specified. A new field's `visibility` still defaults to `re`.
+- **Reviews (F13), PC and external reviewers' view (N052, N063):** review objects omit the fields hidden from the caller by their visibility. Before, every reviewer who could read a review saw all its fields. Under the defaults nothing changes for PC members and external reviewers.
+- **Authors see their reviews (N076):** which fields an author sees now follows each field's visibility: only `au` fields, and `audec` fields once the decision is visible to her. By default this is all fields but Comments for PC (`re`), as N076 says.
+- **Completeness (F13, N051):** required fields that are not on a paper's form do not count.
+
+## Who may use it
+
+- **`visibility`, `condition`:** chairs only (settings, F01).
+- **Field values:** whoever may read the review, limited by the table above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown visibility (`{"rf": [{"id": "t01", "visibility": "everyone"}]}`) | 200 | false, `valid: false` | `rf/1/visibility` |
+| unknown keyword in a condition | 200 | true (saved, warnings) | `rf/1/condition/condition`, `rf/1/condition/presence` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In the first two examples papers 1 and 2 are submitted by Eddie Kohler, reviewing is open, Deborah Estrin and George Varghese (pc) are primary reviewers of paper 1 and Van Jacobson its external reviewer, and `review_visibility_author` is `yes`. All three submitted complete reviews (A, B, C). Only Estrin's (A) fills `PapSum` `"Summary text"`, `ComAut` `"For authors"` and `ComPC` `"For PC only"`.
+
+A PC member sees a `pconly` field of another review but not an `admin` field. His own review keeps both:
+
+```
+POST /api/settings   {"rf": [{"id": "t01", "visibility": "pconly"}, {"id": "t03", "visibility": "admin"}]}   (as Jane Chair, chair)
+GET /api/reviews?p=1        (as George Varghese, pc)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "PapSum": "Summary text\n", "ComAut": "For authors\n", ...},
+        {"ordinal": "B", "PapSum": null, "ComAut": null, "ComPC": null, ...},
+        {"ordinal": "C", "PapSum": null, "ComAut": null, ...}]}        (no ComPC in A and C)
+```
+
+An `audec` field reaches the author once the decision is visible to her. A `pconly` field never does:
+
+```
+POST /api/settings   {"rf": [{"id": "t01", "visibility": "audec"}, {"id": "t02", "visibility": "pconly"}]}   (as Jane Chair)
+POST /api/1/decision   FORM decision=Accepted        (as Jane Chair)
+POST /api/settings   {"decision_visibility_author": "yes"}        (as Jane Chair)
+GET /api/reviews?p=1        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "PapSum": "Summary text\n", ...},
+        {"ordinal": "B", "PapSum": null, ...}, {"ordinal": "C", "PapSum": null, ...}]}        (no ComAut, no ComPC)
+```
+
+A condition: paper 1 is tagged `x`, Estrin reviews papers 1 and 2:
+
+```
+POST /api/settings   {"rf": [{"id": "s01", "condition": "#x"}]}        (as Jane Chair)
+POST /api/review?p=2   JSON {"RevExp": 2, "submitted": true}        (as Deborah Estrin, pc)
+GET /api/reviews?p=2        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"status": "complete", "RevExp": 2, ...}]}        (no OveMer)
+```
