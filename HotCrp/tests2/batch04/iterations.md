@@ -68,3 +68,7 @@ runner2 itself was not changed.
 
 - Written: 86 in `tests.json` and 7 in `pending/tests.json`.
 - Kept: 86 (85 recorded, 1 invariant). Dropped: 0 in the final run.
+
+## Dropped after the spec audit (2026-12-04)
+
+N040-03 (irv exact order), N040-04 (range exact values) and N040-05 (randomwalk exact order) were removed: the audit found no verifiable rule for these exact results (a fitted range formula failed on a new data set), and a spec that lists recorded orders would only let a rebuild copy answers. The N040 spec keeps the verified properties. Batch 4 now has 83 tests.
