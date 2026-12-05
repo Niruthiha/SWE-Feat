@@ -1,0 +1,181 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N102 · Following and activity (local, M)
+
+## Goal
+
+Reviewers want to know what is happening. Users can **follow** a paper (to be told of new reviews and comments on it), and PC members can read an **activity feed**: the latest submitted reviews and comments on the papers they follow that they are allowed to see, newest first.
+
+## Interface
+
+### `POST /{p}/follow`
+
+Body: **form fields**.
+
+| Field | Meaning |
+|---|---|
+| `following` | `1` (also `yes`, `true`, `on`) to follow paper `p`; `0` (also `no`, `false`, `off`, or empty) to choose not to follow it. Sent as a form field or a query parameter: a JSON body (even `{"following": true}`), a missing value or another value such as `maybe` or `2` is refused (400, field `following`) |
+| `u` | optional: the user (email) whose setting is changed. Administrators only (chairs). Default: the caller |
+
+Answer: `following`, `true` or `false`, the state after the change.
+
+There is **no operation that reads the follow state**. It shows through `POST /assign` (below): an assignment that would set the state it already has changes nothing (`assignment_count: 0`).
+
+### `POST /assign` (F11) — actions `follow`, `unfollow`, `clearfollow`
+
+Each row names the paper (`pid`), the user (`user`, an email; `email` works too) and the action:
+
+| `action` | Row keys | Effect |
+|---|---|---|
+| `follow` | `following`: `yes`, `no` or `default` | sets the user to follow (`yes`), not follow (`no`) the paper, or back to the default (`default`). Another value (e.g. `maybe`) → 403 |
+| `unfollow` | — | as `follow` with `no` |
+| `clearfollow` | — | returns the user to the default setting |
+
+The user's state has three values: following, not following, and the default (neither chosen). A user who never chose has the default.
+
+**Reported rows:** each change is one entry of `assignments` with `assignments[].action` = `"follow"` and `assignments[].following` = `"yes"`, `"no"` or `"default"` (the new state). A row that sets the state the user already has gives no entry: `assignment_count: 0`, `assignments[].following` empty. `unfollow` from the default state is a change (one entry, `"no"`); `clearfollow` from the default state is not (no entry).
+
+### `GET /events`
+
+Query parameter:
+
+| Parameter | Meaning |
+|---|---|
+| `from` | a UNIX time (integer). Only events **strictly before** `from` are listed. Default: now |
+
+Events are **submitted reviews** and **comments**, one event each. With the default `from`, events of the current second can be missing; pass a later time (the tests use `from=2000000000`) to see every event so far.
+
+Answer:
+
+| Field | Meaning |
+|---|---|
+| `from` | the cutoff used; a `from` sent is echoed (`2000000000`) |
+| `to` | an integer time: the cutoff for the next, older page. Its exact value is not specified |
+| `rows` | array of strings, one per event, **newest first**, at most **10**. Each is HTML; its content is not specified. The order of events within the same second is not specified |
+| `more` | `true` when visible events exist that this page left out because it was full; otherwise `false` |
+
+**Which events a caller sees.** Two conditions, both needed:
+1. **The caller follows the paper.** She follows it when she chose to (`following=1`, or a `follow` assignment with `yes`), or, in the default state, when she has **submitted a review** of it or **written a comment** on it. Being assigned as reviewer with no review written is not enough, and neither is being a chair: a chair who never reviewed, commented on or chose to follow a paper gets none of its events. Whether a draft review counts is not specified. A paper she chose not to follow (`following=0`, `unfollow`) gives no rows, even one she reviewed; `clearfollow` brings back the default.
+2. **She may read the review or comment** (F13, F17 and the features that follow them): a chair reads every one; a PC member conflicted with the paper reads none; a PC member reads her own reviews and comments, and others only when she may see the paper's reviews (after completing her own review, N084).
+
+Saving a draft review adds no event. Paging with `to` as the next `from` is not specified when many events share one second.
+
+## Changes to earlier features
+
+- **Assignments (F11):** new actions `follow`, `unfollow`, `clearfollow`, reported as `follow` rows with `following`.
+- **Reviews (F13) and comments (F17):** submitting a review or posting a comment adds an event to `GET /events`, and (in the default state) makes the writer follow the paper.
+
+## Who may use it
+
+- **`POST /{p}/follow`:** any signed-in user who may see the paper (authors, PC members, chairs) for her own setting. Only administrators (chairs) may use `u`; a PC member using `u` gets 403.
+- **Follow actions in `POST /assign`:** chairs, for any user. A PC member or the paper's author may set her own follow state this way; a PC member naming another user gets 403. The user named must be a PC member (any, even one with no part in the paper, or a conflicted one) or an author of the paper: a user with neither role is refused (403).
+- **`GET /events`:** PC members and chairs. A user without a PC role gets 403.
+
+## Errors
+
+A refused request changes nothing.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `following` missing, not one of the accepted values (e.g. `maybe`), or sent as JSON | 400 | false | `following` |
+| follow assignment with another `following` value | 403 | false | — |
+| `u` used by a caller who is not an administrator | 403 | false | none |
+| `u` names an unknown user | 404 | false | none |
+| caller may not see paper `p`, or no such paper | 404 | false | none |
+| follow assignment for another user by a PC member, or for a user with no relation to the paper | 403 | false | — |
+| `GET /events` by a user without a PC role | 403 | false | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Eddie Kohler submitted papers 1 and 2; reviewing is open. The chair made Deborah Estrin and George Varghese primary reviewers of paper 1, recorded Christophe Diot as conflicted with paper 1 and made him primary reviewer of paper 2. Estrin and Varghese submitted reviews of paper 1, then Jane Chair commented on it (`visibility` `rev`).
+
+```
+GET /api/events?from=2000000000        (as Jane Chair)
+→ 200 {"ok": true, "from": 2000000000, "to": ..., "rows": ["...", "...", "..."], "more": false}        (3 rows; she follows paper 1 because she commented on it)
+```
+
+Diot then submitted his review of paper 2:
+
+```
+GET /api/events?from=2000000000        (as Christophe Diot, pc)
+→ 200 {"ok": true, "rows": ["..."], "more": false, ...}        (1 row: his own review; nothing of paper 1)
+```
+
+With eight more chair comments on paper 2 (12 events in all; she now follows paper 2 too, which shows Diot's review), the chair's first page has 10 rows and `"more": true`. Eddie Kohler's `GET /api/events?from=2000000000` → 403.
+
+Following:
+
+```
+POST /api/1/follow   form: following=1        (as Deborah Estrin)
+→ 200 {"ok": true, "following": true}
+POST /api/1/follow   form: following=maybe        (as Deborah Estrin)
+→ 400 {"ok": false, "message_list": [{"field": "following", ...}]}
+POST /api/1/follow   form: following=1&u=varghese@ccrc.wustl.edu        (as Deborah Estrin → 403; as Jane Chair → 200, "following": true)
+
+POST /api/assign   [{"pid": 1, "action": "follow", "user": "estrin@usc.edu", "following": "yes"}]        (after Estrin followed)
+→ 200 {"ok": true, "assignment_count": 0, "assignments": [], ...}
+POST /api/assign   [{"pid": 1, "action": "clearfollow", "user": "estrin@usc.edu"}]
+→ 200 {"ok": true, "assignment_count": 1, "assignments": [{"pid": 1, "action": "follow", "following": "default", ...}], ...}
+```

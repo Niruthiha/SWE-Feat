@@ -360,3 +360,16 @@ Only after step 5 works do we write the specs and start agent runs.
   - `freeze2.py` freezes each batch (the pilot freeze is unchanged);
   - `runs/grade2.py` grades with every test up to feature k.
 - **Notes between features (user, 2026-12-04):** besides the top-level `DESIGN.md`, `CLAUDE.md`, `AGENTS.md` and `.claude/` (the SlopCodeBench list), the run script also deletes these files **at any depth**, and any **`.git`** folder, since commit messages act as notes. Virtual environments are left alone. Every removal is logged in the step's `steps.log`. Machinery version 2: `d9d49802…`.
+
+## Default condition: all 111 features built (2026-12-05)
+
+- **Features:** 10 base (F00–F17, full context) + 101 catalogue features (N001–N104 without N090–N092), one agent run each, 100k context from feature 11.
+- **Final grading (all 938 kept tests up to feature 111):** 925 pass. The 13 failures:
+  - 9 are the N093 tests, a test-construction defect (set-up relies on unspecified behaviour; see `runs/REGRESSIONS.md`);
+  - 2 regressions caused by the agent (N014-07, N035-06);
+  - 1 regression partly caused by a spec correction's wording (N058-02);
+  - 1 new test the agent never passed (N071-07).
+  - F17-03 broke at feature 91 (a correction split between N081 and N084) and came back at feature 94.
+- **Code:** one file, 16,326 lines, about 153k tokens (passed 100k at feature 70 and 150k at feature 110).
+- **Cost:** $81.50 for features 11–111 plus $3.63 for the base, $85.13 in total; 32 compactions over features 11–111.
+- Per-feature measures: `runs/default/summary_v2.tsv`. Causes of every failure: `runs/REGRESSIONS.md`.

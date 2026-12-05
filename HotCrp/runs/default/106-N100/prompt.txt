@@ -1,0 +1,190 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N100 · Meeting tracker (local, M)
+
+## Goal
+
+During a PC meeting the chair walks through a list of papers. A **tracker** is a running pointer into such a list: it says which paper is being discussed now and shows its neighbours. The list comes from a search. Several trackers can run at once (for example one per room). Anyone may ask cheaply whether a tracker runs.
+
+## Interface
+
+### `GET /search` (F07) — parameter `hotlist`
+
+`hotlist=1` adds the response field `hotlist`: a string that encodes the search's list of papers in the search's order (`q=1-4` gives 1, 2, 3, 4; `q=4 2` gives 4, 2). Treat it as opaque: send it back unchanged as `hotlist-info`. Its content is not specified.
+
+### `POST /track`
+
+Body: **form fields**.
+
+| Field | Meaning |
+|---|---|
+| `track` | the command (below) |
+| `hotlist-info` | the `hotlist` string of the list to walk. **Required with every command except `stop`** (stop all), which works without it; `<trackerid> stop` needs it too |
+| `p` | accepted; it does not change the position |
+| `tracker_start_at` | accepted (a start time); its effect is not specified |
+
+**Commands** (`N` is a **paper number**, not a list index):
+
+| `track` | Effect |
+|---|---|
+| `new N`, e.g. `new 2` | starts a new tracker at paper `N` of the list. It gets a new tracker id, reported as `new_trackerid` |
+| `<trackerid> N` | moves the running tracker `<trackerid>` to paper `N`. An unknown tracker id starts a new tracker **with that id** (`555 2` → `new_trackerid: 555`) |
+| `<trackerid> stop` | stops that tracker |
+| `stop` | stops all trackers |
+
+Tracker ids started by `new` are numbers chosen by the system. Their values are not specified; clients must use the ids the answers give.
+
+The first word of `track` is taken as a tracker id unless it is `new` or the whole value is `stop`. So `stop <trackerid>` (words in the wrong order) stops nothing: it answers 200, `ok: true`, and starts a tracker whose id is `stop`, at paper `<trackerid>`.
+
+**Position.** `position` is the **0-based index** of paper `N` in the list: over the list 1, 2, 3, 4, `new 2` gives `position: 1`; over the list 4, 2, `new 2` also gives `position: 1`. If paper `N` is not in the list, the tracker still starts, with `position: false` and **no** `paper_offset` and **no** `papers`.
+
+**The tracker object** (`tracker` in the answers of `POST /track` and `POST /trackerconfig`, N101):
+
+| Field | Meaning |
+|---|---|
+| `tracker.listid` | names the list: `p/`, the search's collection, `/`, then the query URL-encoded. A chair's search without `t` uses `all`: `"p/all/1-4"` for `q=1-4`, `"p/all/4+2"` for `q=4 2`, `"p/all/ti%3Apaper"` for `q=ti:paper`; with `t=s` it is `"p/s/1-4"`. Other forms (other `t`, `sort`) are not specified |
+| `tracker.position` | the 0-based list index, or `false` (above) |
+| `tracker.paper_offset` | the index of the current paper within `tracker.papers` |
+| `tracker.papers` | the papers in view, in list order: the paper before the current one (if any), the current paper, and up to two papers after it |
+| `tracker.papers[].pid` | paper number |
+| `tracker.papers[].title` | paper title |
+| `tracker.papers[].pc_conflicts` | user ids of the PC members conflicted with the paper, increasing (`[2, 4]`); `[]` when none |
+| `tracker.papers[].is_conflict` | `true` when the caller is conflicted with the paper; **omitted** otherwise |
+
+The object also carries `trackerid`, `url`, `listinfo`, `allow_administer` and times; their values are not checked.
+
+Over papers 1–4: `new 1` shows papers `[1, 2, 3]` (offset 0); `new 2` shows `[1, 2, 3, 4]` (offset 1); `new 3` shows `[2, 3, 4]` (offset 1); `new 4` shows `[3, 4]` (offset 1).
+
+**Several trackers.** While two or more trackers run, `tracker` instead holds `trackerid`, `position_at` and `tracker.ts`: an array of tracker objects, one per running tracker, **in the order they were started**, each with the fields above (`tracker.ts[].listid`, `tracker.ts[].position`, `tracker.ts[].paper_offset`, `tracker.ts[].papers[].pid`, …). Once used, this form stays: the answer to the request that stops one of two trackers still uses `tracker.ts`, with one entry (the remaining tracker), and so do later answers while that tracker runs. After all trackers have stopped, a new single tracker is reported in the plain form again.
+
+**Answer fields** of `POST /track`:
+
+| Field | Meaning |
+|---|---|
+| `tracker` | the tracker object (above); **absent** when no tracker runs (after `stop`) |
+| `tracker_status` | a string naming a running tracker and a time, `<trackerid>@<time>`; **absent** when no tracker runs. Its value is not specified beyond this form |
+| `tracker_eventid` | an integer that increases whenever trackers change |
+| `tracker_recent` | the time of a recent tracker change |
+| `now` | the server's current time in seconds (may have a fraction) |
+| `new_trackerid` | the id of the tracker the request started; only when it started one |
+
+The answer may carry further fields (the caller's `email` and other caller details, and with `p` also `p` and `perm`); they are not checked.
+
+### `GET /trackerstatus`
+
+**Needs no sign-in**: a request without a token, or with any valid token, succeeds (an exception to the shared rule). The answer is the same for every caller:
+
+| Field | Meaning |
+|---|---|
+| `tracker_status` | `"off"` when no tracker runs; otherwise `<trackerid>@<time>` as above |
+| `tracker_eventid` | as above |
+
+## Changes to earlier features
+
+- **Search (F07):** `GET /search` takes `hotlist` and then answers `hotlist`.
+- **Shared rules:** `GET /trackerstatus` is answered without a token.
+
+## Who may use it
+
+- `POST /track`: **chairs only**, sysadmin or not (both chairs may also run `stop`). PC members, authors and a paper's administrator (N069) get 403; so does a request without a token.
+- `GET /trackerstatus`: everyone, signed in or not.
+
+## Errors
+
+Nothing changes.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| caller is not a chair (PC member, author, paper administrator), or no token, on `POST /track` | 403 | false | none |
+| `POST /track` without `hotlist-info` (any command but `stop`), or without `track` | 400 | false | none |
+
+## Examples
+
+Eddie Kohler submitted papers 1–4 (Alpha, Beta, Gamma, Delta paper); reviewing is open. As Jane Chair, `GET /api/search?q=1-4&hotlist=1` answered a `hotlist`, written `<hl>` below.
+
+```
+POST /api/track   form: track=new 2&hotlist-info=<hl>
+→ 200 {"ok": true, "new_trackerid": ..., "tracker": {"listid": "p/all/1-4", "position": 1, "paper_offset": 1,
+       "papers": [{"pid": 1, ...}, {"pid": 2, ...}, {"pid": 3, ...}, {"pid": 4, ...}], ...},
+       "tracker_status": "...", "tracker_eventid": ..., "now": ..., ...}
+```
+
+A tracker started with `new 1`, then a second one:
+
+```
+POST /api/track   form: track=<its trackerid> 3&hotlist-info=<hl>
+→ 200 {"ok": true, "tracker": {"position": 2, "paper_offset": 1, "papers": [{"pid": 2, ...}, {"pid": 3, ...}, {"pid": 4, ...}], ...}, ...}
+
+(with a fresh tracker at paper 1)  POST /api/track   form: track=new 3&hotlist-info=<hl>
+→ 200 {"ok": true, "tracker": {"ts": [{"position": 0, "papers": [{"pid": 1, ...}, {"pid": 2, ...}, {"pid": 3, ...}], ...},
+                                      {"position": 2, "papers": [{"pid": 2, ...}, {"pid": 3, ...}, {"pid": 4, ...}], ...}], ...}, ...}
+```
+
+```
+POST /api/track   form: track=new 2&hotlist-info=<hl>        (as Deborah Estrin, pc)
+→ 403 {"ok": false, ...}
+
+GET /api/trackerstatus        (no token, no tracker started)
+→ 200 {"ok": true, "tracker_status": "off", ...}
+```
