@@ -40,7 +40,7 @@ _by_id = {f['id']: f for f in FEATS}
 for _frag in sorted(HERE.glob('batch*/features_batch.json')):
     for _e in json.load(open(_frag, encoding='utf-8')):
         _f = _by_id[_e['id']]
-        for _k in ('out', 'in', 'ops', 'actions', 'keywords', 'scopes'):
+        for _k in ('out', 'in', 'ops', 'actions', 'keywords', 'scopes', 'autoassigners'):
             if _k in _e:
                 _f[_k] = list(dict.fromkeys(_f.get(_k, []) + _e[_k]))
 ORDER = {f['id']: i for i, f in enumerate(FEATS)}
@@ -58,6 +58,8 @@ for f in FEATS:
         VALUE_FEATURE.setdefault(('keyword', kw), f['id'])
     for sc in f.get('scopes', []):                    # search scopes: values of the `t` parameter
         VALUE_FEATURE.setdefault(('scope', sc), f['id'])
+    for aa in f.get('autoassigners', []):             # automatic-assignment methods: the `autoassigner` value
+        VALUE_FEATURE.setdefault(('autoassigner', aa), f['id'])
 OPS = []
 for f in FEATS:
     for op in f.get('ops', []):
@@ -107,6 +109,11 @@ def step_values(step):
         a = (step.get('form') or {}).get('action') or (step.get('query') or {}).get('action')
         if isinstance(a, str):
             vals.append(('action', a))
+    if step['path'].split('?')[0] == '/autoassign':    # the automatic-assignment method named by `autoassigner`
+        body = step.get('json') if isinstance(step.get('json'), dict) else {}
+        aa = (step.get('form') or {}).get('autoassigner') or (step.get('query') or {}).get('autoassigner') or body.get('autoassigner')
+        if isinstance(aa, str):
+            vals.append(('autoassigner', aa))
     sc = (step.get('query') or {}).get('t')
     if isinstance(sc, str) and sc not in ('s', 'a'):  # F07's scopes (submitted papers, own papers) need no credit
         vals.append(('scope', sc))
@@ -250,6 +257,8 @@ def run_once(t, skip=frozenset()):
         try:
             code, res = call(s, env)
         except KeyError as e:
+            if skip:      # paired run: a step that needs a value only a skipped step saved is skipped as well
+                continue
             return None, f'missing variable {e}'
         if not (200 <= code < 300 and res.get('ok') is True) and not s.get('expect_fail'):
             msgs = [m.get('message', '') for m in res.get('message_list', [])][:2] if isinstance(res.get('message_list'), list) else []
