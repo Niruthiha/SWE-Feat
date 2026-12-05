@@ -1,0 +1,156 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N083 · Author discussion comments (cross-cutting, M)
+
+## Goal
+
+Besides a formal response, some conferences let authors talk with reviewers directly: once authors can read their reviews, they may reply to the comments reviewers addressed to them, and, if the chair allows it, start such an exchange themselves. Author comments are always visible to the authors and the reviewers; on a blind paper the reviewers do not learn who wrote them.
+
+## Interface
+
+### Settings (`GET /settings`, `POST /settings`)
+
+| Setting | Values | Default |
+|---|---|---|
+| `comment_author` (`settings.comment_author`) | `true`: authors may write comments | `false` |
+| `comment_author_initiate` (`settings.comment_author_initiate`) | `true`: authors may also start an exchange on a paper that has no comment for authors yet | `false` |
+
+Both follow N001's rules for `POST /settings`. `GET /settings` reports them as set (`"comment_author": true`, `"comment_author_initiate": true`).
+
+### Author comments (`POST /{p}/comment`, F17)
+
+When `comment_author` is `true`, an author of paper `{p}` may post an ordinary comment (`c` omitted or `new`, body **JSON** with `text`) if:
+1. the paper's reviews are visible to her (N076, `review_visibility_author`), and
+2. the paper already has an `au` comment she can read, **or** `comment_author_initiate` is `true`.
+
+Such a comment:
+- is saved with `visibility` `au` when she sends `rev`, `pc`, `au` or nothing (`"rev"` is saved as `au`). If she sends `admin`, the comment is saved as `admin` (read by chairs and herself);
+- carries **`by_author`** `true` (`comment.by_author`, `comments[].by_author`). Comments by others have no `by_author` field (absent);
+- answers `comment.author_email` with her email.
+
+She may edit and delete her own comments under the same conditions (with `comment_author` turned off again, both are refused, 400). She may not edit others' comments (400).
+
+Without `topic` (N084), her comment goes to the review thread; observed exception: on a paper whose only `au` comment is on the submission thread, it was saved on the submission thread (`topic` `paper`).
+
+### Reading `au` comments
+
+Whatever `comment_author` says, the authors of a paper read its `au` review-thread comments as soon as the paper's reviews are visible to them (N076). They never read others' `rev`, `pc` or `admin` comments. On a blind paper, the copies the authors read of reviewers' comments have no `author_email`.
+
+The PC reads author comments like other `au` comments, with `by_author: true`; on a blind paper without `author_email`.
+
+## Changes to earlier features
+
+- **Comments (F17):** F17's "authors read no comments and cannot comment" now holds only while the paper's reviews are hidden from them and `comment_author` is `false`. Authors read `au` comments once reviews are visible to them, and write as above when `comment_author` is on. The visibility table's `au` row becomes: chairs, reviewers who may read the thread, and the paper's authors.
+- **Author responses (N081):** responses (`c=response`) stay governed by N081, independently of these settings.
+- **Settings (F01, N001):** two new settings.
+
+## Who may use it
+
+- **Settings:** chairs only (F01).
+- **Writing:** the paper's authors under the conditions above. A user who is neither an author of the paper nor otherwise allowed to see it gets 404.
+- **Reading:** as above; chairs and PC members as before (F17, N084).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| a user unrelated to the paper (no role, not an author) posts a comment on it | 404 | false (no `valid`) | none |
+| an author comments while `comment_author` is `false` | 400 | false, `valid: false` | none |
+| an author comments while the paper's reviews are hidden from her | 400 | false, `valid: false` | none |
+| an author starts an exchange (no `au` comment yet) without `comment_author_initiate` | 400 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 is submitted by Eddie Kohler (blind); Deborah Estrin (PC) completed her review and posted `"Reviewers only."` (default `rev`) and `{"visibility": "au", "text": "For the authors."}`. The chair set `review_visibility_author` to `yes` and `comment_author` to `true`.
+
+```
+POST /api/1/comment   {"visibility": "rev", "text": "Asking for rev."}        (as Eddie Kohler, author)
+→ 200 {"ok": true, "valid": true, "comment": {"text": "Asking for rev.", "visibility": "au",
+       "by_author": true, "author_email": "kohler@seas.harvard.edu", ...}, ...}
+```
+
+After Kohler posted `"Author reply."`:
+
+```
+GET /api/comments?p=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "comments": [
+        {"text": "Reviewers only.", "visibility": "rev", "author_email": "estrin@usc.edu", ...},
+        {"text": "For the authors.", "visibility": "au", "author_email": "estrin@usc.edu", ...},
+        {"text": "Author reply.", "visibility": "au", "by_author": true, ...}]}        (no author_email on the last)
+GET /api/comments?p=1        (as Eddie Kohler)
+→ 200 {"ok": true, "comments": [
+        {"text": "For the authors.", "visibility": "au", ...},
+        {"text": "Author reply.", "visibility": "au", "by_author": true, ...}]}
+POST /api/1/comment   {"text": "Not my paper."}        (as Randy H. Katz, no role)
+→ 404 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Starting an exchange on paper 2 (no review, no comment), with `review_visibility_author` `yes` and `{"comment_author": true, "comment_author_initiate": true}`:
+
+```
+POST /api/2/comment   {"text": "Starting a thread."}        (as Eddie Kohler)
+→ 200 {"ok": true, "valid": true, "comment": {"text": "Starting a thread.", "visibility": "au",
+       "by_author": true, "author_email": "kohler@seas.harvard.edu", ...}, ...}
+```

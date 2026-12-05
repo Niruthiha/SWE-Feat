@@ -1,0 +1,146 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N084 · Comment threads (cross-cutting, M)
+
+## Goal
+
+Not every discussion is about the reviews. Comments are filed in one of three threads: the review thread (about the reviews), the submission thread (about the paper itself, open to anyone who may see the paper) and the decision thread (about the outcome, open only to those who may know the decision). Who may read a comment then depends on both its visibility and its thread.
+
+## Interface
+
+### Threads (`topic`)
+
+| `topic` | Thread | Readers (besides chairs, who read every thread) |
+|---|---|---|
+| `rev` (default) | review thread | users who may see the paper's reviews: reviewers once the reviews are visible to them (with N052's default `after_review`, a PC member after completing her own review); the paper's authors, for `au` comments, once its reviews are visible to them (N076) |
+| `paper` | submission thread | anyone who may see the paper: PC members, also those without a review and those not assigned; the paper's authors, for `au` comments, **even while its reviews are hidden** from them |
+| `dec` | decision thread | users who may see the paper's decision (N075): PC members when `decision_visibility_reviewer` lets them (with `yes`, also PC members without a review, even before any decision is set); the paper's authors, for `au` comments, once the paper's decision is visible to them |
+
+A comment is readable only by users who pass **both** the thread rule and the visibility rule (F17). In every case the writer reads her own comment.
+
+### `POST /{p}/comment` (F17): `topic`, form body
+
+| Request field | Meaning |
+|---|---|
+| `topic` | the thread: `rev`, `paper` or `dec`; default `rev` (but see **Writing** below for PC members who may not see the reviews). An unknown value is ignored (the comment goes to `rev`) |
+
+Besides F17's JSON body, the operation accepts a **form-field body** with the same names: `text`, `visibility`, `topic` (query parameter `c` as in F17). For example the form `topic=paper&text=On+the+paper+thread.` posts on the submission thread. A query-string `topic` next to a JSON body is ignored.
+
+Answer: the comment object carries **`topic`** (`comment.topic`). In `change_list` (N081), a new comment lists `"topic"` only when its thread is not `rev` (`["new", "text", "topic", "visibility"]`); an edit that only moves a comment to another thread answers `["topic"]`.
+
+### `GET /comments`, `GET /{p}/comment` (F17)
+
+Every comment object carries `topic` (`comments[].topic`), also `"rev"` for review-thread comments. Lists contain only the comments the caller may read under the table above.
+
+## Changes to earlier features
+
+- **Comments (F17), reading — corrects F17:** a PC member who may not see a paper's reviews (with N052's default, one who has not completed her own review of it) reads **no review-thread comments** of others, even on a paper that has no review at all; she still reads submission-thread comments, and decision-thread comments when she may see the decision. F17's example (a PC member without a review reads a comment) holds because that comment, written by an unassigned member, was saved on the submission thread (see Writing).
+- **Comments (F17), writing:** a PC member who is not assigned to the paper and may not see its reviews: a comment sent **without** `topic` is saved on the **submission thread** (`comment.topic` `paper`, `change_list` `["new", "text", "topic", "visibility"]`); one sent with `topic=rev` is refused (400, no field). An assigned PC member who has not reviewed yet may comment on the review thread (while reviewing is open). Posting on the decision thread requires seeing the paper's decision.
+- **Authors (N083):** an `au` comment on the submission thread reaches the authors even while reviews are hidden; on the decision thread once they see the decision.
+- **Responses (N081):** responses are on the review thread.
+
+## Who may use it
+
+- **Reading:** as in the table.
+- **Writing:** as F17, N083 and above. Chairs may post on every thread. A PC member who may not see the decision may not post on `dec`.
+- Moving a comment to another thread is an edit (its writer and chairs, F17).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| a PC member who may not see the paper's decision posts with `topic=dec` | 400 | false, `valid: false` | none |
+| an unassigned PC member who cannot see the reviews posts with `topic=rev` | 400 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted by Eddie Kohler; reviewing is open; Deborah Estrin (PC, primary) completed her review of paper 1; decisions are hidden from reviewers.
+
+```
+POST /api/1/comment   form: topic=paper, text=On the paper thread.        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "valid": true, "change_list": ["new", "text", "topic", "visibility"],
+       "comment": {"topic": "paper", "visibility": "rev", ...}, ...}
+POST /api/1/comment   form: topic=dec, text=Decision talk.        (as Deborah Estrin)
+→ 400 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/1/comment   form: topic=dec, text=Decision talk.        (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, "comment": {"topic": "dec", ...}, ...}
+```
+
+Estrin posted `"Review talk."` (review thread) and, as a form, `topic=paper, text=Paper talk.`. Christophe Diot (PC) is not assigned:
+
+```
+GET /api/comments?p=1        (as Christophe Diot, pc)
+→ 200 {"ok": true, "comments": [{"text": "Paper talk.", "topic": "paper", "visibility": "rev", ...}]}
+GET /api/comments?p=1        (as Jane Chair)
+→ 200 {"ok": true, "comments": [{"text": "Review talk.", "topic": "rev", ...},
+       {"text": "Paper talk.", "topic": "paper", ...}]}
+```
+
+Estrin posted `{"visibility": "au", "text": "Review thread for authors."}` and the form `topic=paper, visibility=au, text=Paper thread for authors.`; reviews are hidden from authors:
+
+```
+GET /api/comments?p=1        (as Eddie Kohler, author)
+→ 200 {"ok": true, "comments": [{"text": "Paper thread for authors.", "topic": "paper", "visibility": "au", ...}]}
+```
