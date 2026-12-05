@@ -21,7 +21,112 @@ The system has to grow past what the agent can hold in context, which means hund
 - End-to-end tests run against both HotCRP and each rebuild, at the API level first, then the UI.
 - That fixes the interface (same API, same names). This is fine: the interface is part of the specification, and the implementation is not.
 
-## Pipeline (one pass per feature, automatic; humans only spot-check)
+## Pipeline as built
+
+This section describes how the pipeline actually works now. The diagram and stage notes further down are the first plan, kept for the record.
+
+**Terms used below:**
+- **The reference:** real HotCRP, pinned at commit `0e62c2e` and running locally in Docker (`reference/`). It defines what a right answer is.
+- **The rebuild:** the program the coding agent writes, one feature at a time.
+- **Black box:** we learn HotCRP's behaviour only from its public documents and from the answers it gives to HTTP requests. Nobody who writes a spec or a test reads HotCRP's code, and neither does the coding agent.
+- **Feature k:** the k-th feature in the build order. The features before it are "earlier features".
+
+### 1. Working out what HotCRP does (reverse engineering, black box)
+
+There were three sources, all outside HotCRP's code:
+1. **Public documents** shipped with HotCRP:
+   - the API description (`devel/openapi.json`: 98 operations on 73 paths);
+   - the per-area API guides (`devel/apidoc/*.md`);
+   - the settings descriptions;
+   - the lists of assignment actions, search actions and automatic-assignment methods (saved in `features/public_api/`);
+   - the search-keyword help page.
+2. **Questions to the running reference.** An agent sends a request and reads the answer, for example "what does a PC member get for paper 1 when `conflict_visibility` is `no`?". This is how we found behaviour the documents leave out or get wrong. Examples:
+   - the API guide calls a review's `version` a counter, but HotCRP returns large non-consecutive numbers;
+   - `override` works only when the request is sent as a form;
+   - automatic assignment always runs as a background job.
+3. **Repeat checks.** Every claim that goes into a spec is either seen in a recorded answer or checked by a fresh request on new data. A claim that cannot be checked cheaply is removed or marked "not specified".
+
+HotCRP's code is used for one thing only: the leak check (step 5) reads it to list internal names that must not appear in a spec. The checker reads the code; no person or agent writing specs or tests does.
+
+### 2. Extracting the features
+
+1. **Operations.** `features/build_ops.py` reads `openapi.json` and lists every operation: method, path, area, parameters, body fields, read or write (`features/operations.csv`).
+2. **Base features.** `features/group_features.py` groups the operations into user-level features: 26 features, 81 operations, and 17 browser-only operations excluded with a reason (`features/features.csv`). Ten of these were built first (F00–F17, the pilot).
+3. **New features.** The catalogue (`features/catalogue.csv` and `catalogue.md`) lists 101 more features, N001–N104 with N090–N092 dropped. A feature is something a HotCRP user would name as one capability, such as "final versions after acceptance". Each row records:
+   - the operations, settings, actions and search keywords it introduces;
+   - what it changes in earlier features;
+   - which features it depends on;
+   - its kind (local or cross-cutting) and size (S, M, L);
+   - one API answer that shows the feature exists (`testable_by`);
+   - the public file it comes from.
+
+   A feature is split only where HotCRP itself separates things: separate settings, operations, assignment actions or keyword families.
+4. **Build order.** Features are ordered by dependency (a feature comes after every feature it needs) and built in 13 batches of about 8 to 10 features. The registry `tests2/features.json` holds the order, plus what each feature owns, filled in batch by batch (`tests2/batchNN/features_batch.json`):
+   - its operations;
+   - the request keys it introduces (`in`) and the answer fields it introduces (`out`);
+   - its assignment actions, search keywords, search scopes and automatic-assignment methods;
+   - parameter values and body content types.
+
+### 3. Writing the tests (per batch)
+
+A test is a list of HTTP requests:
+- **set-up steps** that put the system into a state, for example "the chair opens reviewing; a PC member submits a review";
+- one **checked request**;
+- for "cannot see" tests, a **control request**: the same question asked by someone who can see, so that a broken rebuild can't pass by returning nothing.
+
+**Expected answers are recorded from the reference, never written by hand.** For each test, a fresh copy of the reference is started (reset in 0.6 s), the steps are sent, and the answer is saved. Each test is recorded twice from a fresh start and kept only if both answers agree.
+
+**What is compared:**
+- the HTTP status and `ok`;
+- the answer fields named in the specs up to feature k;
+- for errors, the names of the fields in error (`message_list[].field`).
+
+Message wording, display text (HTML, colour classes, names in display fields) and the ids of created objects are never compared. Paper numbers are the one exception, because the spec states how they are numbered.
+
+**Invariant tests.** Where HotCRP's answer is arbitrary, the test checks properties instead of exact answers. For example, automatic assignment may pick either of two equally good reviewers, so the test checks things like "every paper got exactly 2 reviewers, and no conflicted member was assigned". Such a test is kept only if every property holds on the reference in both recordings. Invariant tests are reported with and without, in separate columns.
+
+### 4. Testing a feature that needs other features
+
+Most features only make sense on top of earlier ones. Reviewer anonymity, for example, needs papers, assignments and reviews. Three rules make sure a test of feature k really tests feature k:
+
+1. **Set-up uses only features 1 to k.** Every set-up step may use only operations, keys, actions and keywords owned by features up to k. The runner (`tests2/runner2.py`) checks this from the registry before recording; a test that uses a later feature is a construction error.
+2. **The test must depend on feature k.** It is linked to feature k in one of three ways:
+   - **direct:** the checked request uses something feature k owns (an operation, an assignment action, a search keyword, a request key);
+   - **keys:** feature k only adds request keys to an earlier operation. The test is recorded again with feature k's keys removed, and the answer must change. This is the *key-paired check*;
+   - **set-up:** the checked request belongs to an earlier feature, and feature k changes its answer (typical for cross-cutting features such as visibility settings). The test is recorded again without the set-up steps that use feature k, and the answer must change. This is the *paired check*.
+
+   A test whose answer does not change is dropped: it does not depend on feature k.
+3. **Earlier tests keep running.** After feature k is built, the rebuild is graded on the new tests and on every test of features 1 to k−1. An earlier test that now fails is a regression.
+
+**"Fails before"** is checked as well: before the agent builds feature k, its new tests are run on the rebuild as it stands. A new test that already passes is reported, because it means an earlier feature already did part of feature k's work.
+
+### 5. Writing and checking the specs (per batch)
+
+1. **Spec writers** (agents) write one spec per feature from three inputs: the public documents, the recorded tests, and the builder's notes on what the reference did. Each spec has a goal in plain words, an interface contract (operations, keys, fields, values, ordering rules), changes to earlier features, who may use it, errors, and examples. Writers list every claim they filled in without evidence.
+2. **An independent auditor** (another agent) then:
+   - checks that every recorded answer follows from the spec;
+   - probes every filled-in claim on new data, keeping confirmed claims, correcting wrong ones and removing unverifiable ones;
+   - recommends dropping any test whose exact answer no spec can honestly define. Example: N040-03/04/05 compared exact ranking results; a formula fitted to one data set failed on another, so the tests were dropped rather than putting the recorded answers into the spec.
+3. **Automatic checks:**
+   - *leak check* (`specs/check_leak.py`): no internal HotCRP name (from its code) may appear in a spec. Public API names, and names the API itself returns in recorded answers, are allowed;
+   - *coverage check* (`tests2/check_coverage2.py`): everything a test sends, checks or relies on must be named in the specs up to feature k (fields, request keys, error fields, operations, search keywords, assignment actions, setting values).
+4. **When a later batch finds an earlier spec wrong:** if that batch has not been run yet, the spec is corrected and re-frozen. Otherwise the later feature states the correction under "Changes to earlier features".
+
+### 6. Freezing and running
+
+- **Freeze.** Each batch's specs, tests and expected answers are hashed (`freeze2.py`, `FROZEN_batchNN.json`). The runner, grader and run scripts are hashed separately (`freeze_machinery.py`). Every run step verifies these hashes first.
+- **One feature step:**
+  1. restore the code from step k−1;
+  2. delete notes files and `.git`;
+  3. check "fails before";
+  4. start a fresh container with Claude Code. The agent gets only `SHARED.md` and the new spec, never earlier specs, tests or HotCRP code;
+  5. save and redact the session;
+  6. grade every test up to k in a separate container;
+  7. record the measures (`runs/default/summary_v2.tsv`: cost, tool calls, peak context, compactions, code lines and tokens, pass counts, regressions).
+
+---
+
+### First plan (2026-12-04, before the pilot)
 
 ```
 pin HotCRP ──> run it in Docker with a fixed seed dataset (the reference)
