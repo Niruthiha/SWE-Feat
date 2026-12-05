@@ -33,6 +33,10 @@ def diff(pred, rec, where):
         if key in ('_assert', '_control'):
             continue
         p = pred.get(key, '<not predicted>') if isinstance(pred, dict) else '<not predicted>'
+        # a predicted download (raw content) that leaves out `ok` says the answer has no `ok` (SHARED.md, v2):
+        # read the missing key as "<absent>" (added 2026-12-05 after checking every such prediction by hand)
+        if key == 'ok' and p == '<not predicted>' and isinstance(pred, dict) and '_raw' in pred:
+            p = '<absent>'
         if p == U:
             out.append((where, key, 'unspecified', v, p))
         elif p != v:
