@@ -1,0 +1,148 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N053 · Reviewer identity visibility to PC (cross-cutting, M)
+
+## Goal
+
+Some conferences keep reviewers anonymous even to the rest of the program committee, or reveal who wrote a review only to members involved with the paper. This feature adds a setting that decides when a PC member may see **who** wrote the reviews she can read (N052), separately from whether she can read them.
+
+## Interface
+
+### Setting `review_identity_visibility_pc` (`GET /settings`, `POST /settings`)
+
+`settings.review_identity_visibility_pc` / `review_identity_visibility_pc` decides when a PC member (not a chair) sees the reviewer of **another person's** review of paper P. One of:
+
+| Value | A PC member sees the reviewers of P's other reviews when … |
+|---|---|
+| `always` (**default**) | always |
+| `never` | never: only chairs see reviewer identities |
+| `after_review` | her own review of P is `complete`. An assigned member whose review is not started (`empty`) does not |
+| `if_assigned` | she is **assigned** a review of P (F11, N045), of any status, including one still `empty`; **or** her own review of P is `complete`. An unassigned member without a review does not, and neither does one whose only review of P is a self-started `draft` |
+
+Under every value:
+- a reviewer always sees her own identity on her own review;
+- chairs see every identity;
+- the setting only hides identities: which reviews are visible is decided by `review_visibility_pc` (N052).
+
+Invalid values follow N001 (HTTP 200, `ok: false`, `valid: false`, nothing saved).
+
+### Effect on review objects (`GET /reviews`, `GET /{p}/review`)
+
+When the caller may not see a review's reviewer, the review is still returned with its content (`OveMer`, `status`, …), but **`reviewer_email`** is omitted, as is the reviewer's display name `reviewer` where an answer carries one. Both are **absent**, not `null`.
+
+### Effect on search (`GET /search`, N025)
+
+A review search by reviewer name or email (`re:NAME`) only matches reviewers the caller may identify. When identities of paper P's reviews are hidden from the caller, `re:estrin` does not match P, so the search finds nothing. A reviewer still finds her own papers (`re:estrin` by Deborah Estrin herself). Review counts are not hidden: under `never`, `re:2`, `re:>0` and `re:any` still match a paper with two reviews.
+
+## Changes to earlier features
+
+- **Reviews (F13):** `reviewer_email` is no longer always present: it is omitted when the setting hides the reviewer from the caller.
+- **Review assignment search (N025):** `re:NAME` matches only reviewers the caller may identify. N025's rule that PC members see who reviews every paper holds only under the default `always`.
+- **Settings (F01, N001):** new setting `review_identity_visibility_pc`.
+
+## Who may use it
+
+- **The setting:** chairs only (F01).
+- **Identities:** as above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown value (`"sometimes"`) | 200 | false, `valid: false` | `review_identity_visibility_pc` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example, papers 1 and 2 are submitted, reviewing is open, Deborah Estrin (`OveMer` 3) and George Varghese (`OveMer` 4) have submitted complete reviews of paper 1, and the chair has set `review_visibility_pc` to `always` (N052).
+
+`never`: Jon Crowcroft sees the reviews but not the reviewers; Estrin sees only her own identity:
+
+```
+POST /api/settings   {"review_identity_visibility_pc": "never"}        (as Jane Chair, chair)
+GET /api/reviews?p=1        (as Jon Crowcroft, pc)
+→ 200 {"ok": true, "reviews": [{"OveMer": 3, ...}, {"OveMer": 4, ...}]}        (no reviewer_email)
+GET /api/reviews?p=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "OveMer": 3, ...}, {"OveMer": 4, ...}]}
+GET /api/search?q=re:estrin        (as Jon Crowcroft)
+→ 200 {"ok": true, "ids": [], ...}
+```
+
+`after_review`: Christophe Diot is assigned a primary review of paper 1 and has not started it:
+
+```
+POST /api/settings   {"review_identity_visibility_pc": "after_review"}        (as Jane Chair)
+POST /api/assign   [{"pid": 1, "action": "primary", "email": "christophe.diot@sophia.inria.fr"}]   (as Jane Chair)
+GET /api/reviews?p=1        (as Christophe Diot, pc)
+→ 200 {"ok": true, "reviews": [{"OveMer": 3, ...}, {"OveMer": 4, ...},
+        {"reviewer_email": "christophe.diot@sophia.inria.fr", "OveMer": null, ...}]}
+```
+
+Reading the setting:
+
+```
+POST /api/settings   {"review_identity_visibility_pc": "if_assigned"}        (as Jane Chair)
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"review_identity_visibility_pc": "if_assigned", ...}, ...}
+```
