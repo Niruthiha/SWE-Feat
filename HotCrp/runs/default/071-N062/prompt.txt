@@ -1,0 +1,166 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N062 · Requester-approved subreviews (cross-cutting, M)
+
+## Goal
+
+A PC member who asked an outside expert for a review (N059) is responsible for it. A setting lets the requester edit such reviews and, if the conference wants, keep them from counting until the requester approves them: a submitted review is then **delivered** to the requester, and becomes **approved** when she accepts it.
+
+## Interface
+
+### Setting `review_proposal_editable` (`GET /settings`, `POST /settings`)
+
+`settings.review_proposal_editable` / `review_proposal_editable` applies to external reviews requested by a **PC member** (the requester), once their reviewer submits them:
+
+| Value | Submitted review's `status` | The requester |
+|---|---|---|
+| `no` (**default**) | `complete` | sees it only under the usual rules (N052). While her own review is not complete, an edit → 403, field `r` |
+| `yes` | `complete` | may edit it, and sees it even before her own review is complete |
+| `approval_required` | `delivered` | sees it and may edit it; may approve it |
+| `approval_private` | `delivered` | sees it and may approve it, as under `approval_required` (no difference was found; editing by the requester is not specified) |
+
+Any other value (`"maybe"`) is invalid (N001: HTTP 200, `ok: false`, `valid: false`, field `review_proposal_editable`, nothing saved).
+
+**Submitting** works as in F13 (`POST /review?p=P` with `"submitted": true` by the external reviewer); under the two approval values the answer's `review.status` is `"delivered"` instead of `"complete"`, `review.rtype` stays 1. A delivered review has no display ordinal (N057).
+
+**Requester edits** use `POST /review?p=P&r=<rid>` (N050's `r`) with the requester's token. Under `yes` the edited review keeps its reviewer and stays `complete` (`review.reviewer_email` is the external reviewer).
+
+### `POST /review` (F13): approving with `approvesubreview`
+
+| Parameter | Where | Meaning |
+|---|---|---|
+| `approvesubreview` | **form field only** | `1`: approve the delivered review named by `r`. Its `status` becomes `"approved"`; its scores are kept |
+| `r` | query | the review number (`rid`) of the delivered review |
+
+Like N050's `override`, it works only in a **form-fields** body (`Content-Type: application/x-www-form-urlencoded`). JSON keys such as `approved` or `approve` are ignored (a warning may be reported), and `"status": "approved"`, `ready` or `submitted` in JSON change nothing. The answer is the review as in F13 (`review.status: "approved"`). An edit by the external reviewer keeps an approved review approved.
+
+**Who may approve:** the requester or a chair. Another PC reviewer of the paper → 403, field `r`.
+
+### Visibility of delivered and approved reviews
+
+- The requester and chairs see a delivered or approved review, with its scores.
+- **Other PC members do not**, even reviewers whose own review is complete, and also after approval.
+- A non-chair PC member also does not see other people's unwritten (`"empty"`) reviews. So a PC reviewer whose review is complete, on a paper with Estrin's empty assignment and a delivered external review, sees only his own review.
+
+**Order in `GET /reviews`:** delivered and approved reviews have no display ordinal, so they are not among the complete reviews. N059's order rule places them: directly after their requester's review (wherever that review stands, also after a complete one). A review that becomes `complete` (under `no` or `yes`) gets an ordinal and takes its ordinal place (N057).
+
+**Learning the number:** a chair's `POST /review?p=P&u=<email>&create_users=0` with JSON body `{}` answers the external reviewer's review (`review.rid`) and changes nothing.
+
+## Changes to earlier features
+
+- **Reviews (F13):** new statuses `"delivered"` (submitted, awaiting the requester's approval) and `"approved"`. A requester may edit the external reviews she requested under `yes` and `approval_required`.
+- **`POST /review` (F13, N050):** new form-only field `approvesubreview`.
+- **Review visibility (N052):** delivered and approved reviews are hidden from PC members other than the requester; the requester sees her requested reviews under every value except `no`.
+- **Settings (F01, N001):** new setting `review_proposal_editable`.
+
+## Who may use it
+
+- **The setting:** chairs only (F01).
+- **Approving:** the requester, or a chair.
+- **Editing a requested review:** the requester (under `yes` and `approval_required`); chairs as before.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| another PC reviewer sends `approvesubreview=1` | 403 | false | `r` |
+| requester edits the review under `no` while her own review is not complete | 403 | false | `r` |
+| unknown value (`"maybe"`) | 200 | false, `valid: false` | `review_proposal_editable` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; reviewing is open; Estrin and Varghese are primary reviewers of paper 1; Estrin requested a review from Van Jacobson (`<van rid>`).
+
+```
+POST /api/settings   {"review_proposal_editable": "approval_required"}        (as Jane Chair, chair)
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}        (as Van Jacobson, no role)
+→ 200 {"ok": true, "review": {"rtype": 1, "status": "delivered", ...}, ...}
+POST /api/review?p=1&r=<van rid>   FORM approvesubreview=1        (as George Varghese, pc)
+→ 403 {"ok": false, "message_list": [{"field": "r", ...}]}
+POST /api/review?p=1&r=<van rid>   FORM approvesubreview=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "review": {"status": "approved", ...}, ...}
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", "OveMer": null, ...},
+        {"reviewer_email": "van@ee.lbl.gov", "rtype": 1, "status": "approved", "OveMer": 3, ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "rtype": 4, "status": "empty", "OveMer": null, ...}]}
+```
+
+`yes`: after Van submits (`OveMer` 3), Estrin, whose own review is not started, sees and edits it:
+
+```
+GET /api/reviews?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "van@ee.lbl.gov", "rtype": 1, "status": "complete", "OveMer": 3, ...},
+        {"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", "OveMer": null, ...}]}
+POST /api/review?p=1&r=<van rid>   JSON {"OveMer": 5}        (as Deborah Estrin)
+→ 200 {"ok": true, "review": {"reviewer_email": "van@ee.lbl.gov", "status": "complete", "OveMer": 5, ...}, ...}
+```
+
+`approval_private`: Estrin sees the delivered review:
+
+```
+GET /api/reviews?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", "OveMer": null, ...},
+        {"reviewer_email": "van@ee.lbl.gov", "rtype": 1, "status": "delivered", "OveMer": 3, ...}]}
+```
