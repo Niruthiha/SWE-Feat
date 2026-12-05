@@ -1,0 +1,151 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N042 · Preference range and locking (cross-cutting, S)
+
+## Goal
+
+Chairs can limit review preferences (N041) to a range, for example −20 to 20, so that members use a common scale. Once the assignment work starts, chairs can also lock preferences, so that PC members can no longer change them.
+
+## Interface
+
+### `POST /settings` and `GET /settings`
+
+Three new settings (body: JSON, as in F01/N001; they are reported under `settings.` by `GET /settings`):
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `preference_min` / `settings.preference_min` | smallest allowed preference number (whole number). **May not be greater than 0** | `-1000000` |
+| `preference_max` / `settings.preference_max` | largest allowed preference number (whole number) | `1000000` |
+| `preference_editable` / `settings.preference_editable` | boolean: `true` lets PC members change their own preferences; `false` locks them | `true` |
+
+**Validation** (N001 rules: 200, `ok: false`, `valid: false`, nothing saved):
+- `preference_min` greater than 0 (for example `10`, whatever `preference_max` is) → field `preference_min`;
+- `preference_max` less than 0 (for example `-5`) → field `preference_max`;
+- a value that is not a whole number (for example `preference_max: "abc"`, `preference_min: -2.5`, `preference_max: 2.5`) → field `preference_max` (or `preference_min`);
+- `preference_editable` that is not a boolean (`"maybe"`) → field `preference_editable`.
+
+### `POST /{p}/revpref` (N041)
+
+**Range.** A preference number below `preference_min` or above `preference_max` is refused: 200, `ok: false`, one message with field `pref`; nothing changes and the answer carries no `value`, `pref` or `prefexp`. This also applies to a chair setting another member's preference with `u`.
+
+**−100 is always accepted**, even when it lies outside the range (for example with `preference_min: -20`), because −100 means "I have a conflict".
+
+**Locking.** With `preference_editable: false`, a PC member's `POST /{p}/revpref` (own preference) is refused:
+- 200, `ok: false`, one message **without** `field`;
+- the preference keeps its old value, as later `GET /{p}/revpref` answers show;
+- **the refusal still carries `value` and `pref`** (and `prefexp` when set) of the **unchanged** preference.
+
+Chairs are not affected by locking: they may still change their own preference and, with `u`, any member's.
+
+`GET /{p}/revpref` is unaffected by both settings.
+
+## Changes to earlier features
+
+- **Review preferences (N041):** out-of-range preferences are now refused (field `pref`), and when `preference_editable` is `false` PC members can no longer change their preferences. The refusal for locking is the one case where a refused answer carries `value` and `pref`.
+- **Settings (F01, N001):** three new keys, with the validation above.
+
+## Who may use it
+
+- `POST /settings`, `GET /settings`: chairs only, as in F01. A PC member's `POST /settings` answers 403, with or without these keys.
+- `POST /{p}/revpref`: as in N041, with the range and locking rules above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| preference above `preference_max` or below `preference_min` (not −100), also by a chair with `u` | 200 | false | `pref` |
+| PC member changes their preference while `preference_editable` is `false` | 200 | false (answer still has `value`, `pref`) | none (no `field`) |
+| `preference_min` greater than 0 | 200 | false, `valid: false` | `preference_min` |
+| `preference_max` not a whole number, or less than 0 | 200 | false, `valid: false` | `preference_max` |
+| PC member calls `POST /settings` | 403 | false | — |
+
+## Examples
+
+Papers 1–3 are submitted.
+
+```
+POST /api/settings   {"preference_min": -20, "preference_max": 20, "preference_editable": false}        (as Jane Chair, chair)
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"preference_min": -20, "preference_max": 20, "preference_editable": false, ...}}
+```
+
+The range, with `preference_max: 20` (and `preference_min: -20` for the second request):
+
+```
+POST /api/1/revpref   form: pref=30        (as Deborah Estrin, pc)
+→ 200 {"ok": false, "message_list": [{"field": "pref", ...}]}
+POST /api/1/revpref   form: pref=50&u=varghese@ccrc.wustl.edu        (as Jane Chair)
+→ 200 {"ok": false, "message_list": [{"field": "pref", ...}]}
+```
+
+Locking: Estrin had set `3` before the chair set `preference_editable: false`:
+
+```
+POST /api/1/revpref   form: pref=5        (as Deborah Estrin)
+→ 200 {"ok": false, "value": "3", "pref": 3, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/1/revpref        (as Deborah Estrin)
+→ 200 {"ok": true, "value": "3", "pref": 3}
+POST /api/settings   {"preference_min": 10, "preference_max": 50}        (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "preference_min", ...}]}
+```

@@ -1,0 +1,154 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N043 · Preference search (local, S)
+
+## Goal
+
+PC members find papers by their own review preferences (N041), for example "every paper I gave 3" or "papers I would rather not review". Chairs can also search a named member's preferences, and anyone on the PC can ask about the PC as a whole, for example "papers someone gave −100 or less".
+
+## Interface
+
+### `GET /search`
+
+Two new keywords for `q` (F07, combinable with N021 operators). Comparisons are written `N` (equal), `=N`, `!=N`, `>N`, `>=N`, `<N`, `<=N`.
+
+**`pref:` — preference numbers**
+
+| Form | Matches papers where |
+|---|---|
+| `pref:N`, `pref:>N`, `pref:>=N`, `pref:<N`, `pref:<=N` (e.g. `pref:3`, `pref:>=3`, `pref:<0`) | the **caller's own** preference number satisfies the comparison |
+| `pref:NAME` + comparison (e.g. `pref:varghese>0`) | the named PC member's preference satisfies it. NAME matches a member's name or email as in other user keywords. **Chairs only**: a PC member who is not a chair gets `ids: []` (no warning) when naming another member; naming themselves (`pref:estrin>0` as Deborah Estrin) works like their own preferences |
+| `pref:pc` + comparison (e.g. `pref:pc>0`, `pref:pc<=-100`) | **some** PC member's preference satisfies it. Allowed for PC members too |
+| `pref:#pc` + comparison (e.g. `pref:#pc>0`) | the same, naming the PC by its tag |
+| `pref:COUNT:` + comparison (e.g. `pref:2:>0`) | **at least COUNT** PC members' preferences satisfy it. Allowed for PC members too |
+
+**A negative number must be written with a comparison:** `pref:<=-100` works, but `pref:-100` is read as a user tag `-100`: the answer is 200, `ids: []`, with a warning that user tag `-100` was not found.
+
+A chair who has given no preferences gets `ids: []` for `pref:3`.
+
+**`prefexp:` — expertise letters**
+
+| Form | Matches papers where |
+|---|---|
+| `prefexp:=X` (also `=Y`, `=Z`) | the caller's own preference has that expertise letter |
+| `prefexp:>=Y` (also `>`, `<`, `<=`, `!=`) | the caller's own letter compares so. Letters rank X (expert) above Y above Z: `>=Y` matches X and Y, `>Y` only X, `<Y` only Z. A preference without a letter matches none of these |
+| `prefexp:NAME=Z`, `prefexp:NAME:Y` | the named member's preference has that letter (chairs, as for `pref:NAME`) |
+
+**Write the `=`:** the bare form `prefexp:X` reads `X` as a member name and finds nothing, even for a member who has `3X`.
+
+As for every search, only papers the caller may see are returned (F07 scopes), in increasing paper order.
+
+## Changes to earlier features
+
+- **Search (F07):** papers can now be found by review preference and expertise.
+
+## Who may use it
+
+| Caller | Own preferences (`pref:3`, `prefexp:=X`) | Whole PC (`pref:pc>0`) | Named member (`pref:varghese>0`) |
+|---|---|---|---|
+| chair | yes | yes | yes |
+| PC member | yes | yes (also `pref:COUNT:`) | no: `ids: []`, no error (also for `prefexp:NAME…`) |
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| `pref:-100` (read as a user tag that does not exist) | 200, `ok: true`, `ids: []`, a warning in `message_list` |
+| PC member names another member (`pref:varghese>0`) | 200, `ok: true`, `ids: []` |
+| no or unknown token | 401, `ok: false` |
+
+## Examples
+
+Four submitted papers. Deborah Estrin (pc) set 3, 3X, −2 on papers 1–3; George Varghese (pc) set 5Y on paper 1 and 3Z on paper 4; Christophe Diot (pc) set −100 on paper 4.
+
+```
+GET /api/search?q=pref:3        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+GET /api/search?q=pref:<0        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [3], ...}
+GET /api/search?q=prefexp:=X        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [2], ...}
+```
+
+The whole PC, and a named member:
+
+```
+GET /api/search?q=pref:pc>0        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [1, 2, 4], ...}
+GET /api/search?q=pref:pc<=-100        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [4], ...}
+GET /api/search?q=pref:varghese>0        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1, 4], ...}
+GET /api/search?q=pref:varghese>0        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [], ...}
+```
+
+Counts and named expertise (as Jane Chair):
+
+```
+GET /api/search?q=pref:2:>0
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=prefexp:varghese=Z
+→ 200 {"ok": true, "ids": [4], ...}
+```

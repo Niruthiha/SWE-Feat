@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N046 · Assignment options and formats (local, M)
+
+## Goal
+
+Chairs prepare assignments in spreadsheets and want to check them before saving, apply one paper's share of a large file, choose how much detail comes back, and refresh a displayed paper list in the same request. They can also download the current PC review assignments as a file that can be replayed later.
+
+## Interface
+
+### `POST /assign` (F11) — new options
+
+Besides a JSON body (F11), the assignment rows may be sent:
+- in the form field **`assignments`**: JSON if the text begins with `[` or `{`, otherwise **CSV** (a header row naming the columns, e.g. `pid,action,email,tag`, then one line per row; empty cells mean "not given"). **A lone JSON object counts as one row**;
+- as a CSV request body (`Content-Type: text/csv`).
+
+Query parameters (they may also be form fields):
+
+| Parameter | Meaning |
+|---|---|
+| `dry_run` | `1`: check everything and report the answer as usual, plus `dry_run: true`, but **change nothing** (N001) |
+| `p` | a paper number: only rows for this paper are performed; **rows for other papers are dropped silently** |
+| `format` | how much detail the answer gives: `json` (default), `summary`, `none`, `csv` (table below) |
+| `search` | a search to run **after** the assignment, written as **parameters**: `q=#hot` (or JSON `{"q":"#hot"}`) |
+
+**Atomic assignments.** The answer describes the single changes made ("atomic assignments"); each changed review, tag, preference, … is one. `assignment_count` is their number (N045 notes the `unsubmitreview` exception).
+
+| `format` | Answer fields besides `ok`, `valid` (and `dry_run`) |
+|---|---|
+| `json` | `assignment_count`, `assignment_header`, `assignments` |
+| `summary` | `assignment_count`; `assignment_actions`: the distinct kinds of action performed, **in alphabetical order**; **every review action (`primaryreview`, `secondaryreview`, `pcreview`, `clearreview`, …) counts as `"review"`**, tag rows as `"tag"`, preference rows (N044) as `"pref"`, conflict rows as `"conflict"` (so `["conflict", "pref", "review", "tag"]`); `assignment_pids`: the changed papers, increasing |
+| `none` | `assignment_count` only (no `assignments`, no `assignment_actions`) |
+| `csv` | `assignment_count`; `output`: the rows as CSV text; `output_mimetype`: `"text/csv"`; `output_size`: the length of `output` in bytes |
+
+**Rows and header** (`json` and `csv`):
+- `assignment_header` lists the columns the rows use: `pid`, `action`, then the other columns in the order the rows first use them. A review row uses `email`, `name` (the member's full name, "Deborah Estrin"); a tag row uses `tag`. So review rows alone give `["pid", "action", "email", "name"]`; a review row then a tag row `["pid", "action", "email", "name", "tag"]`; a tag row first `["pid", "action", "tag", "email", "name"]`;
+- each row of `assignments` has only the fields it uses: a review row has no `tag`, a tag row has no `email`;
+- rows are named as in N045 (`primaryreview`, `secondaryreview`, `tag`, …). When the request lists its rows in increasing paper order, the rows follow the request order; otherwise their order is not specified.
+
+**CSV output** (`output`, and CSV downloads below), written as in N030: the header row, then one line per row, each ending in `\n`. A missing value inside a line is empty (`2,tag,,,hot`); **missing values at the end of a line are left out**, with no trailing commas (`1,primaryreview,estrin@usc.edu,Deborah Estrin`). A column whose value is an empty string, such as `round` (N047), is written, giving a trailing comma.
+
+**`search`.** On a successful request that is not a dry run, the answer adds the search result **`ids`** and `groups` (as `GET /search`, F07), and **`papers`**: one entry per paper whose tags the request changed, with `papers[].pid` and `papers[].tags` (the paper's tags as `name#value` strings, `["hot#0"]`). If `search` is not written as parameters (a bare `#hot`), the answer has `papers` but **no `ids`**. A dry run adds none of `ids`, `groups`, `papers`.
+
+### `GET /searchaction` — new download `get/pcassignments`
+
+GET only (POST → 405). Answers CSV text (N030) with header `paper,action,email,title`, describing the PC review assignments of the papers of `q`, in increasing paper order. For each such paper that has PC reviews:
+1. one row `P,clearreview,"#pc",TITLE` (the `#pc` value is quoted, N030), which removes all of the paper's PC reviews when replayed;
+2. one row per PC review, `P,KIND,EMAIL` with KIND as in N045 (`primaryreview`, `secondaryreview`, …), without title.
+
+Papers without PC reviews have no rows. Sent back through `POST /assign`, the file reproduces the assignment.
+
+## Changes to earlier features
+
+- **Assignments (F11):** assignments can be checked without saving (`dry_run`), restricted to one paper (`p`), sent as CSV or in `assignments`, and reported in several forms (`format`).
+- **Search actions (N030):** new download `get/pcassignments`.
+
+## Who may use it
+
+As F11 and its later changes. `get/pcassignments`: chairs; a PC member's request answers 405. A PC member's review rows are refused (below).
+
+## Errors
+
+All refusals: **403**, `ok: false`, `valid: false`, no `field`, nothing changed, and no `assignment_count`, `assignment_header` or `assignments`:
+
+| Situation | Messages |
+|---|---|
+| unknown action (`frobnicate`, also in CSV) | one ("Action 'frobnicate' not found") |
+| unknown PC member in `email` | one |
+| PC member (not chair) assigns reviews | one per paper |
+| `get/pcassignments` sent with POST, or by a PC member | 405 |
+
+## Examples
+
+Papers 1 "Alpha paper", 2 "Beta paper", 3 "Gamma paper"; all as Jane Chair (chair). `ROWS` stands for `[{"pid": 1, "action": "primary", "email": "estrin@usc.edu"}, {"pid": 2, "action": "secondary", "email": "varghese@ccrc.wustl.edu"}, {"pid": 2, "action": "tag", "tag": "hot"}]`.
+
+```
+POST /api/assign?format=summary   form: assignments=ROWS
+→ 200 {"ok": true, "valid": true, "assignment_count": 3, "assignment_actions": ["review", "tag"], "assignment_pids": [1, 2]}
+POST /api/assign?p=2   form: assignments=ROWS
+→ 200 {"ok": true, "valid": true, "assignment_count": 2, "assignment_header": ["pid", "action", "email", "name", "tag"],
+       "assignments": [{"pid": 2, "action": "secondaryreview", "email": "varghese@ccrc.wustl.edu", ...}, {"pid": 2, "action": "tag", "tag": "hot", ...}]}
+POST /api/assign   form: assignments=ROWS&search=q=#hot
+→ 200 {"ok": true, "valid": true, "ids": [2], "papers": [{"pid": 2, "tags": ["hot#0"], ...}], ...}
+```
+
+CSV in, dry run:
+
+```
+POST /api/assign?format=csv&dry_run=1   form: assignments=pid,action,email,tag\n1,primary,estrin@usc.edu,\n2,secondary,varghese@ccrc.wustl.edu,\n2,tag,,hot\n
+→ 200 {"ok": true, "valid": true, "assignment_count": 3, "output_mimetype": "text/csv", "output_size": 142,
+       "output": "pid,action,email,name,tag\n1,primaryreview,estrin@usc.edu,Deborah Estrin\n2,secondaryreview,varghese@ccrc.wustl.edu,George Varghese\n2,tag,,,hot\n", ...}
+POST /api/assign?format=none&dry_run=1   form: assignments=(same CSV)
+→ 200 {"ok": true, "valid": true, "dry_run": true, "assignment_count": 3}
+POST /api/assign   form: assignments=pid,action\n1,frobnicate\n
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+The `assignments` text of the refused request, line by line:
+
+```
+pid,action
+1,frobnicate
+```
+
+Download after a primary review on paper 1 (Estrin) and a secondary on paper 2 (Varghese):
+
+```
+GET /api/searchaction?action=get/pcassignments&q=1-3
+→ 200 paper,action,email,title
+      1,clearreview,"#pc",Alpha paper
+      1,primaryreview,estrin@usc.edu
+      2,clearreview,"#pc",Beta paper
+      2,secondaryreview,varghese@ccrc.wustl.edu
+```
