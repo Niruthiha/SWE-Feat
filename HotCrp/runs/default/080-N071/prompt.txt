@@ -1,0 +1,162 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N071 · Conflict search and conflict visibility (cross-cutting, M)
+
+## Goal
+
+Chairs need to find the papers a PC member is conflicted with, and PC members want to find their own. Conferences also differ on whether PC members may learn who else is conflicted with a paper, since that can reveal blind authors. This feature adds conflict searches and makes conflict visibility a setting.
+
+## Interface
+
+A **conflict** here is any PC conflict of the paper: declared by the authors (`pc_conflicts`, F06) or recorded by a chair (F11 `conflict` action).
+
+### Setting `conflict_visibility` (`GET /settings`, `POST /settings`)
+
+`settings.conflict_visibility` / `conflict_visibility` decides when a PC member (not a chair, not an author of the paper) sees a paper's conflicts, that is `paper.pc_conflicts` in `GET /{p}/paper` (F06). One of:
+
+| Value | A PC member sees the paper's conflicts … |
+|---|---|
+| `if_authors_visible` (**default**) | when she may see the paper's authors (N008): omitted on blind papers, shown under `author_visibility: "open"` |
+| `yes` | always, even on blind papers |
+| `no` | never, even on open papers |
+
+Chairs and the paper's authors always see `paper.pc_conflicts` (F06), whatever the value.
+
+Any other value (`"maybe"`) is invalid (N001: HTTP 200, `ok: false`, `valid: false`, field `conflict_visibility`, nothing saved).
+
+### `GET /search` (F07) — keywords `conflict:` and `reconflict:`
+
+| Search | Papers matched |
+|---|---|
+| `conflict:me` | papers the **caller** is conflicted with |
+| `conflict:NAME` | papers the PC member named is conflicted with (`conflict:estrin`), with N067's `lead:NAME` matching rule (`conflict:estri` names nobody) |
+| `conflict:any` | papers with at least one conflicted PC member |
+| `conflict:none` | papers with no conflicted PC member |
+| `conflict:>=N` | papers with at least N conflicted PC members (`conflict:>=3`) |
+| `reconflict:P` | papers that some reviewer of paper P (anyone with a review of P, of any status) is conflicted with: `reconflict:3` |
+
+**Visibility:** these searches count only the conflicts the caller may see. Chairs see all; an author sees those of his own papers (and his `conflict:me` finds his own papers); a PC member sees **her own** conflicts always, and all conflicts of papers whose `pc_conflicts` the setting above shows her.
+- So for a PC member under `if_authors_visible` (blind papers) or `no`, other members' conflicts are invisible: Crowcroft's `conflict:estrin`, `conflict:any`, `conflict:>=N` find **nothing** (`ids: []`), and his `conflict:none` matches every paper. Estrin, conflicted with papers 1 and 2, finds them with `conflict:me`, `conflict:estrin` and `conflict:any`, but paper 1 (three conflicts) does not match her `conflict:>=3`. A chair's same searches find the papers.
+- With `conflict_visibility: "yes"`, or `if_authors_visible` on open papers, PC members' searches match as a chair's.
+- `reconflict:P` follows the same rule: a PC member whose conflict view is limited finds nothing through other members' conflicts (Varghese's `reconflict:3` → `[]` on blind papers; `[1]` under `"yes"`). When the caller may not see P's reviewers (an author; a PC member conflicted with P) it matches nothing; the answer may carry a warning (not checked).
+
+The search string `conflict:` with a bare number (`conflict:2`) is not specified.
+
+## Changes to earlier features
+
+- **Conflicts (F06), anonymity (N008):** N008 showed `paper.pc_conflicts` to PC members who may see the authors. That rule is now the default value `if_authors_visible` of `conflict_visibility`; `yes` and `no` replace it when chosen.
+- **Search (F07):** new keywords `conflict:` and `reconflict:`.
+- **Settings (F01, N001):** `conflict_visibility` can now be changed (N008 only reported its default).
+
+## Who may use it
+
+- **Searches:** any signed-in user; the results follow the visibility rules above.
+- **The setting:** chairs (F01).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown `conflict_visibility` (`"maybe"`) | 200 | false, `valid: false` | `conflict_visibility` |
+| a conflict search the caller may not use on some papers (PC member, blind papers) | 200 | true; those papers do not match | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1–3 are submitted (blind) by Eddie Kohler. Paper 1 declares conflicts with Estrin, Varghese and Diot; paper 2 with Estrin; paper 3 with nobody.
+
+```
+GET /api/search?q=conflict:me        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+GET /api/search?q=conflict:estrin        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+GET /api/search?q=conflict:estrin        (as Jon Crowcroft, pc)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=conflict:any        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+GET /api/search?q=conflict:none        (as Jane Chair)
+→ 200 {"ok": true, "ids": [3], ...}
+GET /api/search?q=conflict:>=3        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+Conflict visibility:
+
+```
+POST /api/settings   {"conflict_visibility": "yes"}        (as Jane Chair)
+GET /api/1/paper        (as Jon Crowcroft)
+→ 200 {"ok": true, "paper": {"pc_conflicts": {"christophe.diot@sophia.inria.fr": true, "estrin@usc.edu": true,
+       "varghese@ccrc.wustl.edu": true}, ...}}
+```
+
+With `author_visibility: "open"` and `conflict_visibility: "no"`, Crowcroft's `GET /api/1/paper` shows `paper.authors` but no `pc_conflicts`. `POST /api/settings {"conflict_visibility": "maybe"}` → 200 `{"ok": false, "valid": false, "message_list": [{"field": "conflict_visibility", ...}]}`.
+
+Reviewer conflicts: paper 1 declares a conflict with Jon Crowcroft; the chair assigned Crowcroft a primary review of paper 3 and J. J. Garcia-Luna-Aceves one of paper 2.
+
+```
+GET /api/search?q=reconflict:3        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=reconflict:2        (as Jane Chair)
+→ 200 {"ok": true, "ids": [], ...}
+```
