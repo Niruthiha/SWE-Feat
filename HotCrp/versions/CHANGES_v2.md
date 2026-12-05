@@ -31,6 +31,21 @@ No test changes are needed for these: with N045 fixed, the N093 tests rely only 
 | F13 (6) | `submitted` **absent** in a JSON body submits like `true` (`complete` when every required field is set); a `complete` review edited without `submitted` stays `complete`. Only `false` saves a draft | N054-07, N055-03 flagged: F13 said "absent = draft", which is wrong; the version-1 correction came only in N059 (k=68) | probes: JSON without `submitted` → complete; with a required field missing → draft; recorded N054-07/N055-03 answers |
 | N059 (68) | its correction becomes a reminder of F13, scoped to JSON (form fields: N050's draft rule; offline forms: N058's rule) | follows from the F13 fix; the scoping fixes N058-02 | as above; N050 already states the form rule |
 
+## Round 2: from the version-2 check and the re-check of agent-classed failures (2026-12-05)
+
+The version-2 check (round 1) flagged 14 tests. Each flag and each version-1 failure first classed as "agent" was checked against the specs and, where needed, the reference.
+
+| Feature (k) | Change | Reason | Evidence |
+|---|---|---|---|
+| SHARED.md (all) | a successful **download** (raw content: PDF, CSV, offline form, text) has no JSON and no `ok`; a refused download is an ordinary JSON failure | N070-01/02/05 and N080-08/09 (N016-01/04 in v1) flagged: SHARED said every answer is JSON with `ok`. First taken for predictor errors; they are a spec contradiction | all 37 recorded successful raw answers have no `ok`; the 3 refused ones are JSON with `ok: false` |
+| F03 (3) | closed submissions: exactly two messages, in order: `submission`, then `status:submitted` | F03-08: the full list and its order were not stated | recorded F03-08 |
+| F11 (9) | a refused `/assign` has no `assignments` | N045-09: not stated | all 5 recorded refusals with `assignments` compared; probe (403, non-PC): keys `ok`, `valid`, `message_list` only |
+| N046 (55) | its "All refusals … no `field`" is scoped to the cases N046 adds; earlier refusals keep their messages (e.g. N035's `checktag` field) | **N035-06, a version-1 failure first blamed on the agent**: the unscoped sentence covers every `/assign` refusal | probe: a failing `checktag` keeps `field: "checktag"` with JSON, form (JSON or CSV) and CSV bodies |
+| N050 (59) | without override: exactly two messages, in order (no field, then `override`); a dry run is refused the same way | N050-01/02/04/05: order and dry-run answer not stated | recorded N050-01…05 controls |
+| N057 (66) | a review without an ordinal has the `ordinal` key **left out**, not `null` | N077-06 | recorded N077-06; probe on `GET /reviews` |
+
+Classed as predictor errors, no change: N011-09 (one set-up entry left out; its reasoning covers all three steps), N086-06 (nested list flattened; the path rule belongs to the test machinery, not the specs).
+
 ## First affected feature
 
 SHARED.md changed, so **every feature from k=0** is affected: the default condition is rerun in full on version 2, alongside modular.

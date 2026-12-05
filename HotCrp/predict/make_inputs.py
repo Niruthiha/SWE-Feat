@@ -6,13 +6,15 @@ NOTES or AUDIT files, no HotCRP source):
   users.json (fixture users without tokens);
   tests.json (the tests of feature k: set-up steps, check request, compared fields, control, assertions;
               `purpose` is dropped because it often states the answer).
-Usage (WSL, repo root):  python3 HotCrp/predict/make_inputs.py <k> <outdir>
+Usage (WSL, repo root):  python3 HotCrp/predict/make_inputs.py <k> <outdir> [upto]
+  upto: build the specs folder up to feature index `upto` instead of k (final-specs pass: does a LATER spec contradict k's tests?)
 """
 import json, shutil, sys
 from pathlib import Path
 
 HC = Path(__file__).resolve().parent.parent
 k, out = int(sys.argv[1]), Path(sys.argv[2])
+upto = int(sys.argv[3]) if len(sys.argv) > 3 else k   # final-specs pass: specs up to the last feature, tests of k
 FEATS = json.load(open(HC / 'tests2' / 'features.json', encoding='utf-8'))
 F = FEATS[k]['id']
 
@@ -27,7 +29,7 @@ if out.exists():
 (out / 'specs').mkdir(parents=True)
 shutil.copy(HC / 'specs' / 'SHARED.md', out / 'specs' / 'SHARED.md')
 order = []
-for f in FEATS[:k + 1]:
+for f in FEATS[:upto + 1]:
     shutil.copy(spec_path(f), out / 'specs' / f"{f['id']}.md")
     order.append(f"{f['id']}  {f['name']}")
 (out / 'specs' / 'ORDER.txt').write_text('\n'.join(order) + '\n', encoding='utf-8')

@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HC = HERE.parent
-VER = sys.argv[1]
+VER = sys.argv[1]           # e.g. 2, or 2final for the final-specs pass
 FEATS = json.load(open(HC / 'tests2' / 'features.json', encoding='utf-8'))
 U = 'UNSPECIFIED'
 

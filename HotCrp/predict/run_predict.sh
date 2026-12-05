@@ -4,17 +4,18 @@
 # and writes predictions.json. Output: HotCrp/predict/v<version>/<k>-<F>/ (prompt, predictions, transcript, cost).
 # compare.py then sets the predictions against the recorded reference answers.
 set -euo pipefail
-VER=$1; K=$2
+VER=$1; K=$2; UPTO=${UPTO:-}   # UPTO=110: final-specs pass (output folder v<VER>final)
 HERE=$(realpath "$(dirname "$0")"); HC=$(realpath "$HERE/..")
 F=$(python3 -c "import json;print(json.load(open('$HC/tests2/features.json'))[$K]['id'])")
-OUT=$HERE/v$VER/$(printf '%03d' "$K")-$F; mkdir -p "$OUT"
-W=$HOME/features/predict/v$VER/$K/work
-python3 "$HC/predict/make_inputs.py" "$K" "$W" > "$OUT/inputs.txt"
-sed "s/{F}/$F/g" "$HERE/prompt.txt" > "$OUT/prompt.txt"
+OUT=$HERE/v$VER${UPTO:+final}/$(printf '%03d' "$K")-$F; mkdir -p "$OUT"
+W=$HOME/features/predict/v$VER${UPTO:+final}/$K/work
+python3 "$HC/predict/make_inputs.py" "$K" "$W" $UPTO > "$OUT/inputs.txt"
+if [ -n "$UPTO" ]; then P=$HERE/prompt_final.txt; else P=$HERE/prompt.txt; fi
+sed "s/{F}/$F/g" "$P" > "$OUT/prompt.txt"
 IMAGE=hotcrp-agent:1; MODEL=claude-opus-5-5
 CREDS=/mnt/c/Users/$USER/.claude/.credentials.json
 REDACT_LIST=$HOME/features/hotcrp-runs/redact.txt
-C="hcpredict-v$VER-$K"
+C="hcpredict-v$VER${UPTO:+final}-$K"
 trap 'docker rm -f "$C" >/dev/null 2>&1 || true' EXIT
 chmod -R a+rwX "$W"
 docker rm -f "$C" >/dev/null 2>&1 || true
