@@ -11,4 +11,17 @@ A regression is a test of an earlier feature that passed before and fails after 
 
 **New-feature tests the agent failed** (not regressions, listed for completeness): N071-07 at feature 81 (`conflict_visibility: "yes"` does not show `pc_conflicts` on a blind paper's read; the N071 spec states this rule and gives it as an example; agent).
 
+## Test defect: N093 (feature 100), all 9 tests invalid
+
+All nine N093 tests failed at set-up step 3, before the feature was checked: the rebuild answered 403 "PC member required." to `POST /assign` rows `{"action": "review", "email": "van@ee.lbl.gov"}` (no `review_type`). Van Jacobson has no PC role.
+
+- The reference accepts a plain `review` row for a user without a PC role and creates an external review.
+- **No spec states this.** N045 says `review` without `review_type` gives a PC review (type 2) and that a PC-type review for a user without a PC role is refused (403); N059 introduces a separate `externalreview` action for users without a PC role. So the rebuild's refusal is a reasonable reading of the specs.
+- The coverage check did not catch it, because it checks that an assignment action's *name* appears in a spec, not what the action does for each kind of target user.
+- Only these nine tests use the pattern (checked across all batches).
+
+**Treatment:** the N093 tests are a test-construction defect, not an agent failure. Report new-test pass rates with and without them. They will also appear among the "earlier tests failing" for every later feature; subtract them there too. Batch 11 is not changed after its run.
+
+**Lesson for the pipeline:** a set-up step may only rely on behaviour a spec states for that kind of request and target, not just on names a spec mentions.
+
 **How to use this in analysis:** report regressions with and without the spec-induced one. The N059 wording was not changed after its run (specs are never changed once a run used them).
