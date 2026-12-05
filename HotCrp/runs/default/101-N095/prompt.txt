@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N095 · Formulas in search (local, L)
+
+## Goal
+
+Review scores are more useful summarised: the average overall merit of each paper, the best and worst score, the number of reviews. A **formula** computes such a value per paper from the reviews. Formulas can be shown as display fields, used to select papers, and used to sort results.
+
+## Interface
+
+### Formulas
+
+A formula is an expression computed for each paper.
+
+| Part | Meaning |
+|---|---|
+| a review field name, e.g. `OveMer`, `RevExp` | that field's score in **one review** |
+| `avg(E)`, `max(E)`, `min(E)`, `sum(E)` | the average, largest, smallest value and sum of `E` over the paper's reviews |
+| `count(E)` | the number of the paper's reviews for which `E` has a value; when `E` is a comparison, the reviews for which it is true (`count(OveMer>3)` over scores 4 and 2 is 1) |
+| numbers, `+`, `-`, `*`, `/`, parentheses | arithmetic, with the usual precedence (`*` and `/` before `+` and `-`; left to right otherwise): `1+2*3` is 7, `(1+2)*3` is 9, `10-2-3` is 5, `12/2/3` is 2; `(avg(OveMer)*2+1)` |
+| `>`, `>=`, `<`, `=`, `!=` | comparisons, used to select papers (below) |
+
+- Inside an aggregate, `E` is computed **review by review**, then aggregated: `sum(OveMer*RevExp)` over reviews (4, 2) and (2, 3) is 4·2 + 2·3 = 14.
+- **Which reviews count:** only the **complete** reviews whose scores the caller may read, exactly those N028 shows in the `OveMer` field (F13 reading rules). Draft reviews never count, even for a chair. A caller who may read no review of a paper gets no value for it (as if it had no reviews).
+- **No value:** `avg`, `max`, `min` and `sum` over no reviews have no value, and arithmetic on a missing value has no value (`max(OveMer)+1` has no value for a paper without reviews). `count` over no reviews is `0` (so `count(OveMer)+1` is 1).
+- Other functions and operators are not specified.
+
+### `GET /search`: formulas as display fields (`f`)
+
+A value in `f` (N028) that contains a parenthesis or an operator character (`(`, `)`, `*`, `/`, `+`, `<`, `>`, `=`, `!`, `?`, `%`) is a formula, not a field name. Entries of `f` are separated by spaces; so write a formula without spaces (how a formula containing spaces is split is not specified). Several formulas may be given: `f=max(OveMer) min(OveMer) count(OveMer) sum(OveMer)`.
+
+| Response field | Meaning |
+|---|---|
+| `fields` | as in N028; each formula adds one entry |
+| `fields[].name` | `formula:` followed by the expression **exactly as written** in `f`: `"formula:avg(OveMer)"`, `"formula:(avg(OveMer)*2+1)"` |
+| `papers` | as in N028: one object per paper, in the order of `ids` |
+| `papers[].formula:EXPR` | the paper's value, keyed by the field's name. **Omitted** when the paper has no value |
+
+The keys compared in the tests: `papers[].formula:avg(OveMer)`, `papers[].formula:max(OveMer)`, `papers[].formula:min(OveMer)`, `papers[].formula:count(OveMer)`, `papers[].formula:sum(OveMer)`, `papers[].formula:(avg(OveMer)*2+1)`, `papers[].formula:sum(OveMer*RevExp)`.
+
+**Order of formula fields:** alphabetical by `name`, whatever order `f` uses: the request above gives `["formula:count(OveMer)", "formula:max(OveMer)", "formula:min(OveMer)", "formula:sum(OveMer)"]`. The order when formulas are mixed with N028's named fields is not specified.
+
+**Values with `format=csv`** are strings:
+- a formula that is an `avg(…)` is written with **two decimals**: `"3.00"`, `"5.00"`;
+- any other formula without `/` whose value is a whole number is written as a plain integer: `"4"`, `"14"`, `avg(OveMer)-1` with average 3 gives `"2"`, and `(avg(OveMer)*2+1)` gives `"7"` (not `"7.00"`).
+
+How values of formulas using `/` and other non-whole values are written is not specified (`max(OveMer)/2` with maximum 4 gave `"2.00"`), and so are values with `format=html`.
+
+**Syntax error** in a formula of `f` (e.g. `f=avg(OveMer` with `format=csv`): 200, `ok: true`, `fields: []`, `papers: []`, and an error message (`message_list[].status` 2).
+
+Answers with formula fields may carry further fields (for example `statistics`); their content is not specified.
+
+### `GET /search`: formulas as sort keys (`sort`)
+
+A `sort` value (N027) containing a parenthesis or operator is a formula: papers are ordered by its value, increasing; with a leading `-`, decreasing. `sort=avg(OveMer)` lists papers 1 (3.00) and 2 (5.00) as `[1, 2]`; `sort=-avg(OveMer)` as `[2, 1]`. Ties are broken by paper number, increasing, in both directions (N027): `sort=count(OveMer)` over papers 1–4 (counts 2, 1, 0, 0) gives `[3, 4, 2, 1]`. Papers **without a value** come **after** all others in increasing order and **before** all others in decreasing order: `sort=avg(OveMer)` over papers 1–4 (averages 3.00, 5.00, none, none) gives `[1, 2, 3, 4]`, `sort=-avg(OveMer)` gives `[3, 4, 2, 1]`.
+
+### Keyword `formula:EXPR`
+
+`formula:EXPR` in `q` matches the papers for which the formula `EXPR`, which ends in a comparison, is true: `formula:avg(OveMer)>3`, `formula:avg(OveMer)>=3`, `formula:avg(OveMer)<4`, `formula:avg(OveMer)!=3`. A paper without a value does not match (not even with `<` or `!=`). A `formula:` without a comparison is not specified. A formula that cannot be understood (e.g. `formula:bogus(1)`) matches nothing: `ids: []` with an error message (`message_list[].status` 2), and the answer stays 200, `ok: true`.
+
+## Changes to earlier features
+
+- **Display fields (N028):** `f` also takes formulas, which give fields named `formula:EXPR`. N028's fixed field order applies to its named fields; formula fields are ordered as above. N028's statement that the answer has no `statistics` field does not apply to formula fields.
+- **Sorting (N027):** `sort` also takes formulas.
+- **Search (F07, N021):** new keyword `formula:`.
+
+## Who may use it
+
+Any signed-in user who may search. Values come only from the reviews the caller may read:
+- a PC member who may read no review of the papers gets the `formula:avg(OveMer)` entry in `fields` but no value for any paper;
+- a PC member who has completed a review of paper 1 but has no review of paper 2 gets the value for paper 1 only.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| syntax error in a formula in `f` | 200 | true (error message, status 2; `fields: []`, `papers: []`) | — |
+| formula error in `formula:` | 200 | true (error message, status 2; `ids: []`) | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1, 2 and 3 are submitted. Paper 1 has complete reviews by Deborah Estrin (`OveMer` 4, `RevExp` 2) and George Varghese (2, 3); paper 2 one by Estrin (5, 4); paper 3 none.
+
+```
+GET /api/search?q=1-3&f=avg(OveMer)&format=csv                    (as Jane Chair, chair)
+→ 200 {"ok": true, "fields": [{"name": "formula:avg(OveMer)", ...}],
+       "papers": [{"pid": 1, "formula:avg(OveMer)": "3.00"}, {"pid": 2, "formula:avg(OveMer)": "5.00"}, {"pid": 3}], ...}
+
+GET /api/search?q=1-3&f=max(OveMer) min(OveMer) count(OveMer) sum(OveMer)&format=csv
+→ 200 {"ok": true, "papers": [{"pid": 1, "formula:count(OveMer)": "2", "formula:max(OveMer)": "4", "formula:min(OveMer)": "2", "formula:sum(OveMer)": "6"},
+       {"pid": 2, "formula:count(OveMer)": "1", "formula:max(OveMer)": "5", "formula:min(OveMer)": "5", "formula:sum(OveMer)": "5"},
+       {"pid": 3, "formula:count(OveMer)": "0"}], ...}
+
+GET /api/search?q=1-3&f=sum(OveMer*RevExp)&format=csv
+→ 200 {"ok": true, "papers": [{"pid": 1, "formula:sum(OveMer*RevExp)": "14"}, {"pid": 2, "formula:sum(OveMer*RevExp)": "20"}, {"pid": 3}], ...}
+```
+
+Selecting and sorting:
+
+```
+GET /api/search?q=formula:avg(OveMer)>3        → 200 {"ok": true, "ids": [2], ...}
+GET /api/search?q=formula:avg(OveMer)>=3       → 200 {"ok": true, "ids": [1, 2], ...}
+GET /api/search?q=1 2&sort=-avg(OveMer)        → 200 {"ok": true, "ids": [2, 1], ...}
+```
+
+Visibility and errors:
+
+```
+GET /api/search?q=1-3&f=avg(OveMer)&format=csv          (as George Varghese, pc; reviewed paper 1 only)
+→ 200 {"ok": true, "papers": [{"pid": 1, "formula:avg(OveMer)": "3.00"}, {"pid": 2}, {"pid": 3}], ...}
+GET /api/search?q=1-3&f=avg(OveMer&format=csv           (as Jane Chair)
+→ 200 {"ok": true, "fields": [], "papers": [], "message_list": [{"status": 2, ...}], ...}
+```

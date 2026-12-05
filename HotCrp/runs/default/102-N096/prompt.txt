@@ -1,0 +1,174 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N096 · Named formulas (local, M)
+
+## Goal
+
+Long formulas (N095) are tedious to retype. A formula can be saved under a short name, such as `meanov` for `avg(OveMer)`, and the name can then be used wherever a formula is accepted: in `formula:` searches, as a sort key, and inside other formula expressions.
+
+## Interface
+
+### `GET /namedformula`
+
+Lists the conference's named formulas. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `formulas` | array, one object per named formula |
+| `formulas[].name` | the formula's name, e.g. `"meanov"` |
+| `formulas[].expression` | its expression, as saved, e.g. `"avg(OveMer)"` |
+| `formulas[].id` | a number identifying the formula (its value is not specified) |
+| `formulas[].editable` | `true` when the caller may change the formula. **Omitted** otherwise |
+
+### `POST /namedformula`
+
+Creates, changes and deletes named formulas. **Body: form fields** (a JSON body is ignored: `ok: true`, nothing saved). Each formula is one numbered group of keys `formula/<n>/<field>`, with `<n>` = 1, 2, …; the tests use `formula/1/…`:
+
+| Request key | Meaning |
+|---|---|
+| `formula/1/id` | `new` to create a formula; otherwise the numeric `id` (from `formulas[].id`) of an existing formula. A group without `id` is ignored (`ok: true`, nothing saved) |
+| `formula/1/name` | the name: a single word such as `meanov`, `pcf`, `a_b`. Must be unique among the named formulas, ignoring letter case (`MEANOV` is refused when `meanov` exists) |
+| `formula/1/expression` | the expression, in N095's formula language, e.g. `avg(OveMer)`, `max(OveMer)`, `1` |
+| `formula/1/delete` | `1`: delete the formula given by `id` (no other key needed) |
+
+On success the answer is 200, `ok: true`, with `formulas` listed exactly as `GET /namedformula` lists them for the caller. A refused change saves nothing and answers **200** with `ok: false` and a message whose `field` names the offending key (see Errors).
+
+**Changing** a formula: send its numeric `id` with `name` and `expression`; both are replaced (a different name renames it). **Deleting**: `id` and `delete=1`; afterwards its name is unknown (`formula:meanov>3` → `ids: []` with an error message, status 2, `ok: true`). The formula's name is **not** accepted as `id`: 200, `ok: false`, field `formula/1`.
+
+### Using a named formula
+
+A formula's name can be used in place of its expression:
+
+| Where | Example | Meaning |
+|---|---|---|
+| `formula:` keyword (N095) | `formula:meanov>3` | the papers whose `avg(OveMer)` is above 3 |
+| `sort` parameter (N027) | `sort=-meanov` | decreasing by the formula's value; `sort=meanov` increasing |
+| inside a formula in `f` (N095) | `f=meanov*2` | field `formula:meanov*2`, value twice the average: `papers[].formula:meanov*2` = `"6"`, `"10"` |
+
+The value of a name is exactly the value of its expression for that caller (N095's rules on which reviews count apply). A name alone in `f` (`f=meanov`) gives one field with the values of the expression; that field's `name` is not specified.
+
+## Changes to earlier features
+
+- **Formulas (N095):** an expression may name a saved formula. A named formula's name is not a field name of N028, so `f=meanov` is no longer an unknown field.
+- **Sorting (N027):** `sort` also takes a named formula's name, with or without a leading `-`.
+
+## Who may use it
+
+- **Reading** (`GET /namedformula`): any signed-in user, including users without a PC role.
+- **Creating** (`POST /namedformula`): PC members and chairs. A user without a PC role is refused (200, `ok: false`, field `formula/1`).
+- A formula saved by a chair is listed for everyone, with `editable` only for chairs. A formula saved by a PC member is listed with `editable: true` for its creator and for chairs (also after a chair changed it), and without `editable` for other users.
+- **Changing or deleting** a formula: whoever sees it with `editable`. Anyone else is refused: 200, `ok: false`, field `formula/1`.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| user without a PC role creates a formula | 200 | false | `formula/1` |
+| changing or deleting a formula the caller may not change, or the formula's name sent as `id` | 200 | false | `formula/1` |
+| name already used by another named formula | 200 | false | `formula/1/name` |
+| empty name, or a name containing a space | 200 | false | `formula/1/name` |
+| expression empty, or with a syntax error (e.g. `avg(OveMer`) | 200 | false | `formula/1/expression` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1, 2 and 3 are submitted. Paper 1 has complete reviews with `OveMer` 4 and 2; paper 2 one with `OveMer` 5; paper 3 none.
+
+Saving and listing:
+
+```
+POST /api/namedformula   FORM formula/1/id=new&formula/1/name=meanov&formula/1/expression=avg(OveMer)   (as Jane Chair, chair)
+→ 200 {"ok": true, "formulas": [{"name": "meanov", "expression": "avg(OveMer)", "editable": true, "id": ...}]}
+GET /api/namedformula                                           (as Deborah Estrin, pc)
+→ 200 {"ok": true, "formulas": [{"name": "meanov", "expression": "avg(OveMer)", "id": ...}]}
+GET /api/namedformula                                           (as Randy H. Katz, no PC role)
+→ 200 {"ok": true, "formulas": [{"name": "meanov", "expression": "avg(OveMer)", ...}]}
+```
+
+Using `meanov`:
+
+```
+GET /api/search?q=formula:meanov>3                       → 200 {"ok": true, "ids": [2], ...}
+GET /api/search?q=1 2&sort=-meanov                       → 200 {"ok": true, "ids": [2, 1], ...}
+GET /api/search?q=1-3&f=meanov*2&format=csv              (as Jane Chair)
+→ 200 {"ok": true, "papers": [{"pid": 1, "formula:meanov*2": "6"}, {"pid": 2, "formula:meanov*2": "10"}, {"pid": 3}], ...}
+```
+
+Refusals (after `meanov` was saved):
+
+```
+POST /api/namedformula   FORM formula/1/id=new&formula/1/name=meanov&formula/1/expression=max(OveMer)   (as Jane Chair)
+→ 200 {"ok": false, "message_list": [{"field": "formula/1/name", ...}]}
+POST /api/namedformula   FORM formula/1/id=new&formula/1/name=broken&formula/1/expression=avg(OveMer
+→ 200 {"ok": false, "message_list": [{"field": "formula/1/expression", ...}]}
+POST /api/namedformula   FORM formula/1/id=new&formula/1/name=authorf&formula/1/expression=1   (as Eddie Kohler, no PC role)
+→ 200 {"ok": false, "message_list": [{"field": "formula/1", ...}]}
+```
+
+A PC member creates a formula (no other named formula exists):
+
+```
+POST /api/namedformula   FORM formula/1/id=new&formula/1/name=pcf&formula/1/expression=max(OveMer)   (as Deborah Estrin)
+→ 200 {"ok": true, "formulas": [{"name": "pcf", "expression": "max(OveMer)", "editable": true, ...}]}
+```

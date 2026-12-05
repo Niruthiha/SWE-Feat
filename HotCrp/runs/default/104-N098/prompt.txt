@@ -1,0 +1,166 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N098 · Automatic tags (cross-cutting, M)
+
+## Goal
+
+Some tags should simply reflect facts about a paper, such as "has at least one complete review". Chairs define such a tag once, as a search: the system then keeps the tag on exactly the papers that match the search, adding and removing it as papers start or stop matching. A formula (N095) can set the tag's value.
+
+## Interface
+
+### Setting `automatic_tag` (`POST /settings`, `GET /settings`)
+
+Body: **JSON**, as for other settings (F01). `automatic_tag` is a list of entries:
+
+| Key | Meaning |
+|---|---|
+| `id` | `"new"` adds an entry. An existing entry is named by its tag name (`"reviewed"`) |
+| `tag` | the tag name, e.g. `reviewed` (an ordinary shared tag, F08) |
+| `search` | a search (F07 and later keywords), e.g. `cre:>=1` or `#hot` |
+| `value` | optional formula (N095) giving the tag's value, e.g. `avg(OveMer)`. Missing or `""`: the value is 0 |
+| `delete` | `true` removes the entry (with `id` naming it) |
+
+Sending entries changes only those entries; the other automatic tags are kept. Deleting an entry also removes its tag from every paper.
+
+`GET /settings` reports the list as `settings.automatic_tag`, each entry with `id`, `tag`, `search` and `value`: `settings.automatic_tag[].tag`, `settings.automatic_tag[].search`, `settings.automatic_tag[].value` (`""` when no formula was given).
+
+### What the system keeps true
+
+For every automatic tag, at all times (as seen by the next request after any change):
+- **every paper matching `search` carries the tag**, and **no other paper does**. The search is evaluated over all papers, **including drafts** (a draft whose title matches `ti:paper` gets the tag);
+- the tag's value is the `value` formula's value for that paper, computed over the paper's **complete** reviews (draft reviews do not count: `avg(OveMer)` over a complete 4 and a draft 2 gives 4), or 0 without a formula. A paper for which the formula has no value (for example `avg(OveMer)` with no score) does not carry the tag.
+
+So the tag follows every change that affects the search or the formula:
+- **saving the definition** tags the papers that already match;
+- **a review submitted**, a score changed, a tag added or removed, … adds or removes the tag, and updates its value, at once;
+- automatic tags may depend on other tags: with `hc` defined by `#hot`, removing `hot` from a paper removes `hc` from it too.
+
+The automatic tag is an ordinary tag for reading: `GET /{p}/tags`, `GET /{p}/paper`, `#reviewed` and `order:` searches (F08, N023) show it to those who may see tags.
+
+### Changing an automatic tag by hand
+
+Manual changes to an automatic tag are **silently ignored**: the request succeeds (200, `ok: true`) but the automatic tag stays exactly as the rules above say. Other changes in the same request are applied.
+- `POST /{p}/tags` with `remove_tags=reviewed`: the tag stays;
+- `add_tags=reviewed` on a paper that does not match: the paper does not get it;
+- `tags=other` (replacing the whole list): `other` is set, and `reviewed` is kept;
+- a `tag` row of `POST /assign` (F11) for an automatic tag changes nothing and is not counted in `assignment_count`; the other rows of the request are applied;
+- `add_tags=reviewed other`: `other` is added, `reviewed` is not.
+
+## Changes to earlier features
+
+- **Tags (F08):** tags can now appear and disappear on their own as papers start or stop matching a search. F08's `tags`, `add_tags` and `remove_tags` (and `/assign` tag rows) have no effect on automatic tags, without an error.
+- **Settings (F01):** new setting `automatic_tag`.
+
+## Who may use it
+
+Only chairs change settings (F01). PC members and chairs see automatic tags like other tags; authors do not (F08).
+
+## Errors
+
+Refused changes answer **200** with `ok: false`; nothing is saved, not even the valid entries of the same request. In the `field`, `1` is the entry's position in the sent `automatic_tag` list, counting from 1: a second entry with an empty search gives `automatic_tag/2/search`.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `search` empty (`"search": ""`) | 200 | false | `automatic_tag/1/search` |
+| `tag` empty | 200 | false | `automatic_tag/1/tag` |
+| `value` is not a valid formula | 200 | false | `automatic_tag/1/value` |
+| manual change of an automatic tag | 200 | true | — (ignored, see above) |
+
+## Examples
+
+Papers 1–3 are submitted; Estrin and Varghese are assigned primary reviews of paper 1, Estrin of paper 2. All requests as Jane Chair (chair).
+
+```
+POST /api/settings   {"automatic_tag": [{"id": "new", "tag": "reviewed", "search": "cre:>=1"}]}
+POST /api/review?p=1   {"OveMer": 4, "RevExp": 2, "submitted": true}        (as Deborah Estrin, pc)
+GET /api/1/tags
+→ 200 {"ok": true, "tags": ["reviewed#0"]}
+GET /api/2/tags
+→ 200 {"ok": true, "tags": []}
+POST /api/1/tags   form: remove_tags=reviewed
+→ 200 {"ok": true, "tags": ["reviewed#0"]}
+POST /api/2/tags   form: add_tags=reviewed
+→ 200 {"ok": true, "tags": []}
+POST /api/1/tags   form: tags=other
+→ 200 {"ok": true, "tags": ["other#0", "reviewed#0"]}
+```
+
+With the value formula `avg(OveMer)`, after Estrin (4) and Varghese (2) complete their reviews of paper 1:
+
+```
+POST /api/settings   {"automatic_tag": [{"id": "new", "tag": "avgov", "search": "cre:>=1", "value": "avg(OveMer)"}]}
+GET /api/1/tags
+→ 200 {"ok": true, "tags": ["avgov#3"]}
+```
+
+Papers 1 and 3 carry `hot`:
+
+```
+POST /api/settings   {"automatic_tag": [{"id": "new", "tag": "hc", "search": "#hot"}]}
+POST /api/1/tags   form: remove_tags=hot
+GET /api/1/tags   → 200 {"ok": true, "tags": []}
+GET /api/3/tags   → 200 {"ok": true, "tags": ["hc#0", "hot#0"]}
+POST /api/settings   {"automatic_tag": [{"id": "new", "tag": "x2", "search": ""}]}
+→ 200 {"ok": false, "message_list": [{"field": "automatic_tag/1/search", ...}]}
+```
