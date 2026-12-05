@@ -1,0 +1,165 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N027 · Sorting and grouping results (local, M)
+
+## Goal
+
+A result list is easier to use when it comes in a useful order: alphabetically by title, newest first, or drafts first. Users can also stack several searches into one list with `THEN`, so that the papers of the first search come first, then those of the next, with the list split into labelled groups.
+
+## Interface
+
+### `GET /search`
+
+**New query parameter:**
+
+| Parameter | Meaning |
+|---|---|
+| `sort` | the order of `ids`. One sort key, optionally with a leading `-` to reverse it |
+
+**Sort keys** (for the `sort` parameter and the `sort:` keyword):
+
+| Key | Order |
+|---|---|
+| `id` | paper number, increasing (the default) |
+| `title` | title, alphabetically, ignoring letter case |
+| `status` | status: submitted papers before drafts |
+| `authors` (also `au`) | the author list, compared author by author from the first; a list that is the start of a longer one comes first (`[randy]` before `[randy, kohler]`). How an author is compared (name or email) is not specified |
+| `-KEY` | the reverse of `KEY` (`-title`, `-id`, `-status`) |
+
+- **Ties** are always broken by paper number, **increasing**, even for a reversed key: `sort=-status` lists the drafts first (by increasing number), then the submitted papers (by increasing number).
+- **Unknown key** (`sort=bogus`): the answer is still 200, `ok: true`, with a warning (`message_list[].status` 1, no `field`), and the order falls back to `id`. An unknown key in a `sort:` keyword (`q=sort:bogus`) gives the same warning.
+
+**New keyword `sort:KEY`** inside `q` sorts the result in the same way, with the same keys (`sort:-id`, `sort:title`). It combines with the rest of the search: `1-3 sort:title` = papers 1–3 sorted by title. It does not change which papers match.
+
+**Which sort wins:** the `sort` **parameter** wins over a `sort:` keyword in `q` (`q=sort:-title&sort=id` → paper-number order). (Tag ordering with `order:`/`rorder:` is N023's.)
+
+**`THEN`.** `A THEN B THEN C` joins several searches into one list:
+- the papers matching `A` come first, then those matching `B` (and not `A`), then those matching `C` (and neither `A` nor `B`);
+- a paper is listed **once**, in the first part it matches;
+- within each part, papers are ordered by the `sort` parameter (by number when there is none). A `sort:` keyword written inside one part sorts only that part.
+
+**New response field `groups`**, always present: `[]` for a search without `THEN` (or `LEGEND:`); for a `THEN` search, one entry per part, in order.
+
+| Field | Meaning |
+|---|---|
+| `groups[].pos` | index in `ids` of the part's first paper (0 for the first part) |
+| `groups[].legend` | the part's search text |
+| `groups[].search` | the part's search text, as written (`"1-2"`, `"3-4"`) |
+
+`then` in lower case works like `THEN`.
+
+**Also accepted:**
+- `LEGEND:text` adds a `groups` entry `{"pos": 0, "legend": "text"}`;
+- `HIGHLIGHT:pink`, `HIGHLIGHT:green` or `HIGHLIGHT:blue` between two searches, as in `A HIGHLIGHT:pink B`: the answer (`ids`, `groups`) is the same as for `A` alone. A bare `HIGHLIGHT:` followed by a space is an unknown keyword: warning (`status` 1) and `ids: []`.
+
+## Changes to earlier features
+
+- **Search (F07):** `ids` were always in increasing order. Now they follow the requested sort, and `THEN` searches list each part after the previous parts. Without `sort`, `sort:` or `THEN` (and without N023's `order:`), `ids` stay in increasing order.
+- **Search operators (N021):** `THEN` is a new operator joining whole searches; each part may use any operator or keyword.
+
+## Who may use it
+
+Any signed-in user. Sorting and `THEN` never widen the scope (F07).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| unknown sort key | 200 | true (warning, `message_list[].status` 1; order by `id`) | none (no `field`) |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers: 1 "Zeta timers", 2 "Alpha multicast", 3 "Beta wheels" (all submitted), 4 "Gamma kernels" (a draft). The chair's default scope includes the draft.
+
+```
+GET /api/search?q=all&sort=title          (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [2, 3, 4, 1], ...}
+GET /api/search?q=all&sort=-title         (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 4, 3, 2], ...}
+GET /api/search?q=all&sort=-status        (as Jane Chair)
+→ 200 {"ok": true, "ids": [4, 1, 2, 3], ...}
+GET /api/search?q=1-3 sort:title          (as Jane Chair)
+→ 200 {"ok": true, "ids": [2, 3, 1], ...}
+GET /api/search?q=sort:-title&sort=id     (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2, 3, 4], ...}
+```
+
+`THEN` with a reverse sort:
+
+```
+GET /api/search?q=1-2 THEN 3-4&sort=-id   (as Jane Chair)
+→ 200 {"ok": true, "ids": [2, 1, 4, 3],
+       "groups": [{"pos": 0, "legend": "1-2", "search": "1-2"}, {"pos": 2, "legend": "3-4", "search": "3-4"}], ...}
+GET /api/search?q=3 THEN 1-3&sort=-id     (as Jane Chair)
+→ 200 {"ok": true, "ids": [3, 2, 1],
+       "groups": [{"pos": 0, "search": "3", ...}, {"pos": 1, "search": "1-3", ...}], ...}
+```
+
+An unknown sort key:
+
+```
+GET /api/search?q=all&sort=bogus          (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2, 3, 4], "message_list": [{"status": 1, "message": "..."}], ...}
+```

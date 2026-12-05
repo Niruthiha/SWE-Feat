@@ -1,0 +1,184 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N029 · Tag search actions (local, M)
+
+## Goal
+
+Tagging papers one by one is slow. A PC member or chair can run a search and add a tag to, or remove a tag from, every paper in the result at once, or make a tag mark exactly the papers of the search. A dry run shows what would change without changing anything.
+
+## Interface
+
+### `GET /searchactions`
+
+Lists the search actions the caller may run. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `actions` | array of `{name, title, ...}` objects; `get: true` for actions run with GET, `post: true` for actions that must be POSTed; `parameters` lists the action's extra parameters (`{name, type, required}`) |
+
+The list depends on the caller:
+- **chair and PC members:** download actions (`get/...`, N030 and others), the tag actions `tag/add`, `tag/remove`, `tag/define` (each `post: true`, parameters `tag` (required) and `dry_run`), and others;
+- **authors (no PC role):** only `get/paper`, `get/abstract`, `get/authors`, `get/topics`, `get/pcconf`, `get/csv`. No tag actions.
+
+### `POST /searchaction`
+
+Runs one action on every paper of a search. Parameters may be sent as **form fields** or in the query string:
+
+| Parameter | Meaning |
+|---|---|
+| `action` | the action name: `tag/add`, `tag/remove` or `tag/define` |
+| `q` | the search (F07 and later features). Empty means `all` |
+| `t` | optional scope, as for `GET /search` (F07) |
+| `tag` | **required**: the tag, written as in F08: `name`, `name#value` (e.g. `hot#3`) or a private `~name` |
+| `dry_run` | `1`: compute and report the changes, but change nothing |
+
+The action applies to the papers `GET /search` would return to the caller for the same `q` and `t`, so a PC member never affects papers they cannot see (drafts, under the default scope).
+
+| Action | Effect |
+|---|---|
+| `tag/add` | adds the tag to every paper of the search. With a value (`hot#3`), the tag gets that value, also on papers that already carry it with another value. Without a value, a new tag gets value 0, and a paper that already carries the tag keeps its value (no change, no entry in `assignments`) |
+| `tag/remove` | removes the tag from every paper of the search that carries it. Other papers keep it |
+| `tag/define` | afterwards, the tag is on **exactly** the papers of the search: it is added to papers of the search and **removed from every other paper** that carries it |
+
+**Answer** (200, `ok: true`):
+
+| Field | Meaning |
+|---|---|
+| `valid` | `true` |
+| `assignment_count` | the number of entries in `assignments` |
+| `assignment_header` | the column names of `assignments`: `["pid", "action", "tag"]`; `[]` when `assignments` is empty |
+| `assignments` | one entry per paper changed (or, with `dry_run`, that would change), in increasing paper order whatever the search's sort. Papers that already have the requested state get no entry; if nothing changes, `assignments: []` and `assignment_count: 0` |
+| `assignments[].pid` | the paper number |
+| `assignments[].action` | `"tag"` for a tag added or set, `"cleartag"` for a tag removed |
+| `assignments[].tag` | the tag as given in the request: `"hot"`, `"hot#3"`. A private tag is written with the owner's user number first: `"1~priv"` |
+| `dry_run` | `true` when `dry_run=1` was sent. Nothing is changed: later reads show the old tags. **Absent** from an answer that made the changes |
+
+Changes are visible at once through `GET /{p}/tags`, `paper.tags` and `#tag` searches (F08).
+
+### `GET /searchaction`
+
+The tag actions must be POSTed: `GET /searchaction` with `action=tag/add`, `tag/remove` or `tag/define` answers **405**, `ok: false`, and changes nothing. (Download actions use GET; see N030.)
+
+## Changes to earlier features
+
+- **Search actions (F07):** `GET /searchactions`, `GET /searchaction` and `POST /searchaction` were outside the specification; they now exist with the tag actions above.
+- **Tags (F08):** tags can now be changed on every paper of a search at once. The F08 rules still apply: only PC members and chairs change tags, and a private tag belongs to the caller.
+- **Dry runs (N001):** `dry_run=1` works for tag actions, reporting `dry_run: true`.
+
+## Who may use it
+
+- **Chairs and PC members:** may run the tag actions on the papers they can see (a chair's default scope includes drafts; a PC member's does not).
+- **Authors without a PC role:** the tag actions do not exist for them: **404**.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| author (no PC role) runs a tag action ("action not found") | 404 | false | none (no `field`) |
+| `tag` missing or empty | 403 | false, plus `valid: false` | `tag` |
+| tag action sent with GET | 405 | false | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers: 1 "Zeta timers" and 2 "Alpha multicast" (submitted), 3 "Beta wheels" (a draft).
+
+```
+POST /api/searchaction   form: action=tag/add&q=1-2&tag=hot        (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true,
+       "assignments": [{"pid": 1, "action": "tag", "tag": "hot"}, {"pid": 2, "action": "tag", "tag": "hot"}], ...}
+GET /api/search?q=%23hot        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+```
+
+A dry run with a value, then a real one on paper 1:
+
+```
+POST /api/searchaction   form: action=tag/add&q=1-2&tag=hot#3&dry_run=1        (as Jane Chair)
+→ 200 {"ok": true, "dry_run": true, "valid": true,
+       "assignments": [{"pid": 1, "action": "tag", "tag": "hot#3"}, {"pid": 2, "action": "tag", "tag": "hot#3"}], ...}
+POST /api/searchaction   form: action=tag/add&q=1&tag=hot#3        (as Jane Chair)
+GET /api/1/tags        (as Jane Chair)
+→ 200 {"ok": true, "tags": ["hot#3"], ...}
+```
+
+`tag/define` with `def` on papers 1 and 2; a PC member's tag skips the draft:
+
+```
+POST /api/searchaction   form: action=tag/define&q=2&tag=def        (as Jane Chair)
+GET /api/search?q=%23def        (as Jane Chair)
+→ 200 {"ok": true, "ids": [2], ...}
+POST /api/searchaction   form: action=tag/add&q=1-3&tag=pctag        (as Deborah Estrin, pc)
+GET /api/search?q=%23pctag        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+```
+
+Refusals:
+
+```
+POST /api/searchaction   form: action=tag/add&q=1&tag=mine        (as Eddie Kohler, no role)
+→ 404 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/searchaction   form: action=tag/add&q=1        (as Jane Chair)
+→ 403 {"ok": false, "valid": false, "message_list": [{"field": "tag", ...}]}
+```
