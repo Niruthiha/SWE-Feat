@@ -34,7 +34,7 @@ FIXTURE=$HC/reference/state/fixture
 C="hcagent-$COND-$K"; GNAME="hcgrade-$COND-$K"; GB=$(mktemp -d)
 cleanup () { docker rm -f "$C" "$GNAME" >/dev/null 2>&1 || true; rm -rf "$GB"; }
 trap cleanup EXIT
-log () { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG/steps.log"; }
+log () { local m="$*"; echo "[$(date +%H:%M:%S)] ${m//$HOME/\~}" | tee -a "$LOG/steps.log"; }   # never print the home path (it holds the user name)
 [ -s "$REDACT_LIST" ] || { echo "missing $REDACT_LIST (one private string per line, e.g. the account email)" >&2; exit 4; }
 
 # 0. frozen inputs unchanged
@@ -172,7 +172,7 @@ PY
 grade "$LOG/grade.json" "$F"
 
 # 6. measures + snapshots
-tar cf "$LOG/code_snapshot.tar" -C "$WS" --exclude=.venv --exclude=venv --exclude=__pycache__ --exclude='*.pyc' --exclude=data . 2>/dev/null || true
+tar cf "$LOG/code_snapshot.tar" --owner=0 --group=0 --numeric-owner -C "$WS" --exclude=.venv --exclude=venv --exclude=__pycache__ --exclude='*.pyc' --exclude=data . 2>/dev/null || true
 CTX_WINDOW="$CTX_WINDOW" BATCH="$BATCH" SIZE="$SIZE" python3 - "$LOG" "$WS" "$F" "$K" "$HERE/$COND/summary_v2.tsv" <<'PY'
 import json, os, sys
 log, ws, f, k, summ = sys.argv[1:6]

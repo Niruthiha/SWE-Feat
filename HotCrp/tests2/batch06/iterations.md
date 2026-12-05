@@ -34,7 +34,7 @@ An LLM (Claude) wrote the tests in-session, after probing the running reference 
 - N052-06 replaced by: a member who has completed his only assignment (paper 2) sees paper 1's reviews without reviewing paper 1.
 - N055-07 replaced by a per-item `if_vtag_match: 0` (a number), after a probe showed that numbers are honoured. Added N055-08: the batch-wide `if_vtag_match` parameter of `POST /reviews`.
 
-## Run 2 (final): 72 of 72 kept
+## Run 2: 72 of 72 kept (before the merge)
 
 - 72 recorded, no invariant tests.
 - No construction errors and no set-up failures.
@@ -47,21 +47,58 @@ An LLM (Claude) wrote the tests in-session, after probing the running reference 
 | keys (each with a key-paired difference) | 26 |
 | setup (each with a paired difference) | 33 |
 
-## Pending set (not part of `tests.json`)
+## Pending set (later merged)
 
-- 14 tests in `pending/tests.json` (`pending/make_pending.py`): N050 ×6, N057 ×2, N058 ×6. The proposal is `pending/PROPOSAL.md`, with three rules: nested request keys, parameter values, body content types.
+- 14 tests in `pending/tests.json` (`pending/make_pending.py`): N050 ×6, N057 ×2, N058 ×6. The proposal was `pending/PROPOSAL.md` (removed with `pending/` after the merge), with three rules: nested request keys, parameter values, body content types.
 - They were recorded with a scratch copy of runner2 kept outside the repository.
   - **First recording: 13 of 14.** N050-03P was paired 0: the deadline was set on round id 1, which was not R1.
   - **After the fix: 14 of 14.** The 13 unchanged answers were identical in both recordings.
-- runner2 was not changed.
+- runner2 was not changed by me. The coordinator then added the three rules to runner2, in its own implementation (see below).
+
+## Merge of the pending set
+
+After the coordinator added the three rules to runner2:
+- the 14 tests moved into `make_tests.py` / `tests.json`, under the next free ids;
+- `features_pending.json` was merged into `features_batch.json`;
+- `pending/` was removed.
+
+| Old pending id | New id |
+|---|---|
+| N050-01P … N050-06P | N050-07 … N050-12 |
+| N057-01P, N057-02P | N057-09, N057-10 |
+| N058-01P … N058-06P | N058-01 … N058-06 |
+
+## Run 3: 82 of 86 kept
+
+- No construction errors.
+- **Dropped: N050-01, -02, -04, -05** (the chair's `override` requests), with paired 0. Their set-up sets the round deadline, and that step is now credited to N050 through the nested keys. Without the deadline, the overridden request gives the same answer.
+
+**Fix after run 3:** each of the four now carries a **control**, the same request without `override`. The control is refused while the deadline has passed and accepted without it, so the paired check (which runs on the control) differs. The checked answers are unchanged.
+
+## Run 4 (final): 86 of 86 kept
+
+- 86 recorded, no invariant tests.
+- No construction errors and no set-up failures.
+- **Every answer is identical to its earlier recording:**
+  - the 68 tests unchanged since run 2;
+  - the four N050 override tests (their checked answers; the control is new);
+  - the 14 merged tests, compared with their pending recordings under the old ids.
+- Every kept test is linked:
+
+| Link mode | Kept tests |
+|---|---|
+| direct | 20 (N049-03, -04, -06; N051-01, -02; N056-01 … -08; N057-09, -10; N058-01, -02, -04, -05, -06) |
+| keys (each with a key-paired difference) | 28 |
+| setup (each with a paired difference) | 38 |
 
 ## Regression check
 
-- `runner2.py pilot` after run 2 and the pending recording: **68 of 68** reproduced.
+- `runner2.py pilot` after run 2 and the pending recording: **68 of 68** reproduced (with the runner2 of that time).
+- Not re-run after the merge, because only batch06 was to be run.
 - batch01–05 were not run.
 
 ## Totals
 
-- Written: 72 in `tests.json`.
-- Kept: 72 (72 recorded, 0 invariant). Dropped in the final run: 0.
-- Pending: 14 (N058 has no kept tests; all 6 of its tests are pending).
+- Written: 86 in `tests.json`.
+- Kept: 86 (86 recorded, 0 invariant). Dropped in the final run: 0.
+- Nothing is pending.

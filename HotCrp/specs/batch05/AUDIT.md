@@ -165,3 +165,7 @@ No disagreements (N048-01…08).
 - `python3 HotCrp/tests2/check_coverage2.py batch05` → items checked 1373, missing 0.
 - `python3 HotCrp/specs/check_leak.py batch05` → specs checked 8, hits 0.
 - Word counts: N047 ≈ 1260 (`wc`, which counts code tokens); all others ≤ 1105.
+
+## Post-freeze correction (2026-12-04, before any run used batch 5)
+
+The batch-6 audit found, on two new arrangements, that `GET /reviews` lists reviews complete at least once first (in order of first completion; unsubmitted reviews keep their place), then all others in creation order. The earlier wording here ("written before empty") was a wrong generalisation that happened to fit the batch-5 tests. N045 was corrected and batch 5 re-frozen; every batch-5 answer still follows from it: the only frozen answer mixing review states, N045-07 (Estrin completes first, is unsubmitted, keeps her place before Varghese's complete review), fits the corrected rule, and the rule itself was confirmed by probes on two new arrangements.

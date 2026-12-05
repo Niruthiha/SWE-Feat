@@ -1,7 +1,7 @@
 """Write evidence/<feature>.md for the specification writers: for every kept test of the batch, the set-up steps,
 the checked request and the recorded reference answer (and control), headed by the feature's out/in lists.
 Modelled on the pilot evidence format. Run (repo root, WSL):  python3 HotCrp/tests2/batch06/make_evidence.py
-Text bodies (offline review forms) are not used by kept tests; they appear only in pending/.
+Text bodies (offline review forms, N058) are shown as TEXT (content type) followed by the body as a JSON string.
 """
 import json
 from pathlib import Path
@@ -34,6 +34,8 @@ def req(s):
         body = ' JSON ' + json.dumps(s['json'], ensure_ascii=False)
     if 'form' in s:
         body = ' FORM ' + json.dumps(s['form'], ensure_ascii=False)
+    if 'raw' in s:
+        body = f" TEXT ({s.get('content_type', 'text/plain')}) " + json.dumps(s['raw'], ensure_ascii=False)
     note = '   (may fail; its answer is not checked)' if s.get('expect_fail') else ''
     return f"{s['method']} {s['path']}{'?' + q if q else ''}{body}   as {who(s.get('as'))}{note}"
 
@@ -54,6 +56,10 @@ for fid, fb in FB.items():
            f"Search keywords this spec introduces: {fb.get('keywords', [])}"]
     if fb.get('autoassigners'):
         out.append(f"Automatic-assignment methods (values of `autoassigner` sent to /autoassign) this spec introduces: {fb['autoassigners']}")
+    if fb.get('values'):
+        out.append(f"Parameter values (METHOD /path param=REGEX, matched against query or form parameters) this spec introduces: {fb['values']}")
+    if fb.get('content_types'):
+        out.append(f"Request body content types (METHOD /path content-type of a raw body) this spec introduces: {fb['content_types']}")
     if fb.get('scopes'):
         out.append(f"Search scopes (values of `t`) this spec introduces: {fb['scopes']}")
     out.append('')

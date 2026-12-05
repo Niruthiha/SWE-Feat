@@ -19,35 +19,35 @@ Papers are numbered 1, 2, … in creation order. Most tests use two or three sub
 | Feature | Recorded | Invariant | Link modes (direct / keys / setup) |
 |---|---|---|---|
 | N049 | 9 | 0 | 3 / 2 / 4 |
-| N050 | 6 | 0 | 0 / 4 / 2 |
+| N050 | 12 | 0 | 0 / 6 / 6 |
 | N051 | 9 | 0 | 2 / 4 / 3 |
 | N052 | 8 | 0 | 0 / 1 / 7 |
 | N053 | 8 | 0 | 0 / 1 / 7 |
 | N054 | 8 | 0 | 0 / 1 / 7 |
 | N055 | 8 | 0 | 0 / 6 / 2 |
 | N056 | 8 | 0 | 8 / 0 / 0 |
-| N057 | 8 | 0 | 0 / 7 / 1 |
-| N058 | 0 | 0 | none kept (6 pending) |
-| **Total** | **72** | **0** | **13 / 26 / 33** |
+| N057 | 10 | 0 | 2 / 7 / 1 |
+| N058 | 6 | 0 | 5 / 0 / 1 |
+| **Total** | **86** | **0** | **20 / 28 / 38** |
 
 - Every keys-mode test had a key-paired difference, and every setup-mode test a paired difference.
 - No invariant tests: no output in this batch is arbitrary. Review IDs and version tags are kept out of the comparison instead.
-- `evidence/N058.md` lists no tests, because all of N058's tests are pending.
+- Nothing is pending; nothing tested in this batch is left unlinked.
 
 ## Registry notes (`features_batch.json`)
 
 | Feature | Registers |
 |---|---|
 | N049 | `in`: `review` (the round list), `review_default_round`, `review_round` (assignment rows), `round` (`POST /{p}/reviewround`); keyword `round:`; `out`: `reviews[].round`, `review.round`, `assignments[].round`, `settings.review[].name`, `settings.review_default_round`. `POST /{p}/reviewround` was already N049's |
-| N050 | `in`: `override` |
+| N050 | `in`: `override` and the nested keys `review[].soft`, `review[].done`, `review[].external_soft`, `review[].external_done`; `out`: `settings.review[].soft`, `settings.review[].done` |
 | N051 | `in`: `rf` and the JSON keys of the three fields the tests create: `Nov` (Novelty), `Cla` (Clarity), `TopCov` (Topics covered). This is the same approach N014 used for submission fields. `out`: `settings.rf[].name`, `.type`, `.required`, `.values[].symbol`, `review.Nov`, `review.Cla`, `reviews[].TopCov`, `samples[].type`, `samples[].name`, `types[].name`. `GET /reviewfieldlibrary` was already N051's |
 | N052 | `in`/`out`: `review_visibility_pc` / `settings.review_visibility_pc` |
 | N053 | `in`/`out`: `review_identity_visibility_pc` / `settings.review_identity_visibility_pc` |
 | N054 | `in`: `create_users` |
 | N055 | `in`: `if_vtag_match` (`conflict` was already registered by N006) |
 | N056 | `in`: `expand`; `out`: `versions[].object`, `.status`, `.OveMer`, `.RevExp`, `.reviewer_email` (`pid` is F03's). `GET /{p}/reviewhistory` was already N056's |
-| N057 | `in`: `rq` (`GET /reviews`) and `rid` (a review object's own review number, in `POST /reviews`); `out`: `status_list[].valid`, `.pid`, `.conflict` |
-| N058 | nothing (see Pending) |
+| N057 | `in`: `rq` (`GET /reviews`) and `rid` (a review object's own review number, in `POST /reviews`); `out`: `status_list[].valid`, `.pid`, `.conflict`; `values`: `GET /{p}/review r=^[A-Z]+$` (display ordinals) |
+| N058 | `content_types`: `POST /review text/plain`, `POST /reviews text/plain` (no keys or fields of its own) |
 
 **Not registered, because earlier features own them:**
 - `u`, `p`, `q`, `r`, `email` are neutral;
@@ -99,7 +99,7 @@ Papers are numbered 1, 2, … in creation order. Most tests use two or three sub
 - **Validation:**
   - a non-date → field `review/1/soft`;
   - soft after done → fields `review/1/soft` and `review/1/done`.
-- **Not linkable under runner2:** everything that depends on the deadline values alone (the PC-member refusals, per-round deadlines, the settings). Those 6 tests are pending (rule 1). External deadlines need external reviewers (batch 7).
+- **Linked through the nested keys `review[].soft` / `review[].done`** (N050-07 … -12): the PC-member refusals, per-round deadlines, the deadline settings and their validation. External deadlines need external reviewers (batch 7).
 
 ## N051 Custom review form
 
@@ -221,7 +221,7 @@ With `review_visibility_pc: always`, so that the reviews are visible:
   - `pid` 77 → field `paperId`;
   - an invalid score (`OveMer: 9`) is **not** an item failure: the item is `valid: true`, with the score unset (probe).
 - **`rid: "new"`** for an existing review → conflict.
-- **Display ordinals:** `GET /1/review?r=B` works. Ordinals are given in order of completion; drafts have none (`"rid": "1r3"`). Pending (rule 2).
+- **Display ordinals:** `GET /1/review?r=B` works. Ordinals are given in order of completion; drafts have none (`"rid": "1r3"`). Tested in N057-09 and -10 (linked through the parameter value).
 
 ## N058 Offline review forms
 
@@ -235,21 +235,26 @@ With `review_visibility_pc: always`, so that the reviews are visible:
   - **`POST /review` ignores sections for other papers** (warning "Reviews for other submissions ignored");
   - `POST /reviews` applies all sections;
   - a choice outside the values is not stored, with an error message, and the answer is still `ok: true`.
-- **No N058 test can be linked under runner2:** the bodies carry no key, and `format` is N028's. 6 tests are pending (rule 3).
+- **N058's tests are linked through the body content type** (`text/plain` to `POST /review` / `POST /reviews`). The reading side (`format=form`/`text`) stays untested: `format` is N028's, and the renderings are display text.
 
-## Pending
+## Formerly pending tests (merged)
 
-See `pending/PROPOSAL.md`: 14 tests (N050 ×6, N057 ×2, N058 ×6) under three proposed rules: nested keys, parameter values, body content types.
+runner2 now has three rules that this batch proposed:
+- nested request keys `parent[].child`;
+- the fragment key `values` (`METHOD /path param=REGEX`);
+- the fragment key `content_types` (`METHOD /path content/type`).
 
-**Result with the scratch runner:** 14 of 14 kept, all deterministic and linked:
+The 14 tests first recorded as a pending set (ids with a `P` suffix) are now in `tests.json`, under the next free id of each feature. `pending/` was removed. The answers of all 14 are identical to their pending recordings.
 
-| Link mode | Pending tests |
-|---|---|
-| direct | 7 (N057-01P, -02P; N058-01P, -02P, -04P, -05P, -06P) |
-| keys | 2 (N050-05P, -06P), each with a key-paired difference |
-| setup | 5 (N050-01P … -04P, N058-03P), each with a paired difference |
+| Old pending id | New id | Linked through |
+|---|---|---|
+| N050-01P … N050-06P | N050-07 … N050-12 | nested keys `review[].soft`, `review[].done` |
+| N057-01P, N057-02P | N057-09, N057-10 | parameter value `GET /{p}/review r=^[A-Z]+$` |
+| N058-01P … N058-06P | N058-01 … N058-06 | content type `POST /review text/plain`, `POST /reviews text/plain` |
 
-**One fix in the pending set:** N050-03P first set the deadline on round `id` 1. But after adding R1 and R2, those rounds had ids 2 and 3; id 1 was the unnamed round. So the R1 review stayed open (paired 0). The test now sets R1's deadlines in the same request that creates R1. The other 13 answers were identical in both recordings.
+**One fix while the tests were still pending:** N050-09 (then N050-03P) first set the deadline on round `id` 1. But after adding R1 and R2, those rounds had ids 2 and 3; id 1 was the unnamed round. So the R1 review stayed open (paired 0). The test now sets R1's deadlines in the same request that creates R1.
+
+**Side effect on N050-01, -02, -04 and -05 (the override tests):** their set-up sets the deadline, which is now credited to N050 through the nested keys. Without the deadline, the overridden request gives the same answer, so they first failed the paired check (run 3). Each now carries a **control**: the same request without `override`. The control is refused while the deadline has passed (400, fields `[<absent>, override]`) and accepted without the deadline. The checked answers did not change.
 
 ## Untestable or not tested
 

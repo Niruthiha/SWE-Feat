@@ -40,7 +40,7 @@ _by_id = {f['id']: f for f in FEATS}
 for _frag in sorted(HERE.glob('batch*/features_batch.json')):
     for _e in json.load(open(_frag, encoding='utf-8')):
         _f = _by_id[_e['id']]
-        for _k in ('out', 'in', 'ops', 'actions', 'keywords', 'scopes', 'autoassigners'):
+        for _k in ('out', 'in', 'ops', 'actions', 'keywords', 'scopes', 'autoassigners', 'values', 'content_types'):
             if _k in _e:
                 _f[_k] = list(dict.fromkeys(_f.get(_k, []) + _e[_k]))
 ORDER = {f['id']: i for i, f in enumerate(FEATS)}
@@ -60,6 +60,15 @@ for f in FEATS:
         VALUE_FEATURE.setdefault(('scope', sc), f['id'])
     for aa in f.get('autoassigners', []):             # automatic-assignment methods: the `autoassigner` value
         VALUE_FEATURE.setdefault(('autoassigner', aa), f['id'])
+    for ct in f.get('content_types', []):             # "METHOD /path content/type": a raw body of that type
+        VALUE_FEATURE.setdefault(('content_type', ct), f['id'])
+PARAM_VALUES = []                                    # "METHOD /path param=REGEX": a parameter value of that form
+for f in FEATS:
+    for pv in f.get('values', []):
+        _op, _rx = pv.rsplit(' ', 1)
+        _par, _re = _rx.split('=', 1)
+        PARAM_VALUES.append((_op, _par, re.compile(_re), f['id'], pv))
+        VALUE_FEATURE.setdefault(('value', pv), f['id'])
 OPS = []
 for f in FEATS:
     for op in f.get('ops', []):
@@ -91,11 +100,14 @@ def sent_keys(step):
     body = step.get('json')
     if isinstance(body, dict):
         keys |= set(body.keys())
+        for par, v in body.items():                   # nested keys `parent[].child`: keys inside the objects of a list
+            if isinstance(v, list):
+                keys |= {f'{par}[].{c}' for r in v if isinstance(r, dict) for c in r}
     elif isinstance(body, list):
         for row in body:
             if isinstance(row, dict):
                 keys |= set(row.keys())
-    return keys - NEUTRAL
+    return {k for k in keys - NEUTRAL if '[]' not in k or k in KEY_FEATURE}   # unregistered nested keys are not keys
 
 
 def step_values(step):
@@ -114,6 +126,13 @@ def step_values(step):
         aa = (step.get('form') or {}).get('autoassigner') or (step.get('query') or {}).get('autoassigner') or body.get('autoassigner')
         if isinstance(aa, str):
             vals.append(('autoassigner', aa))
+    op = op_feature(step['method'], step['path'].split('?')[0])[1]
+    if 'raw' in step:                                  # a raw body: its content type
+        vals.append(('content_type', f"{op} {step.get('content_type', 'text/plain')}"))
+    params = {**(step.get('form') or {}), **(step.get('query') or {})}
+    for pop, par, rx, _f, pv in PARAM_VALUES:          # registered parameter values, e.g. `r=B` on GET /{p}/review
+        if pop == op and isinstance(params.get(par), str) and rx.search(params[par]):
+            vals.append(('value', pv))
     sc = (step.get('query') or {}).get('t')
     if isinstance(sc, str) and sc not in ('s', 'a'):  # F07's scopes (submitted papers, own papers) need no credit
         vals.append(('scope', sc))
@@ -133,7 +152,7 @@ def credit_parts(step):
     kf = {KEY_FEATURE[k] for k in keys if k in KEY_FEATURE}
     vf = {VALUE_FEATURE[v] for v in vals if v in VALUE_FEATURE}
     return (f, kf, vf, sorted(k for k in keys if k not in KEY_FEATURE),
-            sorted(f'{a}={b}' for a, b in vals if (a, b) not in VALUE_FEATURE), name)
+            sorted(f'{a}={b}' for a, b in vals if (a, b) not in VALUE_FEATURE and a not in ('content_type', 'value')), name)
 
 
 def step_feature(step):
@@ -150,7 +169,9 @@ def strip_keys(step, k):
             s2[part] = {a: b for a, b in s2[part].items() if KEY_FEATURE.get(a) != k}
     body = s2.get('json')
     if isinstance(body, dict):
-        s2['json'] = {a: b for a, b in body.items() if KEY_FEATURE.get(a) != k}
+        s2['json'] = {a: ([{c: d for c, d in r.items() if KEY_FEATURE.get(f'{a}[].{c}') != k} if isinstance(r, dict) else r
+                           for r in b] if isinstance(b, list) else b)
+                      for a, b in body.items() if KEY_FEATURE.get(a) != k}
     elif isinstance(body, list):
         s2['json'] = [{a: b for a, b in r.items() if KEY_FEATURE.get(a) != k} if isinstance(r, dict) else r for r in body]
     return s2

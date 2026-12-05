@@ -1,0 +1,154 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N035 · Copy, rename and clear tags (local, S)
+
+## Goal
+
+Tags sometimes need to be reorganized across the whole conference: a tag is renamed, copied under a second name, or removed from papers. A request can also check that a tag has the expected value before anything else in it is applied, so that a batch of changes fails safely when the data are not as expected.
+
+## Interface
+
+### `POST /assign` (F11) — new actions
+
+Body: JSON array of rows, as in F11. Row fields:
+
+| Request field | Meaning |
+|---|---|
+| `pid` | a paper number, or `"all"`: every paper the caller can see (for a chair drafts included, for a PC member not) |
+| `action` | `copytag`, `movetag`, `cleartag` or `checktag` |
+| `tag` | the tag name (possibly a private `~name`) |
+| `new_tag` | `copytag`, `movetag`: the target tag name |
+| `tag_value` | `copytag`, `movetag`: how to choose the value (table below). `checktag`: the expected value |
+
+| `action` | Effect on each named paper that carries `tag` (papers without it are untouched) |
+|---|---|
+| `copytag` | adds `new_tag`; `tag` stays. The value follows `tag_value` |
+| `movetag` | renames: removes `tag` and adds `new_tag` with the value chosen as for `copytag`. If some papers already carry `new_tag`, the two merge: papers not carrying `tag` keep their own `new_tag` value (`warm#7` stays `warm#7`). Moving a tag nobody has: `valid: true`, no rows |
+| `cleartag` | removes `tag` from the paper (`pid: "all"`: from every paper carrying it) |
+| `checktag` | changes nothing; checks the paper's value of `tag` (below) |
+
+**`tag_value` for `copytag` / `movetag`** — one of these words (a number is refused):
+
+| `tag_value` | Value of `new_tag` on a paper |
+|---|---|
+| absent, or `old` | the old tag's value, overwriting any existing value of `new_tag` |
+| `new` | the existing value of `new_tag` if the paper has one, otherwise the old tag's value |
+| `min` / `max` | the smaller / larger of the old tag's value and the existing `new_tag` value (with `max`, `b#7` and old value 2 → `b#7`, unchanged) |
+| `sum` | the old value plus the existing `new_tag` value (2 + 5 → `b#7`) |
+
+**`checktag`.** Passes when the paper's `tag` has value `tag_value` (a number). Without `tag_value` the expected value is 0: `z#0` passes, `warm#2` fails, a paper without the tag fails. `tag_value: "none"` passes when the paper does **not** have the tag. Any other word (such as `"any"`) is an error. A failing check refuses the **whole** request: nothing in it is applied, including earlier rows.
+
+**Answer:** `valid` (F11) plus `assignments`, the rows actually performed, in the form of N029: `assignments[].pid`, `assignments[].action`, `assignments[].tag`. An added tag is `{"action": "tag", "tag": "cool#2"}`; a value of 0 is written without `#0` (`"tag": "cool"`); a removed tag is `{"action": "cleartag", "tag": "hot"}`. A paper whose `new_tag` value does not change gets no `tag` row (`copytag` with `max`, `b#7` and old value 2: no row). A `movetag` gives a `cleartag` row for every paper carrying `tag`, plus a `tag` row when that paper's `new_tag` value changes; rows are by increasing paper number, the `cleartag` row first. `checktag` adds no row; a request of only passing checks answers `assignments: []`.
+
+Changes show at once in `GET /{p}/tags`, `/alltags` and searches. After `copytag hot → cool` with `hot#2` on paper 1 and `hot` on paper 2, `#cool` lists `[2, 1]` (by value, N023).
+
+## Changes to earlier features
+
+- **Assignments (F11):** F11 said only chairs may call `POST /assign`. In fact **PC members may use `copytag`, `movetag`, `cleartag` and `checktag`** on papers they can see, for tags they may change: shared tags that are not read-only (N031) and their own private tags. Copying their private tag to a shared tag works (`~mine` → `shared#0`). Copying onto a read-only tag (default `accept`) is refused; copying **from** a read-only tag to another tag is allowed, but moving or clearing a read-only tag that a paper carries is refused.
+- **Tags (F08):** a tag can be renamed, copied or removed across all papers in one request.
+
+## Who may use it
+
+- **Chairs:** all four actions on any tag and any paper.
+- **PC members:** as above, on papers they can see.
+
+## Errors
+
+All refusals change nothing (F11's all-or-nothing rule).
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `checktag` fails | 403 | false, `valid: false`, no `assignments` | two messages: one without `field`, one with `field: "checktag"` |
+| `tag_value` a number for `copytag` / `movetag`, or an unknown word | 403 | false, `valid: false` | one message without `field` |
+| `checktag` with `tag_value: "any"` (or another word than `none`) | 403 | false, `valid: false` | one message without `field` |
+| PC member's `copytag` onto a read-only tag, or `movetag` / `cleartag` of a read-only tag on a paper | 403 | false, `valid: false`, no `assignments` | one message without `field` |
+
+## Examples
+
+Paper 1 has `hot#2`, paper 2 `hot`, paper 3 `warm#7`.
+
+```
+POST /api/assign   [{"pid": "all", "action": "copytag", "tag": "hot", "new_tag": "cool"}]        (as Jane Chair)
+GET /api/1/tags        (as Jane Chair)
+→ 200 {"ok": true, "tags": ["cool#2", "hot#2"], ...}
+```
+
+```
+POST /api/assign   [{"pid": "all", "action": "movetag", "tag": "hot", "new_tag": "warm"}]        (as Jane Chair)
+GET /api/alltags        (as Jane Chair)
+→ 200 {"ok": true, "tags": ["warm"], ...}
+```
+
+Paper 1 also has `b#5`: `copytag hot → b` with `"tag_value": "sum"` gives paper 1 `["b#7", "hot#2"]`.
+
+```
+POST /api/assign   [{"pid": 1, "action": "checktag", "tag": "hot", "tag_value": 2}]        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "assignments": [], ...}
+POST /api/assign   [{"pid": "all", "action": "cleartag", "tag": "hot"},
+                    {"pid": 1, "action": "checktag", "tag": "hot", "tag_value": 5}]        (as Jane Chair)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."},
+                                                      {"field": "checktag", ...}]}
+POST /api/assign   [{"pid": 1, "action": "copytag", "tag": "hot", "new_tag": "accept"}]        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```
