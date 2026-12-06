@@ -1,0 +1,167 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N072 · Conflicted PC members' access to papers (cross-cutting, S)
+
+## Goal
+
+By default a PC member who is conflicted with a paper can still open it and read its document; she is only kept out of its evaluation (F06). Some conferences want more: conflicted members should not read the document, or should not see the paper at all. This feature makes that a setting.
+
+## Interface
+
+### Setting `submission_visibility_conflict` (`GET /settings`, `POST /settings`)
+
+`settings.submission_visibility_conflict` / `submission_visibility_conflict` decides what a PC member (not a chair) who is **conflicted** with a submitted paper (F06, F11) may see of it. One of:
+
+| Value | The conflicted PC member … |
+|---|---|
+| `yes` (**default**) | sees the paper and its document as any PC member does (F06, N011, N013) |
+| `no-pdf` | sees the paper but **not its documents** |
+| `no` | does not see the paper at all: it behaves as if it did not exist for her |
+
+`GET /settings` reports the value saved (`"no-pdf"` after `POST /settings {"submission_visibility_conflict": "no-pdf"}`). Any other value (`"nopdf"`) is invalid (N001: HTTP 200, `ok: false`, `valid: false`, field `submission_visibility_conflict`, nothing saved).
+
+PC members who are not conflicted with the paper are not affected.
+
+**Effects of `no-pdf`** on the conflicted member:
+
+| Operation | Answer |
+|---|---|
+| `GET /{p}/paper` | 200 with the paper (`paper.title`, …) but **without `paper.submission`** (omitted) |
+| `GET /document?p=P&dt=0` | 403, `ok: false`, no `field`; no document content |
+| `GET /documentlist?p=P` | 200, `ok: true`, `document_history: []` |
+
+The paper is still found by her searches and listed in `GET /papers`.
+
+**Effects of `no`** on the conflicted member:
+
+| Operation | Answer |
+|---|---|
+| `GET /{p}/paper` | **404**, `ok: false`, no `field`, no `paper` |
+| `GET /search` | the paper is left out of every search: `q=all`, `conflict:me` (N071), `ti:` … |
+| `GET /papers` | the paper is left out of `papers` |
+| `GET /document`, `GET /documentlist` | 403, `ok: false` |
+
+## Changes to earlier features
+
+- **Conflicts (F06):** a conflicted PC member may lose access to the paper's documents (`no-pdf`) or to the whole paper (`no`). Under the default `yes`, F06 is unchanged: the conflicted member still finds the paper in her own `GET /search?q=all`.
+- **Documents (N011):** `GET /document` / `GET /documentlist` are refused (or empty) for conflicted PC members as above, even when PC members may otherwise read documents (N013 `document_early_visibility`).
+- **Search (F07), paper list (F03), conflict search (N071):** under `no`, conflicted papers are left out for the conflicted member, including from `conflict:me`.
+- **Settings (F01, N001):** new setting `submission_visibility_conflict`.
+
+## Who may use it
+
+- **The setting:** chairs (F01).
+- **Effects:** conflicted PC members who are not chairs, as above. A chair conflicted with the paper still sees it, its documents and its search results under every value.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown `submission_visibility_conflict` (`"nopdf"`) | 200 | false, `valid: false` | `submission_visibility_conflict` |
+| under `no`: conflicted PC member opens the paper (`GET /{p}/paper`) | 404 | false | none |
+| under `no` or `no-pdf`: conflicted PC member downloads the document (`GET /document`) | 403 | false | none |
+| under `no`: conflicted PC member lists the documents (`GET /documentlist`) | 403 | false | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 ("Alpha paper", with a PDF) declares a conflict with Deborah Estrin (pc); paper 2 has no conflicts. Reviewing is open and `document_early_visibility` is on, so PC members may read documents.
+
+`no-pdf`:
+
+```
+POST /api/settings   {"submission_visibility_conflict": "no-pdf"}        (as Jane Chair, chair)
+GET /api/1/paper        (as Deborah Estrin)
+→ 200 {"ok": true, "paper": {"title": "Alpha paper", ...}}        (no "submission")
+GET /api/document?p=1&dt=0        (as Deborah Estrin)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/documentlist?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "document_history": []}
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"submission_visibility_conflict": "no-pdf", ...}, ...}
+```
+
+`no`:
+
+```
+POST /api/settings   {"submission_visibility_conflict": "no"}        (as Jane Chair)
+GET /api/1/paper        (as Deborah Estrin)
+→ 404 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/search?q=all        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [2], ...}
+GET /api/papers?q=all        (as Deborah Estrin)
+→ 200 {"ok": true, "papers": [{"pid": 2, ...}], ...}
+GET /api/search?q=conflict:me        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [], ...}
+```
+
+An unknown value:
+
+```
+POST /api/settings   {"submission_visibility_conflict": "nopdf"}        (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "submission_visibility_conflict", ...}], ...}
+```

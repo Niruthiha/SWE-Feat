@@ -1,0 +1,150 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F01 · Site settings (base)
+
+## Goal
+
+Chairs need to configure the conference: its name, its abbreviation and, in later features, deadlines, forms and policies. This feature gives the chair one place to read all site settings as a JSON object and to change any subset of them by sending a JSON object back. Other users cannot see or change settings. Later features add their own settings keys to the same object.
+
+## Interface
+
+### `GET /settings`
+
+Returns the site's current settings. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `settings` | object holding every setting, keyed by setting name |
+| `settings.conference_name` | the conference's full name (string) |
+| `settings.conference_abbreviation` | the conference's short name (string; may be empty) |
+
+When the program starts from the fixture, `conference_name` and `conference_abbreviation` hold the fixture's `name` and `abbreviation`.
+
+### `POST /settings`
+
+Changes settings. **Body: JSON.** The body is a settings object with the same keys `GET /settings` returns. It may contain any subset of the keys; keys that are absent keep their current values.
+
+| Request key | Meaning |
+|---|---|
+| `conference_name` | new conference name (string) |
+| `conference_abbreviation` | new abbreviation (string). The empty string is accepted |
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` if the change was accepted and saved |
+
+A saved change is visible to every later `GET /settings`.
+
+### `GET /settingdescriptions`
+
+Returns `setting_descriptions`, a list with one machine-readable description (at least `name` and `type`) per top-level setting. Same access rule as `GET /settings`. No test checks its contents.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `GET /settings`, `GET /settingdescriptions` | chairs only |
+| `POST /settings` | chairs only |
+
+PC members and users without roles get 403 from all three operations.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| a PC member (not a chair) posts settings | 403, `ok: false`; no `field` in `message_list` |
+| a user without roles reads settings | 403, `ok: false`; no `field` in `message_list` |
+| no or unknown token | 401, `ok: false` |
+
+## Examples
+
+The chair reads the settings of a freshly loaded system:
+
+```
+GET /api/settings        (as Jane Chair, chair)
+→ 200 {"ok": true, "settings": {"conference_name": "Test Conference I",
+       "conference_abbreviation": "Testconf I", ...}, ...}
+```
+
+The chair renames the conference, then reads the settings again:
+
+```
+POST /api/settings       (as Jane Chair, chair)
+     {"conference_name": "Pilot Conference 2030"}
+→ 200 {"ok": true, "valid": true, ...}
+
+GET /api/settings        (as Jane Chair, chair)
+→ 200 {"ok": true, "settings": {"conference_name": "Pilot Conference 2030", ...}, ...}
+```
+
+A PC member tries to change the name:
+
+```
+POST /api/settings       (as Deborah Estrin, pc)
+     {"conference_name": "Hijacked"}
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

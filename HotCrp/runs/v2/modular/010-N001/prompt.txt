@@ -1,0 +1,176 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N001 · Settings dry runs and change reports (local, S)
+
+## Goal
+
+A chair who changes settings wants to know what a change will do before it happens, and wants a bad value to be caught instead of silently stored. With this feature the chair can try a settings change without saving it (a "dry run"), and every settings change reports which settings it changes. A change containing an invalid value is refused as a whole, with the offending setting named. The chair can also read or change only part of the settings by naming settings or groups of settings.
+
+## Interface
+
+### `GET /settings`
+
+Gains two optional query parameters. Both take a **settings search expression** (below).
+
+| Parameter | Meaning |
+|---|---|
+| `filter` | only settings matching the expression are returned in `settings` |
+| `exclude` | settings matching the expression are left out of `settings` |
+
+Settings not returned are **absent** from `settings` (not `null`). Without `filter` and `exclude`, every setting is returned, as before.
+
+**Settings search expression.** One or more terms joined with `OR` (spaces around `OR`). A term is:
+- a setting name, for example `conference_name`: matches that setting;
+- `#` followed by a group name: matches every setting in the group.
+
+| Group | Contains (at least) |
+|---|---|
+| `#identity` | `conference_name`, `conference_abbreviation` |
+| `#deadline` | `submission_open`, `submission_done`, `review_open` |
+
+`review_self_assign` and `sf` belong to neither group. A `#` name that is not a group matches nothing.
+
+**Reporting.** An unset date setting (for example `submission_done` before any deadline is set) is reported as the empty string `""`. Set dates are reported as text that includes seconds and a time zone; that format is not checked.
+
+### `POST /settings`
+
+Gains three optional query parameters. The body is unchanged: a JSON settings object.
+
+| Parameter | Meaning |
+|---|---|
+| `dry_run` | `1`: check the change and report what it would do, but save nothing |
+| `filter` | only keys of the body that match the expression are considered; other keys are silently ignored (not saved, not reported, not an error) |
+| `exclude` | keys of the body that match the expression are silently ignored |
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` if every given value is acceptable; `false` if any value is invalid |
+| `change_list` | array of the names of the settings whose value the request changes (or, for a dry run or an invalid request, would change). Only settings whose new value **differs** from the current value are listed. Settings with invalid values are not listed. Sorted alphabetically, e.g. `["conference_abbreviation", "conference_name"]`. Empty array if nothing changes |
+| `dry_run` | `true` for a dry-run request. **Omitted** otherwise |
+| `settings` | the settings object as it is after the change (for a dry run: as it would be) |
+
+**Validation.** Each value must fit its setting's type: a boolean setting (such as `submission_open`, `review_open`) needs `true` or `false`; a date setting (such as `submission_done`) needs a date and time like `"2030-01-01 00:00"`. Strings such as `"banana"` for a boolean, or `"not a date"` for a date, are invalid.
+
+**All or nothing.** If any value is invalid, nothing at all is saved, including the valid keys of the same request. The answer is HTTP **200** with `ok: false`, `valid: false`, and one `message_list` entry (status 2) per invalid setting whose `field` is that setting's name. `change_list` still names the valid keys that would have changed.
+
+**Dry run.** With `dry_run=1` the answer is computed exactly as for a real request (including `valid`, `change_list` and errors), plus `dry_run: true`, but nothing is saved: later reads show the old values.
+
+An unknown setting name in the body is not an error: the request succeeds, and `message_list` has a warning (status 1) whose `field` is that name.
+
+## Changes to earlier features
+
+- **Settings (F01), `POST /settings`:** previously any request from a chair was simply accepted. Now invalid values are refused key by key (HTTP 200, `ok: false`, `valid: false`), nothing is saved when any key is invalid, and every answer carries `change_list`.
+
+## Who may use it
+
+Chairs only, as for F01. A PC member or a user without roles gets 403 for every form of `GET /settings` and `POST /settings`, dry runs included.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| a value is invalid (dry run or not) | 200 | `false` (`valid: false`) | the setting's name, e.g. `submission_open` |
+| a PC member (not a chair) reads or posts settings, dry run included | 403 | `false` | none |
+| no or unknown token | 401 | `false` | none |
+
+## Examples
+
+The chair tries a new name without saving it:
+
+```
+POST /api/settings?dry_run=1     (as Jane Chair, chair)
+     {"conference_name": "Dry Conference"}
+→ 200 {"ok": true, "dry_run": true, "valid": true, "change_list": ["conference_name"], ...}
+```
+
+The conference is already called "Renamed 2030" and `review_open` is already `false`. Only the abbreviation would change:
+
+```
+POST /api/settings?dry_run=1     (as Jane Chair, chair)
+     {"conference_name": "Renamed 2030", "conference_abbreviation": "R30", "review_open": false}
+→ 200 {"ok": true, "dry_run": true, "valid": true, "change_list": ["conference_abbreviation"], ...}
+```
+
+One invalid value:
+
+```
+POST /api/settings?dry_run=1     (as Jane Chair, chair)
+     {"conference_name": "Mixed", "submission_open": "banana"}
+→ 200 {"ok": false, "dry_run": true, "valid": false, "change_list": ["conference_name"],
+       "message_list": [{"status": 2, "field": "submission_open", "message": "..."}, ...]}
+```
+
+A filtered change and a filtered read:
+
+```
+POST /api/settings?filter=%23deadline     (as Jane Chair, chair)
+     {"conference_name": "Ignored Name", "submission_done": "2030-01-01 00:00"}
+→ 200 {"ok": true, "valid": true, "change_list": ["submission_done"], ...}
+
+GET /api/settings?exclude=%23identity     (as Jane Chair, chair)
+→ 200 {"ok": true, "settings": {"review_open": false, ...}, ...}     (no conference_name, no conference_abbreviation)
+```

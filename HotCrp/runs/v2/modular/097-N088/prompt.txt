@@ -1,0 +1,159 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N088 · Mention completion (local, S)
+
+## Goal
+
+While writing a comment, a user can type `@` and pick a person to mention. The system offers the paper's participants the caller is allowed to know about (authors when the paper is not anonymous, and reviewers whose identity the caller may see) and, after them, the whole program committee. It never reveals a participant the caller could not otherwise discover.
+
+## Interface
+
+### `GET /mentioncompletion`
+
+Query parameter `p`: the paper the comment is about.
+
+| Response field | Meaning |
+|---|---|
+| `mentioncompletion` | array of candidates, in the order below. **Always present**; `[]` when there is none |
+| `mentioncompletion[].s` | the candidate's name, on **participant** entries. Absent on PC entries |
+| `mentioncompletion[].sm1` | the candidate's name, on **PC** entries. Absent on participant entries |
+| `mentioncompletion[].pri` | `1` on every participant entry. Absent on PC entries |
+| `mentioncompletion[].au` | `true` on an entry for an author of the paper. Absent otherwise |
+| `mentioncompletion[].admin` | `true` on the PC entry of each chair. Absent otherwise |
+
+Names are the users' full names as in the users fixture: given name, a space, family name (`"Deborah Estrin"`, `"J. J. Garcia-Luna-Aceves"`, `"Véra Djükuba"`). Exactly one of `s` and `sm1` is present on each entry.
+
+**Order of the list** (with `p`):
+
+1. **Participants** (`s`, `pri: 1`):
+   - first the paper's **authors** (`au: true`), sorted alphabetically by name (not in the order listed on the paper), only if the caller may see the paper's authors (N008: not under the default blind `author_visibility`; under `author_visibility` `open` a PC member sees them);
+   - then the paper's **reviewers** (anyone with a review assignment on the paper: primary, external, …, even if the review is not started) whose identity the caller may see (N053 for PC members, by default always; N063 for external reviewers, by default only after completing their own review). Reviewers who have completed their review come first, in the order they completed it (N057's ordinals); the order of the others is not specified.
+   - A caller who may see the paper's reviews (a chair; a reviewer who has completed her own review, N052/N063) also gets, just before each listed reviewer who has completed a review, an extra entry `{"s": "Reviewer A", "pri": 1}` naming that review's pseudonym (`Reviewer A`, `Reviewer B`, … by ordinal).
+   - The caller is never listed among the participants, even if she reviews the paper.
+2. **The whole PC** (`sm1`): every user with the `pc` role, the caller included, sorted alphabetically by name (`"Christian Huitema"`, `"Christophe Diot"`, `"Deborah Estrin"`, …, `"Wilma Ojuelegba"`). Chairs (Jane Chair, Christian Huitema, Scott Shenker) carry `admin: true`. A PC member who is also a participant appears twice: once as a participant (`s`) and once in the PC part (`sm1`).
+
+**Who gets which list:**
+
+| Caller | List |
+|---|---|
+| PC member (or chair) | participants, then the PC |
+| external reviewer of the paper (no PC role) | participants he may see (on a paper where other reviewers' identities are hidden from him: none), then the PC |
+| a user with no PC role and no relation to the paper | the PC |
+| an author of the paper (with or without a PC role) | the paper's other authors (`au: true`, alphabetical), and **no** PC part; `[]` when she is the only author |
+
+Without `p` the answer is the PC part only (F17), for every caller (also authors and users without a PC role).
+
+## Changes to earlier features
+
+- **Comments (F17):** `GET /mentioncompletion`, mentioned only in F17, is specified above; its parameter `p` decides the participants.
+
+## Who may use it
+
+Any signed-in user. What the list contains depends on the caller (table above).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example Eddie Kohler has submitted papers 1 and 2 (blind, the default), reviewing is open, Deborah Estrin (pc) is the primary reviewer of both and has completed her review of paper 1, and the chair has assigned Van Jacobson an external review of paper 1 (not started). PC lists are shortened with `…`.
+
+An unassigned PC member, paper 1:
+
+```
+GET /api/mentioncompletion?p=1        (as George Varghese, pc)
+→ 200 {"ok": true, "mentioncompletion": [
+        {"s": "Deborah Estrin", "pri": 1}, {"s": "Van Jacobson", "pri": 1},
+        {"sm1": "Christian Huitema", "admin": true}, {"sm1": "Christophe Diot"}, {"sm1": "Deborah Estrin"},
+        {"sm1": "Dottie Francis"}, {"sm1": "George Varghese"}, {"sm1": "J. J. Garcia-Luna-Aceves"},
+        {"sm1": "Jane Chair", "admin": true}, …, {"sm1": "Scott Shenker", "admin": true},
+        {"sm1": "Véra Djükuba"}, {"sm1": "Wilma Ojuelegba"}]}
+```
+
+After the chair sets `author_visibility` to `open`, the author comes first; Estrin herself is left out of the participants:
+
+```
+GET /api/mentioncompletion?p=1        (as George Varghese)
+→ 200 {"ok": true, "mentioncompletion": [{"s": "Eddie Kohler", "au": true, "pri": 1},
+        {"s": "Deborah Estrin", "pri": 1}, {"s": "Van Jacobson", "pri": 1}, {"sm1": "Christian Huitema", "admin": true}, …]}
+
+GET /api/mentioncompletion?p=1        (as Deborah Estrin, default blind setting)
+→ 200 {"ok": true, "mentioncompletion": [{"s": "Van Jacobson", "pri": 1}, {"sm1": "Christian Huitema", "admin": true}, …]}
+```
+
+The external reviewer and the author:
+
+```
+GET /api/mentioncompletion?p=1        (as Van Jacobson, no role)
+→ 200 {"ok": true, "mentioncompletion": [{"sm1": "Christian Huitema", "admin": true}, {"sm1": "Christophe Diot"}, …]}
+
+GET /api/mentioncompletion?p=1        (as Eddie Kohler, no role)
+→ 200 {"ok": true, "mentioncompletion": []}
+```

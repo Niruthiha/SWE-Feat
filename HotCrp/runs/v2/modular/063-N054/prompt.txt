@@ -1,0 +1,188 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N054 · Chair review administration (local, M)
+
+## Goal
+
+Chairs sometimes enter a review on a reviewer's behalf (a review sent by email, a correction), give a new review a specific type, or remove a review. This feature lets a chair write, edit and delete other people's reviews through the review operations.
+
+## Interface
+
+### `POST /review` (F13) — writing for another reviewer
+
+F13's operation (query `p`, JSON body with field values and `submitted`) gains these parameters:
+
+| Parameter | Where | Meaning |
+|---|---|---|
+| `u` | query | **chairs only:** the reviewer whose review of paper `p` is written, as an email. If that user has a review of the paper, it is edited; otherwise one is created for them. Default: the caller |
+| `email` | JSON body key | the same as `u`: names the reviewer inside the body |
+| `r` | query | a review number of paper `p`. A chair may name **any** review of the paper; that review is edited and keeps its reviewer and type |
+| `create_users` | query | `0`: never create an account. If the email in `u`/`email` belongs to no user, the request is refused (400, field `reviewerEmail`) and nothing changes. Without it (or `1`), an unknown email gets a new account (see Changes) and the review is created for it. A careful client writing for an existing reviewer sends `create_users=0`, so that a typing error in the email cannot create an account |
+| `review_type` | JSON body key | the type of a **newly created** review (table below). Only on creation: on an existing review it is refused (400, see Errors) |
+
+**Type of a review a chair creates for someone** (`rtype`, F13), when no `review_type` is given:
+
+| Reviewer | `rtype` |
+|---|---|
+| a PC member (role `pc`) | 2 (PC review) |
+| a user without a PC role | 1 (external review) |
+
+**`review_type` values** (a chair creating a review for a PC member): `primary` → 4, `secondary` → 3, `pc` → 2, `metareview` → 5; `external` gives a PC review (2), not 1. `review_type: "primary"` for a PC member gives `rtype` 4. For a user without a PC role the review is external (1); asking for `primary` there is refused (400, field `reviewType`). Asking for a type other than the default needs a chair.
+
+The written review behaves as if its reviewer had written it: `submitted: true` with all required fields set makes it `complete`; keys left out keep their values. The reviewer reads the chair's changes in their own review.
+
+**Answer.** As F13 (`rid`, `review`), plus:
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` if the request was accepted (and, without a dry run, saved); `false` on a refusal |
+
+### `DELETE /{p}/review`
+
+Deletes one review of paper `p`. **Chairs only.**
+
+| Query parameter | Meaning |
+|---|---|
+| `r` | the review number to delete |
+| `dry_run` | `1`: check and report, but delete nothing |
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` when the delete is allowed |
+| `change_list` | `["delete"]` |
+| `dry_run` | `true` for a dry run. **Omitted** otherwise |
+
+After a real delete the review disappears from `GET /reviews` and `GET /{p}/review`; the paper's other reviews stay. After a dry run (`{"ok": true, "valid": true, "change_list": ["delete"], "dry_run": true}`) the review is unchanged. Deleting a review that no longer exists (for example a second delete) answers 404, field `r`.
+
+### `GET /reviews` (F13)
+
+Unchanged; it shows reviews written by a chair for others with the reviewer's `reviews[].reviewer_email` and the `reviews[].rtype` given above.
+
+## Changes to earlier features
+
+- **Reviews (F13):** `POST /review` is no longer limited to the caller's own review: a chair may write or edit anyone's review of a paper (`u`, `email`, `r`). `DELETE /{p}/review`, which F13 left out, is specified here. `POST /review` answers carry `valid`.
+- **Users (F00):** F00 says no operation creates users. A chair's `POST /review` naming an unknown email without `create_users=0` **creates an account** for that email. The new account is an ordinary one (`GET /account`: `placeholder: false`, `disabled: false`), not a PC member (absent from `GET /pc`), with empty given and family names (`GET /user`). Their review is external (`rtype` 1).
+
+## Who may use it
+
+| Caller | `u` / `email` naming another user | `review_type` | `r` naming another's review | `DELETE /{p}/review` |
+|---|---|---|---|---|
+| chair | yes | yes, on creation | yes | yes |
+| PC member | refused (400, no `field`) | refused if not the default (400); `pc` is accepted | refused: 400, no `field`, if she may read that review; otherwise 403, field `r` | 403 |
+
+The paper must be submitted and reviewing open (`review_open`, F13).
+
+## Errors
+
+Every refusal changes nothing.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `create_users=0` and the email in `u`/`email` belongs to no user | 400 | false, `valid: false` | one message: `reviewerEmail` |
+| `review_type` sent for a review that already exists | 400 | false, `valid: false` | one message: `reviewType` |
+| PC member asks for a `review_type` other than the default (e.g. `primary`) | 400 | false | the same field as the row above |
+| chair asks for `review_type: "primary"` for a user without a PC role | 400 | false | `reviewType` |
+| PC member uses `u` (or body `email`) for another user | 400 | false | none |
+| `DELETE` of a review that does not exist (or was already deleted) | 404 | false | `r` |
+| PC member (not chair) uses `DELETE /{p}/review` | 403 | false | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; `review_open` is true.
+
+The chair writes Deborah Estrin's review; it is her PC review:
+
+```
+POST /api/review?p=1&u=estrin@usc.edu&create_users=0   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}
+     (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, "review": {...}, ...}
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "status": "complete", "OveMer": 3, "rtype": 2, ...}]}
+```
+
+A primary review on creation; an unknown email with `create_users=0`; a later type change:
+
+```
+POST /api/review?p=1&u=varghese@ccrc.wustl.edu&create_users=0   JSON {"OveMer": 2, "RevExp": 2, "review_type": "primary", "submitted": true}
+→ 200 {"ok": true, ...}          (GET /reviews?p=1 then shows "rtype": 4)
+POST /api/review?p=1&u=newcomer@example.org&create_users=0   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}
+→ 400 {"ok": false, "valid": false, "message_list": [{"field": "reviewerEmail", ...}]}
+POST /api/review?p=2&u=jon@cs.ucl.ac.uk   JSON {"OveMer": 3, "review_type": "primary"}      (Jon already has a review of paper 2)
+→ 400 {"ok": false, "valid": false, "message_list": [...]}
+```
+
+Deleting (Estrin and Varghese have reviews of paper 1; Estrin's has number `<rid>`):
+
+```
+DELETE /api/1/review?r=<rid>&dry_run=1      (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "change_list": ["delete"], "dry_run": true}
+DELETE /api/1/review?r=<rid>                (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "change_list": ["delete"], ...}
+GET /api/reviews?p=1                        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "varghese@ccrc.wustl.edu", "OveMer": 4, "rtype": 2, ...}]}
+```

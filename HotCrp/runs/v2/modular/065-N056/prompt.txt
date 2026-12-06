@@ -1,0 +1,160 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N056 · Review history (local, S)
+
+## Goal
+
+A review changes over time: a draft is finished, a score is revised after discussion, a chair corrects something. The reviewer and the chairs can look back at every saved version of a review, to see what was changed and when the review was submitted.
+
+## Interface
+
+### `GET /{p}/reviewhistory`
+
+Returns the saved versions of one review of paper `p`.
+
+| Query parameter | Meaning |
+|---|---|
+| `r` | the review number |
+| `expand` | `1`: return every version as a full review object. Default: older versions as deltas |
+
+| Response field | Meaning |
+|---|---|
+| `pid` | the paper number |
+| `rid` | the review number |
+| `versions` | the versions, **newest first** (table below). One entry per saved change, starting from the review's creation; a save that changes no value adds none. A chair's edit of the review adds one too |
+
+**Entries of `versions`.** Each entry has `versions[].object` naming its kind:
+
+| `object` | Used for | Contents |
+|---|---|---|
+| `"review"` | the **current** version always; with `expand=1`, **every** version | a full review object as in `GET /{p}/review`: `status`, `version`, `reviewer_email`, every field value (`OveMer`, `RevExp`, … ; an unset score is `null`), and the other review-object fields, all **as they were in that version** |
+| `"review_delta"` | every **older** version, without `expand` | `version`, `status` (the review status in that version), and **only the fields whose value in that version differs from the next newer version**, with their values in that version (a field that was unset in that version appears as `null`). Fields that did not change are **absent**, not `null`; `reviewer_email` is absent too |
+
+So `versions[].status`, `versions[].OveMer`, `versions[].RevExp` and `versions[].reviewer_email` are read per entry; in a delta, `OveMer` appears only if it changed afterwards.
+
+**The oldest version** is a `review_delta` too when there are newer versions. A review saved only once has exactly one version, a full `"review"` object.
+
+Example of the delta rule: a review saved as `{OveMer 2, RevExp 2}`, then `OveMer 3`, then `OveMer 5`, has three versions: the current object (`OveMer` 5, `RevExp` 2), then a delta with `OveMer` 3, then a delta with `OveMer` 2. Neither delta has `RevExp`, which never changed.
+
+A draft that was later submitted shows the change of `status`: with `expand=1` the older version has `status: "draft"` and its then-unset scores as `null`.
+
+## Changes to earlier features
+
+- **Reviews (F13):** every saved change of a review (by the reviewer or by a chair) is kept as a version, which this operation lists. Reading the history changes nothing.
+
+## Who may use it
+
+| Caller | May read the history of a review |
+|---|---|
+| the review's own reviewer | yes |
+| chair | yes, any review |
+| another PC member (even one who may read the review itself) | no: 403 (see Errors for the `field`) |
+| an author of the paper | no: 403 |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| no review with number `r` on paper `p` | 404 | false | `r` |
+| caller is neither the reviewer nor a chair, and may not read the review itself (a PC member without a complete review of the paper, an author) | 403 | false | one message, no `field` |
+| another PC member who may read the review itself (e.g. her own review of the paper is complete) | 403 | false | one message, `r` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 is submitted; `review_open` is true. Deborah Estrin saves `{"OveMer": 2, "RevExp": 2, "submitted": true}`, then `{"OveMer": 3}`, then `{"OveMer": 5}`. Her review has number `<rid>`.
+
+```
+GET /api/1/reviewhistory?r=<rid>        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "pid": 1, "rid": ..., "versions": [
+        {"object": "review", "status": "complete", "OveMer": 5, "RevExp": 2, "reviewer_email": "estrin@usc.edu", ...},
+        {"object": "review_delta", "status": "complete", "OveMer": 3, ...},
+        {"object": "review_delta", "status": "complete", "OveMer": 2, ...}]}
+GET /api/1/reviewhistory?r=<rid>&expand=1
+→ 200 {"ok": true, "pid": 1, "versions": [
+        {"object": "review", "status": "complete", "OveMer": 5, "RevExp": 2, ...},
+        {"object": "review", "status": "complete", "OveMer": 3, "RevExp": 2, ...},
+        {"object": "review", "status": "complete", "OveMer": 2, "RevExp": 2, ...}], ...}
+```
+
+A draft later submitted: Estrin saves `{"OveMer": 2}`, then `{"RevExp": 3, "submitted": true}`:
+
+```
+GET /api/1/reviewhistory?r=<rid>&expand=1     (as Deborah Estrin)
+→ 200 {"ok": true, "pid": 1, "versions": [
+        {"object": "review", "status": "complete", "OveMer": 2, "RevExp": 3, ...},
+        {"object": "review", "status": "draft", "OveMer": 2, "RevExp": null, ...}], ...}
+```
+
+Refusals:
+
+```
+GET /api/1/reviewhistory?r=<rid>        (as George Varghese, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/1/reviewhistory?r=99           (as Deborah Estrin)
+→ 404 {"ok": false, "message_list": [{"field": "r", ...}]}
+```

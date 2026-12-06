@@ -1,0 +1,189 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N010 · Conflict types and chair conflict control (cross-cutting, M)
+
+## Goal
+
+A conflict of interest has a reason: the PC member may be a collaborator, an advisor, a colleague at the same institution, or a personal relation. The chair can ask authors to say which kind of conflict they declare, or can stop collecting conflicts from authors altogether. Chairs gain finer control: they can record a conflict with a type, pin a conflict so authors cannot remove it, and remove any conflict, after which the PC member may review the paper.
+
+## Interface
+
+### `POST /settings` / `GET /settings`
+
+New settings:
+
+| Settings key | Values | Meaning |
+|---|---|---|
+| `sf_pc_conflicts` | `true` / `false` | authors declare PC conflicts. Initially `true` |
+| `sf_pc_conflict_types` | `true` / `false` | authors give a type for each declared conflict. Initially `false` |
+
+### `POST /paper` — values of `pc_conflicts`
+
+`pc_conflicts` still maps a PC member's email to a value and replaces the paper's conflicts (see "Replacement" below). The allowed values are now:
+
+| Value | Effect |
+|---|---|
+| `true` | a conflict. If the member already has a conflict, its existing type is kept; otherwise it is a `"collaborator"` conflict (`true` and `"collaborator"` are the same type) |
+| `"collaborator"`, `"advisor"`, `"institutional"`, `"personal"`, `"other"` | a conflict of that type |
+| `"advisee"` | stored and shown as `"advisor"` |
+| `"none"` | no conflict (the member is removed) |
+| `"pinned"` | authors cannot pin: treated like `true` |
+| anything else | refused (see Errors), whether or not `sf_pc_conflict_types` is on |
+
+**How types are shown in `paper.pc_conflicts`:**
+- With `sf_pc_conflict_types` **on**, a typed conflict shows its type name (`"collaborator"`, `"advisor"`, …); a conflict declared with `true` shows as `"collaborator"`.
+- With `sf_pc_conflict_types` **off**, a `"collaborator"` (or `true`) conflict is shown as `true`; every other type name (`"advisor"`, `"institutional"`, `"personal"`, `"other"`) is still stored and shown by its name.
+- The display follows the current setting: turning it on or off changes how existing conflicts are shown.
+- These rules apply to conflicts recorded by a chair with a `conflict_type` too.
+
+**Replacement.** An author's `pc_conflicts` replaces every conflict of the paper except **pinned** ones: conflicts a chair recorded through assignments (`"administrative"` or typed) are replaced too, so `{"pc_conflicts": {}}` leaves only the pinned conflicts. A pinned conflict always survives; `"none"` from an author does not remove it.
+
+### `POST /assign`
+
+New request field for the `conflict` action, and a new action.
+
+| Request field (per object) | Meaning |
+|---|---|
+| `conflict_type` | for `conflict`: the kind of conflict. Optional |
+
+| `conflict_type` | Shown in `paper.pc_conflicts` as |
+|---|---|
+| absent | `"administrative"` (as before) |
+| `"collaborator"`, `"advisor"`, `"institutional"`, `"personal"`, `"other"` | the type name, e.g. `"advisor"` (with the display rules above: `"collaborator"` shows as `true` while `sf_pc_conflict_types` is off) |
+| `"advisee"` | `"advisor"` |
+| `"pinned"` | `"pinned administrative"`; an author's `pc_conflicts` cannot remove it |
+| `"none"` | removes the member's conflict |
+| anything else | refused (see Errors) |
+
+| `action` | Effect |
+|---|---|
+| `clearconflict` | removes the conflict between the PC member `email` and the paper, whatever its kind: author-declared or recorded by a chair. Afterwards the member is no longer conflicted: for example, they may write a review. On a member with no conflict it is a valid no-op (`assignment_count: 0`) |
+
+The all-or-nothing rule of `POST /assign` applies.
+
+## Changes to earlier features
+
+- **Conflicts (`paper.pc_conflicts`):** values were only `true` (author-declared) or `"administrative"` (chair). They may now also be a type name or `"pinned administrative"`, as above.
+- **Conflicts, `pc_conflicts` on `POST /paper`:** with `sf_pc_conflicts` set to `false`, authors can no longer declare conflicts (see Errors). Chairs can still record conflicts, through `POST /assign` or through `pc_conflicts` on `POST /paper` (shown as `"administrative"`). `GET /potentialconflicts` keeps suggesting conflicts regardless of this setting.
+- **Assignments (`POST /assign`):** conflicts can now be removed (`clearconflict`, or `conflict` with `conflict_type` `"none"`), not only added. The paper's authors may also use `conflict` (with or without `conflict_type`) and `clearconflict` on their own paper (observed while submissions are open). These act like the author's own declarations: an author's `conflict` without a type, or with `"pinned"`, shows as `true` (not `"administrative"`), and an author's `clearconflict` leaves a pinned conflict in place (valid no-op, `assignment_count: 0`). PC members who are not chairs or authors of the paper get 403 (`valid: false`).
+- **Conflicts (F06), replacement:** F06 said chair-recorded conflicts are not part of an author's `pc_conflicts`; in fact only pinned conflicts survive it (see "Replacement").
+- **Reviews (`POST /review`):** after a conflict is removed, a PC member may write a review of the paper as for any unconflicted member (with `review_open` and `review_self_assign` on, `review.status` becomes `"complete"` on submission).
+
+## Who may use it
+
+- The two settings: chairs, through `POST /settings`.
+- Typed `pc_conflicts`: the paper's authors and chairs.
+- `conflict_type` and `clearconflict`: chairs, and the paper's authors on their own paper, through `POST /assign`.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| an author sends `pc_conflicts` while `sf_pc_conflicts` is `false` | 200 | false | `pc_conflicts` |
+| an author sends an unknown conflict value in `pc_conflicts` | 200 | false | `pc_conflicts` |
+| a chair's `conflict` row with an unknown `conflict_type`, e.g. `"bogus"` | 403 | false (`valid: false`); nothing changes | one message with no `field` |
+
+## Examples
+
+In each example submissions are open and Eddie Kohler has submitted paper 1.
+
+With `sf_pc_conflict_types` on, the author declares a typed conflict:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"pc_conflicts": {"estrin@usc.edu": "collaborator"}}
+GET /api/1/paper         (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "paper": {"pc_conflicts": {"estrin@usc.edu": "collaborator"}, ...}, ...}
+```
+
+The chair pins a conflict; the author then clears his declared conflicts:
+
+```
+POST /api/assign         (as Jane Chair, chair)
+     [{"pid": "1", "action": "conflict", "email": "christophe.diot@sophia.inria.fr", "conflict_type": "pinned"}]
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"pc_conflicts": {}}
+GET /api/1/paper         (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "paper": {"pc_conflicts": {"christophe.diot@sophia.inria.fr": "pinned administrative"}, ...}, ...}
+```
+
+The author declared conflicts with Deborah Estrin and George Varghese; the chair clears one:
+
+```
+POST /api/assign         (as Jane Chair, chair)
+     [{"pid": "1", "action": "clearconflict", "email": "estrin@usc.edu"}]
+GET /api/1/paper         (as Jane Chair, chair)
+→ 200 {"ok": true, "paper": {"pc_conflicts": {"varghese@ccrc.wustl.edu": true}, ...}, ...}
+```
+
+An unknown chair conflict type:
+
+```
+POST /api/assign         (as Jane Chair, chair)
+     [{"pid": "1", "action": "conflict", "email": "varghese@ccrc.wustl.edu", "conflict_type": "bogus"}]
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}], ...}
+```

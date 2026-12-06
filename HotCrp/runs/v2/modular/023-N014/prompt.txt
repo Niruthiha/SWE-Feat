@@ -1,0 +1,189 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N014 · Custom submission fields (cross-cutting, L)
+
+## Goal
+
+Conferences ask authors for more than a title and abstract: a page count, a track, research areas, a link to code. The chair defines such custom submission fields in the settings; authors fill them in on their papers; readers see the values; and anyone can search papers by them. Values are checked against the field's type and limits.
+
+## Interface
+
+### `POST /settings` / `GET /settings`
+
+Custom fields are entries of the `sf` setting with a **numeric** `id`. An entry updates the field with that `id`, or creates it; fields not mentioned are kept. When updating, properties the entry leaves out keep their values: `{"sf": [{"id": 1, "max_value": 20}]}` changes only the limit of field 1, which keeps its name and type.
+
+| Entry key | Meaning |
+|---|---|
+| `id` | a whole number identifying the field |
+| `name` | the field's name, e.g. `"Pages"`, `"Code URL"`. It is also the field's key in paper objects (below) |
+| `type` | `checkbox`, `dropdown`, `radio`, `checkboxes`, `numeric`, `realnumber`, `text` or `mtext` |
+| `values` | for `dropdown`, `radio`, `checkboxes`: the choices, `[{"name": "Research"}, {"name": "Industry"}]` |
+| `min_value`, `max_value` | for `numeric`, `realnumber`: smallest and largest acceptable value |
+| `precision` | for `realnumber`: number of decimal places kept |
+| `required` | `"no"` (default), `"register"`, `"submit"` |
+
+`GET /settings` echoes each entry in `settings.sf` with defaults filled in: `required: "no"`, `visibility: "all"`, `display: "rest"`, `condition: true`, and `min_value: "none"` when unset.
+
+### `POST /paper`
+
+**Naming rule.** A custom field is set by sending its **name**, exactly as defined (case and spaces kept), as a key of the paper object: `{"Pages": 10, "Code URL": "..."}`. The name lower-cased with `_` for spaces (`pages`, `artifact_available`) is also accepted. The same name is used in `change_list` and as the `field` of error messages (`field: "Pages"`).
+
+| Type | Value sent | Value returned |
+|---|---|---|
+| `checkbox` | `true` / `false` | boolean |
+| `dropdown`, `radio` | one choice's name, e.g. `"Industry"` | that name |
+| `checkboxes` | list of choice names, e.g. `["Systems", "AI"]` | list of names, in the order of the field's choices |
+| `numeric` | an integer within `min_value`..`max_value` | the integer |
+| `realnumber` | a number within the limits | the number rounded to `precision` decimals (3.14159 with `precision` 1 → 3.1) |
+| `text`, `mtext` | a string, e.g. `"https://example.org/code"` | the string |
+
+### `GET /{p}/paper`
+
+Each custom field appears in the paper object under its name: `paper.Pages`, `paper.Artifact available`, `paper.Track`, `paper.Areas`, `paper.Score`, `paper.Code URL` in the tests. An unset `checkbox` field is `false` and an unset `checkboxes` field is `[]`; other unset fields are **omitted**. Fields with the default visibility (`"all"`) are shown to everyone who may read the paper, including PC members. `GET /papers` follows the same rule.
+
+### `GET /search`
+
+**Keyword rule.** A custom field's search keyword is its name **lower-cased, with `_` for each space**: `Track` → `track:`, `Areas` → `areas:`, `Artifact available` → `artifact_available:`. Letter case is ignored in values.
+
+| Form | Matches papers where |
+|---|---|
+| `track:industry` (dropdown, radio) | the chosen value is that choice; a beginning of the choice's name also matches (`track:indus`) |
+| `areas:theory` (checkboxes) | that choice is among the selected ones |
+| `artifact_available:yes` (checkbox) | the box is checked (`no`: not checked) |
+| `KEYWORD:TEXT` (text, mtext) | the value contains the text (`code_url:example` matches `"https://example.org/code"`) |
+| `opt:pages>5` | `opt:` followed by a field keyword, a comparison (`>`, `>=`, `<`, `<=`, `=`) and a number: the numeric value satisfies it |
+
+A paper matches only if the caller may see the field's value on that paper. Whether a field keyword that is also a built-in search keyword (such as `pages:`) searches the field is not specified; the tests use `opt:pages`.
+
+### `GET /submissionfieldlibrary`
+
+Chairs only. Returns ready-made sample fields.
+
+| Response field | Meaning |
+|---|---|
+| `samples` | array of sample `sf` entries, in this order of `type`: `checkbox`, `checkbox`, `dropdown`, `radio`, `checkboxes`, `numeric`, `realnumber`, `text`, `mtext`, `pdf`, `slides`, `document`, `attachments`, `topics`, `author_certification`, `separator` |
+| `samples[].type` | the sample's field type |
+| `types` | the field types the site supports; not checked |
+
+## Changes to earlier features
+
+- **Settings (F01, F03):** `sf` accepts numeric-id custom fields (above), besides the `submission` entry.
+- **Papers (F03):** paper objects carry custom fields under their names, and invalid values are refused.
+- **Search (F07):** each custom field adds a keyword (keyword rule), and `opt:` compares numeric fields.
+
+## Who may use it
+
+- Defining fields and `GET /submissionfieldlibrary`: chairs (others get 403).
+- Setting values: whoever may edit the paper.
+- Reading and searching: whoever may read the paper.
+
+## Errors
+
+An invalid custom-field value refuses the whole edit: **HTTP 200**, `ok: false`, `valid: false`, `change_list: []`, one message whose `field` is the field's name. Nothing in the request is saved, not even other valid keys such as `title` (unlike the field errors of N006, after which other fields still save).
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `numeric` value above `max_value` (13 with `max_value` 12), or below `min_value` (1999 with `min_value` 2000) | 200 | false | the field's name, e.g. `Pages` |
+| `dropdown`/`radio` value that is not a choice, e.g. `"Bogus"` | 200 | false | `Track` |
+| `realnumber` value that is not a number, e.g. `"abc"` | 200 | false | `Score` |
+| `GET /submissionfieldlibrary` by a non-chair | 403 | false | none |
+
+## Examples
+
+In each example submissions are open and the chair has defined:
+
+```
+POST /api/settings     (as Jane Chair, chair)
+     {"sf": [{"id": 1, "name": "Pages", "type": "numeric", "max_value": 12},
+             {"id": 2, "name": "Artifact available", "type": "checkbox"},
+             {"id": 3, "name": "Track", "type": "dropdown", "values": [{"name": "Research"}, {"name": "Industry"}]},
+             {"id": 4, "name": "Areas", "type": "checkboxes", "values": [{"name": "Systems"}, {"name": "Theory"}, {"name": "AI"}]},
+             {"id": 5, "name": "Score", "type": "realnumber", "precision": 1},
+             {"id": 6, "name": "Code URL", "type": "text"}]}
+```
+
+Eddie Kohler fills in paper 1:
+
+```
+POST /api/paper?p=1    (as Eddie Kohler, no roles)
+     {"Pages": 10, "Artifact available": true, "Track": "Industry", "Areas": ["Systems", "AI"],
+      "Score": 3.14159, "Code URL": "https://example.org/code"}
+GET /api/1/paper       (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"Pages": 10, "Artifact available": true, "Track": "Industry",
+       "Areas": ["Systems", "AI"], "Score": 3.1, "Code URL": "https://example.org/code", ...}, ...}
+
+POST /api/paper?p=1    (as Eddie Kohler)   {"Pages": 13}
+→ 200 {"ok": false, "valid": false, "change_list": [], "message_list": [{"field": "Pages", ...}], ...}
+```
+
+Randy Katz's paper 2 has `{"Pages": 3, "Track": "Research", "Areas": ["Theory"]}`:
+
+```
+GET /api/search?q=track:industry   (as Jane Chair)  → 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=areas:theory     (as Jane Chair)  → 200 {"ok": true, "ids": [2], ...}
+GET /api/search?q=opt:pages>5      (as Jane Chair)  → 200 {"ok": true, "ids": [1], ...}
+```

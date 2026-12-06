@@ -1,0 +1,178 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N060 · Accepting and declining review requests (local, M)
+
+## Goal
+
+A person asked to review a paper (N059) can say yes or no. Accepting marks the review as acknowledged. Declining, optionally with a reason, removes the review and the person's access to the paper; the request cannot simply be repeated afterwards, unless a chair insists.
+
+## Interface
+
+Both operations take a **form-fields** body and name the review by its **numeric** review number `r` (`review.rid`). Display ordinals such as `A` are not accepted.
+
+**Learning the number:** a requested review's number is not in the `requestreview` answer. A chair's `POST /review?p=P&u=<email>&create_users=0` with JSON body `{}` answers the person's review (`review.rid`) and changes nothing (the `status` stays `"empty"`). The same empty request sent by the requested reviewer himself counts as accepting: the status becomes `"acknowledged"`.
+
+### `POST /{p}/acceptreview`
+
+| Field | Meaning |
+|---|---|
+| `r` | numeric review number |
+
+**Answer:** `ok: true`, `action: "accept"`, and `review_site_relative` (a site-relative link to the review; its content is not specified).
+
+- **By the reviewer:** the review's `status` becomes `"acknowledged"` (shown in `GET /reviews`). Accepting again is fine.
+- **By a chair:** the same answer, but the `status` stays `"empty"`.
+- **A declined request** (below) is reinstated by its reviewer's accept: the review reappears with the **same** review number and `status` `"acknowledged"`.
+- Other reviews of the paper are unaffected.
+
+### `POST /{p}/declinereview`
+
+| Field | Meaning |
+|---|---|
+| `r` | numeric review number |
+| `reason` | optional explanation |
+
+**Answer:** `ok: true`, `action: "decline"`, `reason`, and `review_site_relative`. `reason` is the recorded reason: the one sent, or, when none is sent, the reason recorded by an earlier decline of the same review; `null` when no reason was ever given. Declining an already declined review again is accepted (`ok: true`); a new reason replaces the recorded one.
+
+**Effect:**
+- the review disappears from `GET /reviews`;
+- the reviewer loses access to the paper (`GET /{p}/paper` → 404);
+- the paper's other reviews are unchanged.
+
+A chair may also decline a requested review (same answer and effect).
+
+Only requested reviews that are not yet submitted can be declined: primary and secondary reviews, and submitted (complete) reviews, cannot.
+
+### `POST /{p}/requestreview` (N059) after a decline
+
+A request for a person who declined a review of the paper is refused:
+
+| Caller | Result |
+|---|---|
+| PC member | 400, two messages with field `email` (the decline, and its reason) |
+| chair, without `override` | 400, fields `email`, `email`, `override` |
+| chair, with form field `override=1` | accepted: `action: "request"`. A **new** review is created, with a new review number, `status` `"empty"`; the declined review's old number now answers 404 (field `r`) |
+
+## Changes to earlier features
+
+- **Reviews (F13):** new status `"acknowledged"`: a requested review that its reviewer accepted but has not written. Like `"empty"`, it is not written; it keeps its place in `GET /reviews` (an accept does not move the review).
+- **Review requests (N059):** a declined request removes the review and the reviewer's access; re-requesting needs a chair with `override=1`.
+- **`POST /review` (F13, N054):** a requested reviewer's own empty save acknowledges his review; a chair's empty save with `u` changes nothing.
+
+## Who may use it
+
+- **Accept:** the reviewer of review `r` (status becomes `"acknowledged"`), or a chair (no status change). Anyone else — another external reviewer, the PC member who made the request — → 403, field `r`.
+- **Decline:** the reviewer of review `r`, or a chair. The requester (a PC member) declining on the reviewer's behalf → 403, field `r`.
+- **`override` on a request:** chairs only.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `r` missing, or not a number (an ordinal such as `A`) | 400 | false | `r` |
+| no review with number `r` on the paper | 404 | false | `r` |
+| accepting someone else's review (not a chair) | 403 | false | `r` |
+| declining a primary or secondary review | 403 | false | `r`, `r` |
+| declining a submitted review | 403 | false | `r` |
+| declining someone else's review (e.g. the requester) | 403 | false | `r` |
+| PC member requests a person who declined | 400 | false | `email`, `email` |
+| chair requests a person who declined, without `override=1` | 400 | false | `email`, `email`, `override` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; reviewing is open; Estrin and Varghese are primary reviewers of paper 1. Estrin requested reviews from Van Jacobson and then Randy H. Katz; the chair learned their review numbers (`<van rid>`, `<randy rid>`) as described above.
+
+```
+POST /api/1/acceptreview   FORM r=<van rid>        (as Van Jacobson, no role)
+→ 200 {"ok": true, "action": "accept", ...}
+POST /api/1/acceptreview   FORM r=<van rid>        (as Randy H. Katz, no role)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "...", "field": "r"}]}
+GET /api/reviews?p=1        (as Jane Chair, chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", ...},
+        {"reviewer_email": "van@ee.lbl.gov", "rtype": 1, "status": "acknowledged", ...},
+        {"reviewer_email": "randy@cs.berkeley.edu", "rtype": 1, "status": "empty", ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "rtype": 4, "status": "empty", ...}]}
+```
+
+Declining, then requesting again:
+
+```
+POST /api/1/declinereview   FORM r=<randy rid>&reason=Too busy this month        (as Randy H. Katz)
+→ 200 {"ok": true, "action": "decline", "reason": "Too busy this month", ...}
+POST /api/1/requestreview   FORM email=randy@cs.berkeley.edu        (as Deborah Estrin, pc)
+→ 400 {"ok": false, "message_list": [{"field": "email", ...}, {"field": "email", ...}]}
+POST /api/1/requestreview   FORM email=randy@cs.berkeley.edu&override=1        (as Jane Chair)
+→ 200 {"ok": true, "action": "request", ...}
+```
+
+A primary review cannot be declined:
+
+```
+POST /api/1/declinereview   FORM r=<Estrin's rid>        (as Deborah Estrin)
+→ 403 {"ok": false, "message_list": [{"field": "r", ...}, {"field": "r", ...}]}
+```

@@ -1,0 +1,183 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N004 · Chair status changes and status search (local, S)
+
+## Goal
+
+Chairs sometimes need to change the status of papers themselves: mark a draft as submitted, send a submitted paper back to draft, withdraw a duplicate, or bring a withdrawn paper back. With this feature they do it through the assignment operation, for many papers in one request. Everyone can also search papers by status: ready (submitted), incomplete (draft) or withdrawn.
+
+## Interface
+
+A paper's status is one of `"draft"`, `"submitted"` and `"withdrawn"`. A withdrawn paper shows `paper.status: "withdrawn"`, `paper.withdrawn: true` and, if one was given, `paper.withdraw_reason`.
+
+### `POST /assign`
+
+Four new values of `action`. Each object needs only `pid` and `action` (body: JSON array of assignment objects, as before).
+
+| `action` | Effect |
+|---|---|
+| `submit` | a draft becomes `"submitted"` |
+| `unsubmit` | a submitted paper becomes `"draft"` |
+| `withdraw` | the paper becomes `"withdrawn"`. Optional extra field `withdraw_reason` (also accepted as `reason`): text stored as the paper's `withdraw_reason` |
+| `revive` | a withdrawn paper returns to the status it had before (`"submitted"`, or `"draft"` for a withdrawn draft) and loses its reason. On a paper that is not withdrawn it is a valid no-op |
+
+| Request field (per object) | Meaning |
+|---|---|
+| `pid` | paper number |
+| `action` | `submit`, `unsubmit`, `withdraw` or `revive` |
+| `withdraw_reason` | for `withdraw` only; optional |
+
+The all-or-nothing rule of assignments still holds: if one object is refused, nothing in the request is applied.
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` when the assignments were applied; `false` when the request was refused |
+
+A no-op (such as `revive` on a submitted paper, or `unsubmit` on a draft) still answers `valid: true`, with `assignment_count: 0`. `submit` and `unsubmit` on a withdrawn paper are refused (see Errors).
+
+Status changes made this way are visible everywhere: `GET /{p}/paper`, `GET /papers` (`papers[].status`) and searches.
+
+### `GET /search`
+
+Search keywords for status. Each matches only papers in the caller's scope.
+
+| Keyword | Matches |
+|---|---|
+| `status:ready` (also `status:submitted`) | submitted papers that are not withdrawn |
+| `status:incomplete` (also `status:draft`) | drafts that are not withdrawn |
+| `status:withdrawn` | withdrawn papers |
+
+Results are paper numbers in increasing order. PC members may use these keywords too (they see no drafts and no withdrawn papers, so for them `status:ready` gives the submitted papers).
+
+### `GET /assigners`
+
+For a chair, the list of actions includes `submit`, `unsubmit`, `withdraw` and `revive`.
+
+## Changes to earlier features
+
+- **Assignments (F11), who may call `POST /assign`:** F11 said only chairs may call it. In fact the **author of a paper may use these four actions on their own paper** through `POST /assign` (observed while submissions are open), for example `withdraw` with or without `withdraw_reason`; the answer is 200, `ok: true`, `valid: true`, and the change is made exactly as if a chair had done it. On a paper they are not an author of, users who are not chairs (PC members included) are refused (403, `valid: false`).
+- **Assignments (F11), refused requests:** a refused assignment request also carries `valid: false` in its answer (403, `ok: false`, one message with no `field`).
+- **Papers (F03):** a chair can now move any paper between draft, submitted and withdrawn, in bulk, regardless of deadlines.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `POST /assign` with `submit`, `unsubmit`, `withdraw`, `revive` | chairs, on any paper |
+| `POST /assign` with any of the four actions | also the authors of that paper |
+| `status:` searches | any signed-in user, within their scope |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `submit` or `unsubmit` on a withdrawn paper | 403 | `false` (`valid: false`) | none |
+| a PC member (not chair, not an author of the paper) uses any of these actions | 403 | `false` (`valid: false`) | none |
+| no or unknown token | 401 | `false` | none |
+
+Nothing in the request is applied when it is refused.
+
+## Examples
+
+In each example the chair has opened submissions, and Eddie Kohler has created the papers mentioned (paper 1 first, then 2, then 3).
+
+The chair withdraws paper 1 with a reason:
+
+```
+POST /api/assign     (as Jane Chair, chair)
+     [{"pid": "1", "action": "withdraw", "withdraw_reason": "Duplicate"}]
+
+GET /api/1/paper     (as Jane Chair, chair)
+→ 200 {"ok": true, "paper": {"status": "withdrawn", "withdrawn": true, "withdraw_reason": "Duplicate", ...}, ...}
+```
+
+Papers 1 and 3 were submitted and paper 2 was a draft. The chair submits paper 2 and withdraws paper 3:
+
+```
+POST /api/assign     (as Jane Chair, chair)     [{"pid": "2", "action": "submit"}]
+POST /api/assign     (as Jane Chair, chair)     [{"pid": "3", "action": "withdraw"}]
+
+GET /api/search?q=status:ready     (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+```
+
+A withdrawn paper cannot be marked submitted:
+
+```
+POST /api/assign     (as Jane Chair, chair)     [{"pid": "1", "action": "submit"}]     (paper 1 is withdrawn)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+A PC member may not withdraw Eddie Kohler's submitted paper 1, but Eddie Kohler may:
+
+```
+POST /api/assign     (as Deborah Estrin, pc)       [{"pid": "1", "action": "withdraw"}]
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+
+POST /api/assign     (as Eddie Kohler, no roles)   [{"pid": "1", "action": "withdraw"}]
+→ 200 {"ok": true, "valid": true, ...}
+```

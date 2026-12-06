@@ -1,0 +1,165 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N034 · Ordered tags (local, M)
+
+## Goal
+
+A tag's values can put papers in an order, for example the discussion order of a PC meeting (`order:agenda`, N023). Instead of typing values by hand, a chair or PC member can append papers to the end of an order one at a time, or turn a whole search result into an order.
+
+## Interface
+
+### Values: what is guaranteed
+
+| Way of writing the order | Guaranteed |
+|---|---|
+| `nexttag`; `tag/add_order` and `tag/define_order` without `gapless` | **only the order** of the values. The values themselves have arbitrary gaps (for example `#3, #4, #5` or `#2, #3, #5`) and may differ from one run to the next |
+| `seqnexttag` | exact values: the largest existing value + 1, + 2, … |
+| `gapless=1` | exact values 1, 2, 3, … |
+| `random=1` | each paper of the search appears exactly once; the order is random |
+
+Orders are read with `order:NAME` / `rorder:NAME` searches (N023).
+
+### `POST /assign` (F11) — new actions
+
+Rows take `pid`, `action` and `tag` (a tag name, possibly private `~name`; no value).
+
+| `action` | Effect |
+|---|---|
+| `nexttag` | gives the paper the tag with a value **greater than every value the tag already has** on any paper, and greater than the values given by earlier rows of the request. So rows are placed in row order, after the existing order: `nexttag agenda` on papers 3 then 1 gives `order:agenda` → `[3, 1]`; a later request for paper 2 gives `[3, 1, 2]` |
+| `seqnexttag` | as `nexttag`, but the values are exactly the largest existing value + 1, + 2, … in row order. With `seq#10` on paper 4, rows for papers 1 and 2 give `seq#11` and `seq#12` (with `sq2#-3` the next is `sq2#-2`). When no paper has the tag, the first row gets 1 |
+
+Each row is reported in `assignments` as `{"pid": P, "action": "tag", "tag": "agenda#N"}`; the order of these entries is not specified.
+
+### `POST /searchaction` (N029) — new actions
+
+Parameters as in N029 (`action`, `q`, `t`, `tag`, `dry_run`), plus:
+
+| Parameter | Meaning |
+|---|---|
+| `sort` | the search's sort, as for `GET /search` (N027), e.g. `-id` |
+| `gapless` | `1`: values exactly 1, 2, 3, … in search order |
+| `random` | `1` with `tag/define_order`: ignore the search order and use a random order. Its effect on `tag/add_order` is not specified |
+
+**Search order.** The papers are ordered as `GET /search` would list them for the same `q`, `t` and `sort`: by default by increasing paper number, so `q=4 2 1` still orders 1, 2, 4. `sort=-id`, a `sort:` keyword, `THEN` parts (N027) or `order:` terms change the order.
+
+| Action | Effect |
+|---|---|
+| `tag/add_order` | gives the search's papers the tag with increasing values in search order (with `gapless=1`: 1, 2, 3, …). Papers outside the search keep their values; how the new values compare with theirs is not specified |
+| `tag/define_order` | gives the search's papers increasing values in search order, and afterwards **only** the search's papers carry the tag: it is removed from every other paper. With `gapless=1` the values start at 1 (`q=1-2` → `g#1`, `g#2`, while paper 4's `g#7` is removed). Without `gapless`, a paper whose existing value already fits the new order may keep it (no row) |
+
+**Answer:** as in N029 (`valid`, `assignments[].pid`, `assignments[].action`, `assignments[].tag`, `dry_run`). Only papers whose tag changes get a row: a paper that already has the value it would get (for example `pco#1` and `pco#2` under `gapless=1`) has none. Rows that set a value read `{"action": "tag", "tag": "ord#2"}`; a removed tag reads `{"action": "cleartag", "tag": "g"}`. For `tag/define_order`, the `cleartag` rows come **first**, then the `tag` rows, each group by increasing paper number. With `dry_run=1` the rows are reported but nothing changes.
+
+## Changes to earlier features
+
+- **Assignments (F11):** F11 said only chairs may call `POST /assign`. In fact **PC members may use `nexttag` and `seqnexttag`** (like F11's `tag`, N031) on papers they can see, for tags they may change (shared tags that are not read-only, N031, and their own private tags). They still may not use review or conflict actions (403, `valid: false`).
+- **Search actions (N029):** two new actions; `sort` is honoured for them.
+- **Tags (F08/N023):** papers can be put in a tag order without typing values.
+
+## Who may use it
+
+- **Chairs:** all four actions on any tag.
+- **PC members:** all four actions on papers they can see; on their own private tags (`~mine`, reported as `4~mine#N`) and on shared tags that are not read-only.
+- **Authors without a PC role:** the search actions do not exist for them (404, as N029); `/assign` refuses them (403).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s |
+|---|---|---|---|
+| `tag` missing or empty (search action) | 403 | false, `valid: false` | `tag` |
+| PC member orders a read-only tag (any of the four actions) | 403 | false, `valid: false` | none |
+| PC member's `/assign` row names a draft (reported as not existing) | 403 | false, `valid: false` | none |
+| author sends a `nexttag` / `seqnexttag` row | 403 | false, `valid: false` | none |
+| author runs `tag/add_order` / `tag/define_order` | 404 | false | none |
+
+## Examples
+
+Papers 1–4 are submitted.
+
+```
+POST /api/assign   [{"pid": 3, "action": "nexttag", "tag": "agenda"}, {"pid": 1, "action": "nexttag", "tag": "agenda"}]
+     (as Jane Chair)
+GET /api/search?q=order:agenda        (as Jane Chair)
+→ 200 {"ok": true, "ids": [3, 1], ...}
+```
+
+```
+POST /api/searchaction   form: action=tag/add_order&q=1-4&tag=ord&gapless=1        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 1, "action": "tag", "tag": "ord#1"},
+       {"pid": 2, "action": "tag", "tag": "ord#2"}, {"pid": 3, "action": "tag", "tag": "ord#3"},
+       {"pid": 4, "action": "tag", "tag": "ord#4"}], ...}
+```
+
+Paper 4 has `g#7`:
+
+```
+POST /api/searchaction   form: action=tag/define_order&q=1-2&tag=g&gapless=1        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 4, "action": "cleartag", "tag": "g"},
+       {"pid": 1, "action": "tag", "tag": "g#1"}, {"pid": 2, "action": "tag", "tag": "g#2"}], ...}
+POST /api/searchaction   form: action=tag/add_order&q=1 2&tag=~mine&sort=-id        (as Deborah Estrin, pc)
+GET /api/search?q=order:~mine        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [2, 1], ...}
+```

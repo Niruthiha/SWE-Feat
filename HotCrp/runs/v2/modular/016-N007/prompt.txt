@@ -1,0 +1,184 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N007 · Bulk submission import and edit (local, M)
+
+## Goal
+
+Chairs sometimes need to load many submissions at once (for example when moving a conference from another system) or make the same change to many papers. This feature lets a chair send a list of paper objects in one request, each applied on its own, and get one result per object back. Alternatively the chair can send one modification and have it applied to every paper a search finds. New authors named in an import can be created as disabled accounts, so that nobody is contacted yet.
+
+## Interface
+
+### `POST /papers`
+
+Creates or edits several papers. **Body: JSON.** Two forms:
+
+1. **Import:** the body is an **array** of paper objects. Each object is applied independently, in array order, exactly as `POST /paper` would apply it (same keys, same checks, same `change_list` rules).
+2. **Search-wide edit:** the query parameter `q` holds a search, and the body is a **single** paper object without `pid`. The object is applied to every paper the search finds, in increasing paper-number order.
+
+| Parameter | Meaning |
+|---|---|
+| `q` | (form 2) search expression. A list of paper numbers separated by spaces, such as `1 2`, matches exactly those papers |
+| `dry_run` | `1`: check everything, save nothing (the answer carries `dry_run: true`) |
+| `disable_users` | `1`: every account newly created by this request (for example for a new author email) is created **disabled** |
+
+Keys of each paper object (in addition to everything `POST /paper` accepts, such as `title`, `abstract`, `authors`, `submitted`, `withdrawn`, `status`):
+
+| Key | Meaning |
+|---|---|
+| `object` | optional; if present it must be the string `"paper"` |
+| `pid` | a **number** (edit that paper, or create it with that number if it does not exist) or `"new"` (create a new paper). Absent means `"new"`. A string such as `"1"` is a format error: that entry is invalid, with a message on field `pid` |
+| `status` | optional alternative to `submitted`/`withdrawn`: `"submitted"`, `"draft"` or `"withdrawn"` |
+
+**Numbering:** new papers get numbers in array order, each one more than the highest existing paper number at that moment (the rule of `POST /paper`).
+
+| Response field | Meaning |
+|---|---|
+| `status_list` | one entry per input object (form 1) or per matched paper (form 2), in the same order |
+| `status_list[].valid` | `true` if that object was valid and (unless a dry run) saved |
+| `status_list[].pid` | the number of the created or edited paper; `"new"` for a paper that was not created (a dry run or a failed creation) |
+| `status_list[].change_list` | the fields that object tried to change; starts with `"new"` for a new paper (same rules as `POST /paper`) |
+| `status_list[].conflict` | `true` when that object was refused by an `if_unmodified_since` check; omitted otherwise |
+| `dry_run` | `true` for a dry run; omitted otherwise |
+| `message_list` | messages about all objects |
+
+**Independence.** An invalid object does not stop the others; they are still applied. The overall `ok` is `true` when at least one object is valid, and `false` when none is.
+
+**`change_list` of a new paper:** `new`, then the fields it sets, in the order `title`, `abstract`, `authors`, `contacts`, `status`. `contacts` is listed when an author is an existing user (who becomes a contact); `status` only for a paper created as submitted.
+
+**Invalid new papers.** An object that would create a paper with no `authors`, such as `{"title": ""}` or `{"title": "T"}`, is invalid (message on field `authors`), with `change_list: ["new"]` and `pid: "new"`; no paper is created. A missing or empty `title` alone does not stop the creation: the paper is created (`valid: true`) and `message_list` has an error on field `title`. A missing `abstract` is accepted.
+
+### `GET /papers`
+
+Unchanged, but note that each listed paper object carries the same fields as `GET /{p}/paper`, including `papers[].abstract`, alongside `papers[].pid`, `papers[].title` and `papers[].status` (`"draft"`, `"submitted"` or `"withdrawn"`).
+
+### `GET /account`
+
+Gains one response field:
+
+| Response field | Meaning |
+|---|---|
+| `placeholder` | `true` for an account created automatically because its email was named as an author; `false` otherwise (all fixture accounts, and accounts created for contacts) |
+
+## Changes to earlier features
+
+- **`POST /papers`**, previously "not tested", now works as above for chairs.
+- **New author emails** in any paper object (`POST /paper` or `POST /papers`) create **placeholder** accounts: `GET /account` shows `placeholder: true`, `disabled: false`. With `disable_users=1` they are created with `disabled: true` as well.
+- **`POST /paper`** also accepts the query parameter `disable_users` with the same meaning.
+- **Search strings** (`GET /search`, `GET /papers`, `POST /papers`): a paper number used as a search term matches the paper with that number; several numbers separated by spaces match any of them.
+
+## Who may use it
+
+`POST /papers`: chairs only. Other users (PC members, authors) get 403, `ok: false`.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| one object of several is invalid (e.g. `{"title": ""}` creating a paper without authors) | 200 | true (that entry `valid: false`, `pid: "new"`) | — |
+| every object is invalid, e.g. a single object with `"object": "review"` | 200 | false (`status_list[].valid` `[false]`) | `object` |
+| form 2 with a `pid` in the object | 400 | false | — |
+| caller is not a chair | 403 | false | none |
+
+## Examples
+
+Submissions are open. The chair imports two papers:
+
+```
+POST /api/papers        (as Jane Chair, chair)
+     [{"pid": "new", "title": "Bulk one", "abstract": "An abstract.",
+       "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": true},
+      {"pid": "new", "title": "Bulk two", "abstract": "An abstract.",
+       "authors": [{"email": "randy@cs.berkeley.edu"}], "submitted": true}]
+→ 200 {"ok": true, "status_list": [
+        {"valid": true, "pid": 1, "change_list": ["new", "title", "abstract", "authors", "contacts", "status"], ...},
+        {"valid": true, "pid": 2, "change_list": ["new", "title", "abstract", "authors", "contacts", "status"], ...}], ...}
+```
+
+Papers 1–3 exist ("One", "Two", "Three"). The chair changes the abstract of papers 1 and 2:
+
+```
+POST /api/papers?q=1 2  (as Jane Chair, chair)
+     {"abstract": "Bulk abstract"}
+→ 200 {"ok": true, "status_list": [
+        {"valid": true, "pid": 1, "change_list": ["abstract"], ...},
+        {"valid": true, "pid": 2, "change_list": ["abstract"], ...}], ...}
+
+GET /api/papers?q=all   (as Jane Chair, chair)
+→ 200 {"ok": true, "papers": [{"pid": 1, "abstract": "Bulk abstract", ...},
+       {"pid": 2, "abstract": "Bulk abstract", ...}, {"pid": 3, "abstract": "An abstract.", ...}]}
+```
+
+Importing with disabled new users:
+
+```
+POST /api/papers?disable_users=1     (as Jane Chair, chair)
+     [{"pid": "new", "title": "Imported", "abstract": "An abstract.",
+       "authors": [{"email": "new.author@example.org"}], "submitted": true}]
+
+GET /api/account?email=new.author@example.org     (as Jane Chair, chair)
+→ 200 {"ok": true, "email": "new.author@example.org", "disabled": true, "placeholder": true, ...}
+```

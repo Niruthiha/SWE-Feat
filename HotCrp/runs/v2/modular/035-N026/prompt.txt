@@ -1,0 +1,172 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N026 · Review score search (local, M)
+
+## Goal
+
+Once reviews come in, the committee wants to find papers by what the reviewers said: papers with a high overall merit score, papers where two reviewers agree, or papers whose reviews mention a word. Each review field can be used as a search keyword. A caller finds papers only through reviews they are allowed to read.
+
+## Interface
+
+### `GET /search`
+
+**New keywords.** Every review field of the review form (F13) is a search keyword, written with the field's key followed by `:`. The keyword ignores letter case: `ovemer:`, `OveMer:` and `OVEMER:` are the same. The long name of a field also works, in lower case with hyphens between words (`overall-merit:4`).
+
+| Keyword | Field (F13) | Kind |
+|---|---|---|
+| `ovemer:` | `OveMer`, overall merit | score |
+| `revexp:` | `RevExp`, reviewer expertise | score |
+| `papsum:` | `PapSum`, paper summary (also `summary:`) | text |
+| `compc:` | `ComPC`, comments for the PC | text |
+| `comaut:` | `ComAut`, comments for the authors | text |
+
+**Score keywords.** A paper matches when at least one review that counts (see "Which reviews count") has a score that fits the value:
+
+| Term | Matches when a counted review's score is |
+|---|---|
+| `ovemer:4` | exactly 4 |
+| `ovemer:>3`, `ovemer:<3`, `ovemer:>=2`, `ovemer:<=2` | above 3, below 3, at least 2, at most 2. `≥` and `≤` may be written for `>=` and `<=` (`ovemer:≥4`) |
+| `ovemer:2-4`, `ovemer:2..4` | between 2 and 4, both included |
+| `ovemer:any` | set (any value) |
+
+`ovemer:none` matches papers where **no** counted review has a score for the field.
+
+**Counts.** A number and a second `:` before the value count reviews:
+
+| Term | The paper matches when |
+|---|---|
+| `ovemer:N:V` | **at least** N counted reviews match `V` (`V` is any value form above). `ovemer:2:>=2` = two or more reviews scoring 2 or more. `ovemer:1:...` is the same as without a count. `ovemer:0:...` matches every paper in the scope |
+| `ovemer:any>3` | at least one counted review scores above 3 (same as `ovemer:>3`) |
+| `ovemer:all>3` | the paper has counted reviews and **every** one of them scores above 3 |
+
+Note the difference from the review count keyword `re:N` (N025), which is an exact count. Averages (`ovemer:avg>3`) are not supported: the answer is `ids: []` with a warning (`status` 1).
+
+**Text keywords.** `papsum:WORD`, `compc:WORD`, `comaut:WORD` match papers where the text of a counted review's field contains the word, matched as plain words are (whole word, ignoring letter case; `*` wildcards and `"phrases"` as in N021). `papsum:kernel` matches a summary "Great kernel work".
+
+**Which reviews count.**
+- Only **complete** reviews (F13 status `complete`) are searched. A draft review is never searched, by anyone, not even the chair or the draft's own author: with a single draft scoring 5, `ovemer:5` finds nothing, also for its reviewer.
+- A review counts for a caller only if the caller may read it under F13's rules:
+  - **chair:** every complete review;
+  - **PC member:** reviews of papers where the member's own review is complete (their own and the others'). A PC member with no complete review of a paper does not find it by any score value or review text;
+  - **author (no PC role):** no reviews.
+- Reviews that do not count are treated as absent: `ovemer:none` matches a paper whose reviews the caller may not read (for an author, all their papers; for a PC member without reviews, every paper in scope), while value and text terms never match it.
+- A review field the caller may read in a review is searched; `compc:` (comments for the PC) is therefore searched only by callers who may read that review.
+
+Score and text terms combine with every operator and other keyword (N021), and the result stays within the scope (F07). `ids` are in increasing order unless a sort is requested.
+
+## Changes to earlier features
+
+- **Search (F07):** papers can now be found by review scores and review text. Before, review contents were never searched.
+- **Reviews (F13):** the visibility of reviews now also limits search: a review a caller may not read never makes a paper match.
+
+## Who may use it
+
+Any signed-in user. Each caller is matched only against the complete reviews they may read (above); authors therefore match only `none` terms.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| no review the caller may read matches | 200 | true, `ids: []` | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Four submitted papers by Eddie Kohler; reviewing is open. Complete reviews: paper 1 by George Varghese (`OveMer` 4, `RevExp` 2, `PapSum` "Great kernel work") and by Deborah Estrin (`OveMer` 2, `RevExp` 3); paper 4 by Christophe Diot (`OveMer` 3, `RevExp` 2, `ComPC` "weak evaluation"). Deborah Estrin also has a **draft** review of paper 3 (`OveMer` 5).
+
+```
+GET /api/search?q=ovemer:>3        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=ovemer:2:>=2     (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=ovemer:1:>=2     (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 4], ...}
+GET /api/search?q=ovemer:5         (as Jane Chair)
+→ 200 {"ok": true, "ids": [], ...}
+```
+
+PC members only find papers through reviews they may read:
+
+```
+GET /api/search?q=ovemer:>3        (as Jon Crowcroft, pc, no reviews)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=ovemer:>=3       (as Christophe Diot, pc, reviewed paper 4 only)
+→ 200 {"ok": true, "ids": [4], ...}
+GET /api/search?q=compc:weak       (as George Varghese, pc, reviewed paper 1 only)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=compc:weak       (as Christophe Diot)
+→ 200 {"ok": true, "ids": [4], ...}
+```
+
+Text and the other score field:
+
+```
+GET /api/search?q=papsum:kernel    (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=revexp:3         (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```

@@ -1,0 +1,161 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible).
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N006 · Submission edit safeguards (local, S)
+
+## Goal
+
+When two people edit the same paper, the later save must not silently overwrite the earlier one. An editor can say "only save if the paper has not changed since time T"; if it has changed, the edit is refused and reported as an edit conflict. Every answer to a paper edit now reports whether the edit was valid and which fields it tried to change, and an edit can be tried out without saving. Chairs can also create a paper with a number of their choosing.
+
+## Interface
+
+### `POST /paper`
+
+The paper operation from the earlier specification (body **JSON**, a paper object) gains these parameters and keys.
+
+| Parameter / key | Where | Meaning |
+|---|---|---|
+| `if_unmodified_since` | query parameter, **or** a key of the paper object | a time as a Unix timestamp in seconds, or `0`. The edit is refused as an edit conflict if the paper exists and was last changed **after** this time. `0` means "refuse if the paper exists at all". If both are given, the key in the paper object wins |
+| `dry_run` | query parameter | `1` (or `true`): check the edit and report, but save nothing. `if_error`: save unless some field has an error. `if_warning`: save only if there are neither errors nor warnings |
+| `p` | query parameter | as before (`new`, or a paper number). A chair may give the number of a paper that does **not** exist: the paper is then created with exactly that number |
+| `pid` | key of the paper object | the paper number, used when `p` is absent. If both `p` and `pid` are given they must match (see Errors) |
+
+A timestamp at or after the last change lets the edit through. A paper that does not exist yet is never in conflict, so `if_unmodified_since=0` together with a chosen number creates the paper only if that number is free.
+
+**Numbering (refines the earlier rule).** A paper created with `p=new` gets one more than the highest number of the papers that currently exist, or 1 if there is none. Example: after the chair creates paper 7 on an empty system, the next `p=new` paper is 8. If the paper with the highest number is deleted, its number is given to the next new paper.
+
+Response fields (present in every answer, success or failure, unless stated):
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` if the edit was acceptable and (unless it was a dry run) saved; `false` otherwise |
+| `change_list` | array of the names of the fields the request tried to change, i.e. fields whose sent value differs from the stored one. Fields sent with an unchanged value are not listed. For a new paper the list starts with `"new"` |
+| `conflict` | `true` when the edit was refused by the `if_unmodified_since` check. **Omitted** otherwise |
+| `dry_run` | `true` when a save was withheld (a `dry_run=1` request, or `if_error`/`if_warning` that stopped the save). **Omitted** when the edit was saved |
+| `pid` | the paper number (also on a refused edit of an existing paper) |
+| `paper` | the saved paper object; only when the edit was saved |
+
+**`change_list` order:** `new`, `title`, `abstract`, `authors`, `contacts`, `status`, whatever order the keys were sent in (the position of other fields is not specified). Adding an author who has an account also lists `contacts` (the new author becomes a contact). On a new paper, `contacts` is listed (the paper gets its contacts) and `status` is listed only when the paper is created as submitted (a draft is the starting state).
+
+**Edit conflict.** A refused edit answers HTTP 200 with `ok: false`, `valid: false`, `conflict: true`, `pid`, and the `change_list` the edit would have had. `message_list` has one entry with `field` `if_unmodified_since` and one with `field` `status:if_unmodified_since`. Nothing is saved. With `dry_run=1` the same answer also carries `dry_run: true`.
+
+**Errors inside an edit.** A field error (for example an empty `title`) in a normal edit does not stop the other fields from being saved: the answer is `ok: true` with a status-2 message about that field. With `dry_run=if_error`, such an edit saves nothing and answers `dry_run: true`; its `change_list` lists only the valid changes. With `dry_run=if_warning`, a clean edit is saved normally (no `dry_run` in the answer), while an edit that produces any error or warning (for example a missed-conflict warning on field `pc_conflicts`) saves nothing and answers `dry_run: true`. In all these cases `valid` stays `true`.
+
+### `DELETE /{p}/paper`
+
+Gains the query parameter `if_unmodified_since` (same meaning as above). If the paper changed after that time (always, for `0`), the delete is refused: HTTP 200, `ok: false`, `valid: false`, `conflict: true`, `change_list: ["delete"]`, one message with `field` `if_unmodified_since`. The paper stays.
+
+## Changes to earlier features
+
+- **`POST /paper` answers** now always carry `valid` and `change_list` (see above), in addition to `pid` and `paper`.
+- **Paper numbering:** "papers are numbered 1, 2, 3, … in creation order" becomes "a new paper gets one more than the highest existing number"; papers created with a chosen number (chairs only) count.
+
+## Who may use it
+
+- `if_unmodified_since` and `dry_run`: anyone who may make the edit or delete.
+- Choosing a number for a new paper (`p` or `pid` naming a paper that does not exist): chairs only.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| edit with `if_unmodified_since` = `0` (query or paper object) on an existing paper | 200 | false (`valid: false`, `conflict: true`) | `if_unmodified_since`, `status:if_unmodified_since` |
+| edit with `if_unmodified_since` earlier than the paper's last change | 200 | false (`valid: false`, `conflict: true`) | `if_unmodified_since`, `status:if_unmodified_since` |
+| chair asks for a chosen number that is taken, with `if_unmodified_since=0` | 200 | false (`valid: false`, `conflict: true`) | `if_unmodified_since`, `status:if_unmodified_since` |
+| any of the above with `dry_run=1` | 200 | false (also `dry_run: true`) | `if_unmodified_since`, `status:if_unmodified_since` |
+| `DELETE /{p}/paper?if_unmodified_since=0` | 200 | false (`valid: false`, `conflict: true`, `change_list: ["delete"]`) | `if_unmodified_since` |
+| a non-chair asks for a number that does not exist (e.g. `p=20`) | 200 | false (`valid: false`) | none |
+| `p` and `pid` disagree | 200 | false (`valid: false`; no `pid` in the answer) | `pid` |
+
+## Examples
+
+Paper 1 ("Guarded") was submitted by Eddie Kohler. He edits it with a stale guard:
+
+```
+POST /api/paper?p=1&if_unmodified_since=0      (as Eddie Kohler, no roles)
+     {"title": "Overwrite"}
+→ 200 {"ok": false, "valid": false, "change_list": ["title"], "conflict": true, "pid": 1,
+       "message_list": [{"field": "if_unmodified_since", ...}, {"field": "status:if_unmodified_since", ...}], ...}
+```
+
+On an empty system the chair creates paper 7; the next new paper is 8:
+
+```
+POST /api/paper?p=7&if_unmodified_since=0      (as Jane Chair, chair)
+     {"title": "Seven", "abstract": "x", "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": true}
+
+POST /api/paper?p=new                           (as Eddie Kohler, no roles)
+     {"title": "Next", "abstract": "x", "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": true}
+→ 200 {"ok": true, "pid": 8, ...}
+```
+
+A guarded delete of paper 1:
+
+```
+DELETE /api/1/paper?if_unmodified_since=0      (as Jane Chair, chair)
+→ 200 {"ok": false, "valid": false, "change_list": ["delete"], "conflict": true,
+       "message_list": [{"field": "if_unmodified_since", ...}], ...}
+```
