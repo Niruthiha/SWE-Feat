@@ -1,0 +1,190 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F02 · People and the program committee (local)
+
+## Goal
+
+Users need to find out who else is in the system. Chairs and PC members can look up a user by email to see their name and affiliation. Everyone can see who is on the program committee, though only PC members see the members' email addresses. Chairs can also check whether an account is disabled, and disable or re-enable it.
+
+## Interface
+
+### `GET /user`
+
+Looks up one user by email.
+
+| Parameter | Meaning |
+|---|---|
+| `email` | the email address to look up; compared case-insensitively |
+
+| Response field | Meaning |
+|---|---|
+| `match` | `true` if a visible user has exactly this email, otherwise `false` |
+| `email` | the user's email. **Omitted** when `match` is `false` |
+| `given_name` | given name. **Omitted** when `match` is `false` |
+| `family_name` | family name. **Omitted** when `match` is `false` |
+| `affiliation` | affiliation; empty string if none. **Omitted** when `match` is `false` |
+
+An unknown email is not an error: the answer is 200, `{"ok": true, "match": false}`.
+
+### `GET /pc`
+
+Lists the program committee: every user with the `pc` role. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `pc` | array, one object per PC member |
+| `pc[].name` | the member's given name, a space, then the family name |
+| `pc[].affiliation` | affiliation; empty string if none |
+| `pc[].email` | the member's email. **Omitted** unless the caller is a PC member |
+
+**Order:** by given name, then by family name, ignoring case and accents (so "Véra" sorts as "Vera"). For example, "Christian Huitema" comes before "Christophe Diot", and "Peter Danzig" before "Peter Druschel".
+
+### `GET /account`
+
+Reports an account's status.
+
+| Parameter | Meaning |
+|---|---|
+| `email` | the account to inspect; `me` means the caller |
+
+| Response field | Meaning |
+|---|---|
+| `email` | the account's email |
+| `disabled` | `true` if the account is disabled, otherwise `false` |
+
+All fixture accounts start enabled.
+
+### `POST /account`
+
+Disables or re-enables an account. `email` is a query parameter, as for `GET /account`. **Body: form fields.** Give one action per request:
+
+| Request key | Meaning |
+|---|---|
+| `disable` | `1`: disable the account |
+| `enable` | `1`: re-enable the account |
+
+The answer has the same fields as `GET /account` (`email`, `disabled`), showing the status after the change. The change is visible to every later `GET /account`.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `GET /user` | any signed-in user. Chairs can match any user; everyone else can match only PC members (for other users `match` is `false`) |
+| `GET /pc` | any signed-in user |
+| `GET /account` | chairs and PC members, for any account; other users, only for their own account |
+| `POST /account` | chairs only. A chair cannot disable their own account |
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| a PC member (not a chair) posts to `/account` | 403, `ok: false`; no `field` in `message_list` |
+| a user without a role reads another user's `/account` | 403, `ok: false`; no `field` |
+| a chair disables their own account | 400, `ok: false`; no `field` |
+| no or unknown token | 401, `ok: false` |
+
+## Examples
+
+The chair looks up a PC member, then an unknown address:
+
+```
+GET /api/user?email=estrin@usc.edu          (as Jane Chair, chair)
+→ 200 {"ok": true, "match": true, "email": "estrin@usc.edu", "given_name": "Deborah",
+       "family_name": "Estrin", "affiliation": "University of Southern California", ...}
+
+GET /api/user?email=nobody@example.org      (as Jane Chair, chair)
+→ 200 {"ok": true, "match": false}
+```
+
+A user without roles lists the PC (no emails):
+
+```
+GET /api/pc        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "pc": [{"name": "Christian Huitema", ...}, {"name": "Christophe Diot", ...},
+       {"name": "Deborah Estrin", ...}, ..., {"name": "Wilma Ojuelegba", ...}], ...}
+```
+
+A PC member sees the same list with emails:
+
+```
+GET /api/pc        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "pc": [{"name": "Christian Huitema", "email": "huitema@bellcore.com",
+       "affiliation": "Bellcore", ...}, ...], ...}
+```
+
+The chair disables an account and checks it; a PC member may not:
+
+```
+POST /api/account?email=varghese@ccrc.wustl.edu     (as Jane Chair, chair)
+     disable=1
+
+GET /api/account?email=varghese@ccrc.wustl.edu      (as Jane Chair, chair)
+→ 200 {"ok": true, "email": "varghese@ccrc.wustl.edu", "disabled": true, ...}
+
+POST /api/account?email=varghese@ccrc.wustl.edu     (as Deborah Estrin, pc)
+     disable=1
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

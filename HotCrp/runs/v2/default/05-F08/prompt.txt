@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F08 · Tags (cross-cutting)
+
+## Goal
+
+Program committee members label papers with short tags, such as `hot` or `discuss`, to organize their work. Ordinary tags are shared: every PC member sees them. A private tag, written with a leading `~`, is seen only by the person who added it. Authors never see tags. Tags also show up on the paper and can be searched for.
+
+## Tags and how they are written
+
+- **Name:** a tag is a word, such as `hot` or `alpha`. Compare names ignoring letter case.
+- **Value:** each tag on a paper carries an integer value. When none is given, the value is 0. On input, `name#5` gives value 5; plain `name` means `name#0`.
+- **Lists:** input lists of tags are separated by spaces (commas are also accepted).
+- **Private tags:** a tag written `~name` is private to the user who adds it. Other users' private tags are independent: if two users both add `~mine`, they have two separate tags.
+- **Reporting a paper's tags:** each tag is a string `name#value`, for example `hot#0`. A private tag is reported with its owner's user id before the `~`, for example `4~mine#0` for user 4's `~mine`.
+
+## Interface
+
+### `GET /{p}/tags`
+
+Returns the tags on paper `p` that the caller may see. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `tags` | array of `name#value` strings, sorted by name ignoring letter case. Includes every ordinary tag and the caller's own private tags. Never includes other users' private tags. Empty array if none |
+
+### `POST /{p}/tags`
+
+Changes the tags on paper `p`. Body: **form fields**. Give one or more of these:
+
+| Request field | Meaning |
+|---|---|
+| `tags` | the complete new tag list. Visible tags not listed are removed. Other users' private tags are kept |
+| `add_tags` | tags to add. A tag that is already present takes the new value |
+| `remove_tags` | tags to remove, by name; any value given is ignored. Removing a tag that is not present does nothing |
+
+The answer has the same `tags` field as `GET /{p}/tags`, showing the tags after the change.
+
+### `GET /alltags`
+
+Lists every tag name the caller may see, across all papers. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `tags` | array of tag names **without values**, each name once, sorted ignoring letter case. Includes the caller's own private tags, written `~name` (no user number). Never includes other users' private tags |
+
+### `GET /{p}/tagmessages`
+
+Returns advisory messages about the caller's tags on paper `p` in `message_list`, plus `pid`. It is not part of this specification beyond answering `{"ok": true, "pid": p}`.
+
+## Changes to earlier features
+
+- **`GET /{p}/paper`:** the `paper` object gains `paper.tags`, an array in the same form and order as `GET /{p}/tags`. It is present only when the caller is a PC member or chair **and** the paper has at least one tag the caller may see. Otherwise, and always for anyone else (including the paper's authors), `paper.tags` is **omitted**.
+- **`GET /search` (F07):** a new search term, `#name`. It matches papers that carry the tag `name`, whatever its value, provided the caller may see the tag. `#~name` matches the caller's own private tag. Users who may not see tags never match a `#` term.
+
+## Who may use it
+
+- **PC members and chairs:**
+  - may read and change tags on every paper they may see;
+  - may use `/alltags`;
+  - may add and remove their own private tags only.
+- **Any other user:** may not read or change tags. `GET /{p}/tags` answers 200 with `ok: false`, `tags: []` and an empty `message_list`; `POST /{p}/tags` answers 200 with `ok: false` and one message without `field`.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| no or unknown token | 401, `ok: false` |
+| paper does not exist, or the caller may not see it | 404, `ok: false` |
+| caller is not a PC member or chair reads a paper's tags | 200, `ok: false`, `tags: []`, `message_list: []` |
+| caller is not a PC member or chair changes a paper's tags | 200, `ok: false`, no `field` |
+
+## Examples
+
+In each example, paper 1 was submitted by Eddie Kohler (no role).
+
+PC member Deborah Estrin (user 4) adds a tag, then reads the paper's tags:
+
+```
+POST /api/1/tags   form: add_tags=interesting        Authorization: Bearer <Deborah Estrin's token>   (pc)
+→ 200 {"ok": true, "tags": ["interesting#0"], ...}
+GET /api/1/tags        Authorization: Bearer <Deborah Estrin's token>
+→ 200 {"ok": true, "tags": ["interesting#0"], ...}
+```
+
+Deborah Estrin adds the private tag `~mine`. Another PC member does not see it; she does:
+
+```
+POST /api/1/tags   form: add_tags=~mine        Authorization: Bearer <Deborah Estrin's token>   (pc)
+GET /api/1/tags        Authorization: Bearer <George Varghese's token>   (pc)
+→ 200 {"ok": true, "tags": [], ...}
+GET /api/1/tags        Authorization: Bearer <Deborah Estrin's token>
+→ 200 {"ok": true, "tags": ["4~mine#0"], ...}
+```
+
+After Deborah Estrin adds `hot`, other PC members see it on the paper, but the author does not:
+
+```
+GET /api/1/paper        Authorization: Bearer <George Varghese's token>   (pc)
+→ 200 {"ok": true, "paper": {"tags": ["hot#0"], ...}}
+GET /api/1/paper        Authorization: Bearer <Eddie Kohler's token>   (author, no role)
+→ 200 {"ok": true, "paper": {...}}          (no "tags")
+GET /api/search?q=%23hot        Authorization: Bearer <George Varghese's token>
+→ 200 {"ok": true, "ids": [1]}
+```
+
+`alpha` and `beta` were added by two different PC members:
+
+```
+GET /api/alltags        Authorization: Bearer <Christophe Diot's token>   (pc)
+→ 200 {"ok": true, "tags": ["alpha", "beta"], ...}
+```

@@ -1,0 +1,167 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F07 · Search (cross-cutting)
+
+## Goal
+
+Users find papers by typing a search, as in a search box: a word from the title, an author's name, or "all". The answer is the list of matching paper numbers. Each user only ever finds papers they are allowed to see, and a program committee member cannot find papers by author name, because authors are hidden from them.
+
+## Interface
+
+### `GET /search`
+
+Runs a search and returns the matching paper numbers. Query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `q` | the search string (see below). Empty or missing means `all` |
+| `t` | optional scope: which papers the search covers (see below) |
+
+| Response field | Meaning |
+|---|---|
+| `ids` | array of the numbers of matching papers in the scope, in increasing order. Empty array if none match |
+
+**Search strings.** Matching ignores letter case.
+
+| Form | Matches papers where |
+|---|---|
+| `all` | every paper in the scope |
+| a plain word, e.g. `timers` | the word appears as a whole word in the title or abstract, or in an author's name if the caller may see the authors. Whole word only: `timers` does not match a title containing just `Timer` |
+| several plain words | every word matches |
+| `ti:WORD` | the word appears as a whole word in the title |
+| `au:TEXT` | the text appears in an author's name or email, **and the caller may see that paper's authors**. If the caller may not see the authors, the paper never matches |
+
+F08 adds `#tag`.
+
+**Scopes (`t`).**
+
+| `t` | Papers covered |
+|---|---|
+| `s` | submitted papers (not drafts) |
+| `a` | papers the caller is an author of, drafts included |
+| `viewable` | every paper the caller may see |
+
+When `t` is omitted, the scope depends on the caller:
+- **chair:** every paper, drafts included;
+- **PC member (not chair):** submitted papers (`s`);
+- **anyone else:** their own papers (`a`).
+
+A scope never includes papers the caller may not see. A PC member who is not a chair sees submitted papers, without authors. An author sees their own papers, with authors. A chair sees every paper, with authors.
+
+### `GET /searchactions`, `GET /searchaction`, `POST /searchaction`
+
+These list and run bulk actions on a search result. They are not part of this specification.
+
+## Changes to earlier features
+
+None. Later features add search terms: F08 adds `#tag`.
+
+## Who may use it
+
+Any signed-in user. The search only covers papers the caller may see (see Scopes).
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| no or unknown token | 401, `ok: false` |
+
+A search that matches nothing is not an error: the answer is 200, `ok: true`, `ids: []`.
+
+## Examples
+
+In each example, three papers exist:
+1. "Scalable timers" by Eddie Kohler, submitted;
+2. "Reliable multicast" by Van Jacobson, submitted;
+3. "Timer wheels draft" by Eddie Kohler, a draft.
+
+A chair searches by author. The chair sees authors, and the default scope includes drafts:
+
+```
+GET /api/search?q=au:kohler        Authorization: Bearer <Jane Chair's token>   (chair)
+→ 200 {"ok": true, "ids": [1, 3], ...}
+```
+
+A PC member runs the same search. Authors are hidden from PC members, so nothing matches:
+
+```
+GET /api/search?q=au:kohler        Authorization: Bearer <Deborah Estrin's token>   (pc)
+→ 200 {"ok": true, "ids": [], ...}
+```
+
+A PC member lists everything. The draft is not included:
+
+```
+GET /api/search?q=all        Authorization: Bearer <Deborah Estrin's token>   (pc)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+```
+
+An author with no role searches their own papers:
+
+```
+GET /api/search?q=all&t=a        Authorization: Bearer <Van Jacobson's token>   (no role)
+→ 200 {"ok": true, "ids": [2], ...}
+```

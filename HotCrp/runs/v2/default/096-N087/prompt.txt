@@ -1,0 +1,198 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N087 · Comment editing tools (local, M)
+
+## Goal
+
+Tools for handling many comments: saving several comments (on several papers) at once, testing an edit without saving, guarding an edit against a change made meanwhile, tagging comments, reading comments without content, and reading the comments of all papers matching a search.
+
+## Interface
+
+### Guarded edits: `if_unmodified_since` (`POST /{p}/comment`)
+
+Query parameter `if_unmodified_since`: a Unix timestamp, normally the comment's last-known `comment.modified_at` (time of its last change, Unix seconds). If the comment changed **after** that time, the edit is refused as an **edit conflict**:
+
+- HTTP **400**, `ok: false`, `valid: false`, `conflict: true`;
+- `change_list`: what the edit would have changed (e.g. `["text"]`);
+- `comment`: the comment as it **currently** is;
+- `message_list`: one entry with `field` `if_unmodified_since`.
+
+Nothing is saved. A timestamp equal to `modified_at` or later lets the edit through. `0` means "refuse if the comment already exists".
+
+### Dry runs: `dry_run` (`POST /{p}/comment`)
+
+Query parameter `dry_run`:
+
+| Value | Meaning |
+|---|---|
+| `1` | check and report, save nothing: `dry_run: true`, `valid` and `change_list` as for a real save, **no** `comment`, and for a new comment no `cid` |
+| `if_error` | save unless the comment has an error |
+| `if_warning` | save only if there are neither errors nor warnings |
+
+`dry_run` is **omitted** from an answer whose comment was saved.
+
+### Comment tags: `tags` (`POST /{p}/comment`)
+
+`tags` is sent as a form field (form body, like `text` and `visibility`): space-separated tags, optionally with values (`bar#3`). A JSON body also accepts it, as such a string or as an array (`["a", "b#2"]`). A tag without a value gets `0`.
+
+| Response field | Meaning |
+|---|---|
+| `comment.tags`, `comments[].tags` | the comment's tags as strings `"tag#value"`, sorted alphabetically: `tags=foo bar#3` gives `["bar#3", "foo#0"]` |
+
+`change_list` names `tags` when they change (new tagged comment: `["new", "text", "visibility", "tags"]`; order as in N081). With a form body `text` is required: a form edit without `text` is refused (400, field `text`).
+
+### Content-free reads: `content` (`GET /comments`, `GET /{p}/comment`)
+
+`content=false` leaves the content out of each comment: `text` (and `docs`) are **omitted**. Other fields (`visibility`, `author_email`, …) stay.
+
+### `GET /comments` with `q`
+
+`q` is a search (F07, N021) used instead of `p`: the answer lists the readable comments of **every matching paper**, paper by paper in increasing paper number, oldest first within a paper. `GET /comments?q=1 2` gives the comments of paper 1, then those of paper 2, whatever the order they were written in. Each entry carries `comments[].pid`.
+
+### `POST /comments`
+
+Saves several comments, possibly on different papers. Body: a **JSON array** of comment objects. Each object has:
+
+| Key | Meaning |
+|---|---|
+| `pid` | the paper (required) |
+| `cid` | an existing comment to edit; leave it out to create a comment |
+| `text`, `visibility`, … | as for `POST /{p}/comment` (F17 and the comment features) |
+| `if_unmodified_since` | this item's guard; overrides the batch-wide one |
+
+Query parameters: `dry_run` (`1`, `if_error`, `if_warning`) and `if_unmodified_since` (a batch-wide guard applied to every item that does not give its own).
+
+**Best effort.** Each item is checked and saved on its own, as `POST /{p}/comment` would. Refused items do not stop the others; the answer is HTTP 200, `ok: true`, even when items are refused.
+
+| Response field | Meaning |
+|---|---|
+| `status_list` | one entry per input item, same order |
+| `status_list[].valid` | `true` if the item was valid (and, without `dry_run=1`, saved) |
+| `status_list[].change_list` | what the item changes: `["new", "text", "visibility"]` for a new comment, `["text"]` for a text edit, `[]` for an item refused as empty or not allowed |
+| `status_list[].pid` | the item's paper |
+| `status_list[].cid` | the item's comment, when there is one (absent for a refused new item; not checked) |
+| `status_list[].conflict` | `true` for an item refused by its `if_unmodified_since` guard (then `valid: false`, `change_list` as it would have been). **Omitted** otherwise |
+| `comments` | one entry per input item, same order: the saved comment object (`comments[].pid`, `comments[].text`, `comments[].visibility`, …), or `null` for an item not saved. For a conflicting item the entry is the **current** comment, unchanged. **Omitted entirely** with `dry_run=1` |
+| `message_list[].landmark` | the index of the item a message is about, counted from 0 |
+
+- `dry_run=1`: nothing is saved; `status_list` is reported as for a real save, and the answer carries `dry_run: true`.
+- `dry_run=if_error` or `if_warning`: the valid items are saved as usual; the answer has no `dry_run` key.
+
+## Changes to earlier features
+
+- **Comments (F17):** `POST /comments` is specified above. `POST /{p}/comment` gains `if_unmodified_since`, `dry_run` and `tags`; comment objects gain `tags` and `modified_at`; `GET /comments` and `GET /{p}/comment` gain `content`; `GET /comments` with `q` orders comments paper by paper.
+- **Edit conflicts (N006):** unlike paper edits (HTTP 200), a refused comment edit answers **400**, with the current `comment` and one message (`if_unmodified_since`).
+
+## Who may use it
+
+- Whoever may write the comment (read it, for `content` and `q`), under F17 and the comment features.
+- In `POST /comments` each item is authorized on its own: a PC member who edits another person's comment gets that item refused (`valid: false`, `change_list: []`, `comments` entry `null`) while her new comment in the same batch is saved.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| edit with `if_unmodified_since` older than the comment's `modified_at` | 400 | false (`valid: false`, `conflict: true`) | `if_unmodified_since` |
+| form edit without `text` | 400 | false | `text` |
+| `POST /comments` item with empty `text` | 200 | true (item: `valid: false`) | `text` (with `landmark`) |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Eddie Kohler has submitted papers 1 and 2; reviewing is open; Deborah Estrin (pc), primary reviewer of both, has completed her reviews.
+
+A batch with an empty item:
+
+```
+POST /api/comments?dry_run=if_error   application/json
+     [{"pid": 1, "text": "Batch one."}, {"pid": 2, "text": "Batch two.", "visibility": "pc"}, {"pid": 1, "text": ""}]
+     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "status_list": [{"valid": true, "change_list": ["new", "text", "visibility"], "pid": 1, ...},
+        {"valid": true, "change_list": ["new", "text", "visibility"], "pid": 2, ...}, {"valid": false, "change_list": [], "pid": 1, ...}],
+       "comments": [{"pid": 1, "text": "Batch one.", "visibility": "rev", ...}, {"pid": 2, "text": "Batch two.", "visibility": "pc", ...}, null], ...}
+```
+
+A batch-wide stale guard; the second item has its own current guard (its comment's `modified_at`):
+
+```
+POST /api/comments?if_unmodified_since=1000   application/json
+     [{"pid": 1, "cid": <cid of "Old text.">, "text": "New text."},
+      {"pid": 2, "cid": <cid of "Other old.">, "text": "Other new.", "if_unmodified_since": <its modified_at>}]
+→ 200 {"ok": true, "status_list": [{"valid": false, "conflict": true, "change_list": ["text"], "pid": 1, ...},
+        {"valid": true, "change_list": ["text"], "pid": 2, ...}],
+       "comments": [{"text": "Old text.", ...}, {"text": "Other new.", ...}]}
+```
+
+One comment: a stale edit, then tags:
+
+```
+POST /api/1/comment?c=<cid>&if_unmodified_since=1000   JSON {"text": "Stale edit."}
+→ 400 {"ok": false, "valid": false, "conflict": true, "change_list": ["text"],
+       "comment": {"text": "Current text.", ...}, "message_list": [{"field": "if_unmodified_since", ...}]}
+
+POST /api/1/comment   form tags=foo bar#3, text=Tagged comment.
+→ 200 {"ok": true, "change_list": ["new", "text", "visibility", "tags"], "comment": {"tags": ["bar#3", "foo#0"], ...}, ...}
+```

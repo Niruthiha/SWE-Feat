@@ -1,0 +1,187 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F17 · Comments and discussion (local)
+
+## Goal
+
+Program committee members discuss a paper by leaving comments on it. Each comment has a text and a visibility that says who may read it. Chairs and PC members can comment on any submitted paper and read the PC's discussion, whether or not they have reviewed it. Authors take no part in this discussion: they cannot read the PC's comments and cannot comment themselves.
+
+## Interface
+
+**Comment object.** Operations below return comments as objects with these fields (other fields may be present):
+
+| Field | Meaning |
+|---|---|
+| `cid` | the comment's number, unique within the system |
+| `pid` | the paper the comment belongs to |
+| `text` | the comment text, exactly as saved |
+| `visibility` | who may read it (see **Visibility**) |
+| `author_email` | email of the user who wrote the comment |
+
+**Visibility.** One of:
+
+| Value | Readers |
+|---|---|
+| `rev` | (default) chairs and PC members |
+| `pc` | chairs and PC members |
+| `admin` | chairs, and the comment's writer |
+| `au` | meant to include the paper's authors; in the setup these specifications describe, authors still cannot read it (see **Who may use it**) |
+
+The comment's writer can always read their own comment.
+
+### `POST /{p}/comment`
+
+Adds a comment to paper `{p}`. Body: **JSON**.
+
+| Request field | Meaning |
+|---|---|
+| `text` | the comment text. A new comment with empty text is refused: 400, `ok: false`, no `field` |
+| `visibility` | one of the values above; default `rev` |
+
+Query parameter `c` selects the comment; it defaults to `new` (create). Giving an existing `cid` changes that comment instead.
+
+| Response field | Meaning |
+|---|---|
+| `cid` | the comment's number |
+| `comment.pid` | the paper number |
+| `comment.text` | the saved text |
+| `comment.visibility` | the saved visibility |
+| `comment.author_email` | the caller's email |
+
+### `GET /{p}/comment`
+
+Returns one comment of paper `{p}`, selected by query parameter `c` (a `cid`), in the field `comment` (the comment object, fields as above). If the comment does not exist or the caller may not read it, the answer is an error.
+
+### `GET /comments`
+
+Returns every comment the caller may read on one paper. Query parameter `p`: the paper number. (The parameter `q`, a search as in F07, may be used instead of `p` to cover all matching papers. Do not send both.)
+
+| Response field | Meaning |
+|---|---|
+| `comments` | array of comment objects; **always present**, empty when the caller may read none |
+| `comments[].text` | each comment's text |
+| `comments[].visibility` | each comment's visibility |
+| `comments[].author_email` | each comment's writer |
+
+**Order:** oldest comment first (the order in which they were created).
+
+### Other operations (mention only)
+
+- `DELETE /{p}/comment?c=<cid>` deletes a comment. Saving an existing comment with empty `text` also deletes it.
+- `POST /comments` takes a JSON array of comment objects, each carrying its own `pid`, and saves each one as `POST /{p}/comment` would.
+- `GET /mentioncompletion?p=<pid>` lists the people the caller may @-mention in a comment on that paper.
+
+## Who may use it
+
+- **Read:** chairs read every comment. A PC member reads the `rev` and `pc` comments on a paper even without having reviewed it, plus their own comments. A paper's authors who are not on the PC read **no** comments on it: `GET /comments` answers `ok: true` with an empty `comments` list.
+- **Write:** chairs and PC members may comment on a submitted paper. Authors may not, whatever the visibility they ask for.
+- A comment's writer and chairs may change or delete it.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| an author (not on the PC) posts a comment on their paper | 400, `ok: false`, one message with no `field` |
+| a new comment with empty `text` | 400, `ok: false`, no `field` |
+| a PC member conflicted with the paper adds a comment (after F06) | 400, `ok: false`, no `field` |
+
+## Examples
+
+A PC member comments (paper 1 was submitted by Eddie Kohler; the chair set `review_open` and `review_self_assign`):
+
+```
+POST /api/1/comment   {"text": "Interesting idea.", "visibility": "rev"}
+     Authorization: Bearer <Deborah Estrin's token (pc)>
+→ 200 {"ok": true, "comment": {"pid": 1, "text": "Interesting idea.", "visibility": "rev",
+       "author_email": "estrin@usc.edu", ...}, ...}
+```
+
+After Deborah Estrin posted "First note." and George Varghese "Second note.", the chair reads them:
+
+```
+GET /api/comments?p=1   Authorization: Bearer <chair's token>
+→ 200 {"ok": true, "comments": [
+        {"text": "First note.", "author_email": "estrin@usc.edu", ...},
+        {"text": "Second note.", "author_email": "varghese@ccrc.wustl.edu", ...}]}
+```
+
+With one `rev` comment "Reviewers only." by Deborah Estrin, a PC member who has not reviewed the paper reads it; the author reads nothing:
+
+```
+GET /api/comments?p=1   Authorization: Bearer <Christophe Diot's token (pc)>
+→ 200 {"ok": true, "comments": [{"text": "Reviewers only.", ...}]}
+
+GET /api/comments?p=1   Authorization: Bearer <Eddie Kohler's token (author)>
+→ 200 {"ok": true, "comments": []}
+```
+
+The author tries to comment:
+
+```
+POST /api/1/comment   {"text": "Please accept.", "visibility": "au"}
+     Authorization: Bearer <Eddie Kohler's token (author)>
+→ 400 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

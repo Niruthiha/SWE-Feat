@@ -1,0 +1,188 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N094 · Named searches (local, M)
+
+## Goal
+
+PC members run the same searches again and again. A search can be saved under a short name and then run with the keyword `ss:NAME`, alone or inside a larger search. Searches saved by a chair belong to the conference; PC members may also save their own. Every PC member sees and can run all of them.
+
+## Interface
+
+### `GET /namedsearch`
+
+Lists the named searches. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `searches` | array, one object per named search |
+| `searches[].name` | the search's name, e.g. `"hotones"` |
+| `searches[].q` | its search string (F07 search language), e.g. `"#hot"` |
+| `searches[].description` | its description, e.g. `"Hot papers"`. **Omitted** when empty |
+| `searches[].display` | `"highlight"` for a search saved with `highlight` (below). Not checked for other searches |
+| `searches[].editable` | `true` when the caller may change or delete the search. **Omitted** otherwise |
+
+**Order:** searches listed with `display: "highlight"` come first, then the others; within each part, by name, ignoring letter case (`Alpha`, `beta`, `Epsilon`), whoever saved them. The order of names that differ only in punctuation is not specified.
+
+### `POST /namedsearch`
+
+Creates, changes or deletes named searches. **Body: form fields** (a JSON body is ignored: `ok: true`, nothing saved). Each search to change is one numbered group of keys `named_search/<n>/<field>`, with `<n>` = 1, 2, …; the tests use `named_search/1/…`:
+
+| Request key | Meaning |
+|---|---|
+| `named_search/1/id` | `new` to create a search; otherwise the **name** of the existing search to change |
+| `named_search/1/name` | the name. Required for creating and for changing (send it even when it stays the same). A different name renames the search: `ss:` then works with the new name, and the old name is unknown |
+| `named_search/1/search` | the search string. Required for creating and for changing |
+| `named_search/1/description` | optional description |
+| `named_search/1/highlight` | `1`: the search is listed with `display: "highlight"` |
+| `named_search/1/delete` | `1`: delete the search named by `id` (no other key needed) |
+
+**Names:** a single word such as `hotones`, `mine`, `keep`, `second`; letters, digits, `_` and `-` are accepted (`a_b`, `a-b`, `Warm2`). A name must be unique among all named searches, **ignoring letter case** (`WARM` is refused when `warm` exists). An empty name, a name of digits only (`123`), or one containing spaces or other punctuation (e.g. `bad name!`) is refused.
+
+On success the answer is 200, `ok: true`, with `searches` listed exactly as `GET /namedsearch` lists them for the caller. A refused change saves nothing and answers **200** with `ok: false` and a message whose `field` names the offending key (see Errors).
+
+### Setting `named_search` (`GET /settings`, `POST /settings`)
+
+The conference's searches are also the setting `named_search`: a list of objects.
+
+| Component | Meaning |
+|---|---|
+| `id` | the search's identifier; `"new"` in `POST /settings` adds a search |
+| `name` (`settings.named_search[].name`) | the name |
+| `search` (`settings.named_search[].search`) | the search string |
+| `description` (`settings.named_search[].description`) | the description |
+| `display` (`settings.named_search[].display`) | `"default"` or `"highlight"` (a search saved with `POST /namedsearch` has one of these; another value sent in the setting, such as `"none"`, is stored and reported as sent) |
+
+A search added through the setting (`{"named_search": [{"id": "new", "name": "second", "search": "2"}]}`) is listed by `GET /namedsearch` and runs with `ss:`, like one saved by a chair with `POST /namedsearch`. Sending only a `"new"` entry keeps the existing entries. In the setting, each entry's `id` is its name. Searches saved by PC members (not chairs) are **not** part of the setting, until a chair changes one: it then becomes a conference search (in the setting, changeable only by chairs).
+
+### Keyword `ss:NAME`
+
+`ss:NAME` in `q` (checked with `GET /search`, `GET /papers` and `GET /graphdata`; other operations not specified) matches the papers that the named search's string matches, evaluated when the search runs. The name is matched ignoring letter case (`ss:WARM` runs `warm`). It combines with other keywords and operators like any keyword (`ss:warm -1`). After the search string is changed, `ss:` follows the new string.
+
+An unknown or deleted name matches nothing: `ids: []`, with a warning (`message_list[].status` 1). The answer stays 200, `ok: true`.
+
+## Changes to earlier features
+
+- **Search (F07, N021):** new keyword `ss:`.
+- **Settings (F01):** new setting `named_search` (above).
+
+## Who may use it
+
+- **PC members and chairs** may list, create and run named searches. A user without a PC role gets **403** from `GET /namedsearch` and `POST /namedsearch`.
+- A search saved by a **chair** is a conference search: listed for every PC member, changeable only by chairs.
+- A search saved by a **PC member** is listed for every PC member and runs for every PC member with `ss:`. Its creator and chairs may change or delete it; other members may not (200, `ok: false`, field `named_search/1/name`). Once a chair has changed it, only chairs may (see the setting above).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| user without a PC role calls `GET /namedsearch` or `POST /namedsearch` | 403 | false | none |
+| changing a search the caller may not change (a chair's search, another member's search) | 200 | false | `named_search/1/name` |
+| `new` with a name already used | 200 | false | `named_search/1/name` |
+| empty name, missing name on a change, or a name with spaces or punctuation | 200 | false | `named_search/1/name` |
+| `id` names a search that does not exist or was deleted | 200 | false | `named_search/1/name` |
+| empty or missing search string | 200 | false | `named_search/1/search` |
+| `ss:` with an unknown name | 200 | true (warning, status 1; `ids: []`) | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example Eddie Kohler has submitted papers 1, 2 and 3; papers 1 and 3 have the tag `hot`.
+
+The chair saves a search and runs it; a PC member saves her own, which another member lists and runs:
+
+```
+POST /api/namedsearch   FORM named_search/1/id=new&named_search/1/name=hotones&named_search/1/search=#hot
+                             &named_search/1/description=Hot papers                       (as Jane Chair, chair)
+→ 200 {"ok": true, "searches": [{"name": "hotones", "q": "#hot", "description": "Hot papers", "editable": true}]}
+GET /api/search?q=ss:hotones                                                              (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 3], ...}
+
+POST /api/namedsearch   FORM named_search/1/id=new&named_search/1/name=mine&named_search/1/search=2   (as Deborah Estrin, pc)
+GET /api/namedsearch                                                                      (as George Varghese, pc)
+→ 200 {"ok": true, "searches": [{"name": "hotones", "q": "#hot", "description": "Hot papers"}, {"name": "mine", "q": "2"}]}
+GET /api/search?q=ss:mine                                                                 (as George Varghese)
+→ 200 {"ok": true, "ids": [2], ...}
+```
+
+Refusals (after the chair saved `hotones`):
+
+```
+POST /api/namedsearch   FORM named_search/1/id=hotones&named_search/1/name=hotones&named_search/1/search=2   (as Deborah Estrin)
+→ 200 {"ok": false, "message_list": [{"field": "named_search/1/name", ...}]}
+POST /api/namedsearch   FORM named_search/1/id=new&named_search/1/name=hotones&named_search/1/search=3   (as Jane Chair)
+→ 200 {"ok": false, "message_list": [{"field": "named_search/1/name", ...}]}
+GET /api/namedsearch                                                                      (as Eddie Kohler, no PC role)
+→ 403 {"ok": false, ...}
+```
+
+Retargeting and deleting (the chair also saved `keep` with search `2`):
+
+```
+POST /api/namedsearch   FORM named_search/1/id=hotones&named_search/1/name=hotones&named_search/1/search=#hot or 2
+GET /api/search?q=ss:hotones                    → 200 {"ok": true, "ids": [1, 2, 3], ...}
+POST /api/namedsearch   FORM named_search/1/id=hotones&named_search/1/delete=1
+GET /api/namedsearch                            → 200 {"ok": true, "searches": [{"name": "keep", "q": "2", ...}]}
+```

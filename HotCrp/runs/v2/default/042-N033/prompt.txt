@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N033 · Bulk tagging (local, M)
+
+## Goal
+
+Tagging papers one at a time is slow when a PC meeting produces a list such as "1 discuss, 2 discuss and reject". A PC member or chair can send such a list in one request. Tags can also be set while editing a paper through `POST /paper`.
+
+## Interface
+
+### `POST /assigntags`
+
+Changes tags on several papers. Body: **form fields**.
+
+| Request field | Meaning |
+|---|---|
+| `tagassignment` | a stream of paper numbers and tags (syntax below) |
+
+**Stream syntax.** Items are separated by spaces or commas (or both):
+- an item made of digits is a **paper number**; it becomes the current paper;
+- every other item is a tag change for the current paper (until the next number):
+
+| Item | Effect on the current paper |
+|---|---|
+| `name` | adds `name` with value 0 (`discuss` → `discuss#0`) |
+| `name#V` | adds `name`, or sets its value, to V (`x#4`) |
+| `name#clear` | removes `name` |
+| `-name` | removes `name` |
+| `~name` | the caller's private tag (F08); reported as `4~priv#0` for user 4's `~priv` |
+
+Removing a tag the paper does not have does nothing. Tag items before the first paper number are ignored. Examples: `1 discuss 2 discuss reject`, `1 discuss#clear 2 x#4,y`, `1 -x 2 -x`.
+
+The same rules as for `POST /{p}/tags` apply to each change (F08 and later features): only PC members and chairs, only papers the caller can see, only tags the caller may change.
+
+**All or nothing.** If any item is refused, nothing is changed.
+
+| Response field | Meaning |
+|---|---|
+| `papers` | one entry per paper whose tags **changed**, in increasing paper number. Papers named in the stream but left unchanged are not listed. An empty stream gives `ok: true`, `papers: []` |
+| `papers[].pid` | the paper number |
+| `papers[].tags` | the paper's tags after the change, in the form and order of `GET /{p}/tags` (`["discuss#0", "reject#0"]`); `[]` when none remain |
+
+Entries may hold further display fields. Sending `search` or `q` with this request adds nothing to the answer.
+
+The changes are visible at once in `GET /{p}/tags`, `paper.tags` and `#name` searches.
+
+### `POST /paper` (F03) — tag fields
+
+When editing an existing paper (`p` = its number), the JSON body may also carry:
+
+| Request key | Meaning |
+|---|---|
+| `tags` | a list of tag **changes** (array, or a space-separated string). It does **not** replace the list: `name` / `name#V` adds the tag or sets its value, and tags not mentioned stay (`["t1"]` on a paper with `x` gives `t1` and `x`). `-name` removes `name`. The item `-all` removes every tag the caller may change, including the caller's own private tags (other users' private tags stay); items after it are then applied (`["-all", "n1"]` → only `n1`). An empty list changes nothing |
+| `add_tags` | tags to add (array or space-separated string; as F08's `add_tags`) |
+| `remove_tags` | tag names to remove (array or string) |
+| `reset_tags` | `true`: remove **all** tags the caller may change, including the caller's own private tags (other users' private tags stay), **before** applying the other tag keys. `false` has no effect |
+
+The tag keys may be combined; all their changes apply. The answer's `paper.tags` shows the result (F08 rules for `paper.tags`). When the paper's author (no PC role) sends tag keys, the tag change is **ignored** with a warning (`status` 1, field `tags`) and the rest of the edit proceeds (`ok: true`). A PC member who is not one of the paper's contacts gets `ok: false` with one message without `field`, and nothing changes.
+
+## Changes to earlier features
+
+- **Papers (F03):** `POST /paper` accepts `tags`, `add_tags`, `remove_tags` and `reset_tags`. Note that `tags` here lists changes, unlike F08's `tags` field of `POST /{p}/tags`, which replaces the list.
+- **Tags (F08):** tags can be changed on many papers in one request; `name#clear` and `-name` are new ways to remove a tag.
+- **Read-only tags (N031):** a PC member naming a read-only tag in `tagassignment` (for example `3 accept` with the default list) is refused.
+
+## Who may use it
+
+- **Chairs:** any paper, including drafts.
+- **PC members:** papers they can see (not drafts), and tags they may change.
+- **Users without a PC role:** refused.
+
+## Errors
+
+Every refusal of `POST /assigntags` is **200**, `ok: false`, one message without `field`, `papers` omitted, nothing changed:
+
+| Situation | Example stream |
+|---|---|
+| a paper number that does not exist | — |
+| a PC member names a draft (reported as not existing) | `1 pc1 4 pc4`, paper 4 a draft |
+| a PC member sets a read-only tag | `3 accept` |
+| the caller has no PC role (an author) | `1 auth` |
+| an invalid tag name | `bad!tag` |
+
+## Examples
+
+Papers 1–3 are submitted, paper 4 is a draft, all by Eddie Kohler.
+
+```
+POST /api/assigntags   form: tagassignment=1 discuss 2 discuss reject        (as Jane Chair)
+→ 200 {"ok": true, "papers": [{"pid": 1, "tags": ["discuss#0"], ...},
+                              {"pid": 2, "tags": ["discuss#0", "reject#0"], ...}]}
+GET /api/2/tags        (as Christophe Diot, pc)
+→ 200 {"ok": true, "tags": ["discuss#0", "reject#0"], ...}
+```
+
+Paper 2 has `x y`; paper 1 has no `x`:
+
+```
+POST /api/assigntags   form: tagassignment=1 -x 2 -x        (as Jane Chair)
+→ 200 {"ok": true, "papers": [{"pid": 2, "tags": ["y#0"], ...}]}
+POST /api/assigntags   form: tagassignment=1 ~priv        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "papers": [{"pid": 1, "tags": ["4~priv#0"], ...}]}
+POST /api/assigntags   form: tagassignment=1 auth        (as Eddie Kohler)
+→ 200 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Paper 1 has `old1 old2`:
+
+```
+POST /api/paper?p=1   {"reset_tags": true, "add_tags": ["new"]}        (as Jane Chair)
+→ 200 {"ok": true, "paper": {"tags": ["new#0"], ...}, ...}
+```

@@ -1,0 +1,184 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N051 · Custom review form (cross-cutting, L)
+
+## Goal
+
+Chairs configure the review form: add choice and checkbox fields, make fields required, remove fields. Reviews follow the configured form. A library of ready-made fields helps chairs start.
+
+## Interface
+
+### Setting `rf` (`GET /settings`, `POST /settings`)
+
+`rf` is the list of review fields. Each field object:
+
+| Component | Meaning |
+|---|---|
+| `id` | the field's id. The default fields are `s01` (Overall merit), `s02` (Reviewer expertise), `t01`, `t02`, `t03` (the three text fields). Ids of new fields are chosen by the system and are **not predictable** |
+| `name` | the field's name, e.g. `"Clarity"` |
+| `order` | position in the form (number). Fields are listed and shown by `order` |
+| `type` | `radio`, `dropdown`, `text`, `checkbox` or `checkboxes` |
+| `required` | `true`: the review is complete only when the field is set. A new field sent without it is not required (`false`) |
+| `values` | for `radio`, `dropdown`, `checkboxes`: the choices, a list of `{symbol, name, order}`, e.g. `{"symbol": "A", "name": "Clear"}`. Absent for `text` and `checkbox` |
+| `description`, `visibility`, `condition` | not specified here, except that a new field's `visibility` defaults to `re` (reviewers) |
+| `delete` | `true` with an `id`: removes that field, e.g. `{"id": "s02", "delete": true}` |
+
+**Posting:** an object **without** `id` adds a field; an object with `id` changes or deletes that field; fields not mentioned stay. Send `order` with new fields: `order: 6` places a field after the five default fields.
+
+**Reporting:** `settings.rf` lists the fields in form order, with `settings.rf[].name`, `settings.rf[].type`, `settings.rf[].required` and `settings.rf[].values[].symbol`. The defaults are:
+
+| `name` | `type` | `required` | `values[].symbol` | review key |
+|---|---|---|---|---|
+| Overall merit | radio | true | `[1, 2, 3, 4, 5]` | `OveMer` |
+| Reviewer expertise | radio | true | `[1, 2, 3, 4]` | `RevExp` |
+| Paper summary | text | false | (absent) | `PapSum` |
+| Comments for authors | text | false | (absent) | `ComAut` |
+| Comments for PC | text | false | (absent) | `ComPC` |
+
+Settings validation follows N001 (HTTP 200, `ok: false`, `valid: false`, nothing saved).
+
+### Review keys of fields
+
+Each field has a JSON key in review objects and in `POST /review` (and `POST /reviews`) bodies. The key is an abbreviation of the name: the first three letters of each word, each starting with a capital letter, leaving out small words such as "of", "the", "and", "for", "to" (`"Overall significance of the work"` → `OveSigWor`, `"Strengths and weaknesses"` → `StrWea`, `"Comments to the chair"` → `ComCha`). When two fields' names would give the same key, the keys are different but how is not specified. The full name is also accepted on input (`"Topics covered": ["B"]`).
+
+| Field name | Key | Reported, e.g. |
+|---|---|---|
+| Novelty | `Nov` | `review.Nov` |
+| Clarity | `Cla` | `review.Cla` |
+| Topics covered | `TopCov` | `reviews[].TopCov` |
+
+### Field values (`POST /review`, `GET /reviews`, `GET /{p}/review`)
+
+| `type` | Value sent and reported |
+|---|---|
+| `checkbox` | `true` or `false`, reported as sent; never set is `null`. For a **required** checkbox, `false` counts as missing: it is not stored (an error message, as for an invalid value) |
+| `radio`, `dropdown` | one choice's symbol, e.g. `"B"` (`OveMer` takes `3`); unset is `null` |
+| `checkboxes` | a list of symbols, e.g. `["A", "B"]`; never set is `null`; `[]` is reported as `[]` |
+| `text` | a string, as in F13 |
+
+- **Invalid value** (a symbol not among the choices, e.g. `"C"` when the choices are `A` and `B`): not stored; the field keeps its previous value (`null` on a new review). This is **not** a request failure: the answer is 200, `ok: true`, with an error message about the field (its `field` value is not specified). The other keys are saved.
+- **Required fields:** a review submitted with a required field unset stays `draft` (F13). An unchecked (`false`) required checkbox counts as unset.
+- **Removed fields:** their key disappears from review objects (absent, not `null`) and no longer counts for completeness. With Reviewer expertise removed, a submitted review with only `OveMer` is `complete`.
+
+### `GET /reviewfieldlibrary`
+
+Lists ready-made field templates and the available field types. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `samples` | 22 templates, each with `samples[].type` and, for most, `samples[].name` |
+| `types` | the field types; `types[].name` is `["radio", "dropdown", "text", "checkbox", "checkboxes"]` |
+
+`samples`, in order (`type` – `name`; "–" alone means no `name`):
+
+1 radio –; 2 text –; 3 dropdown – Field name; 4 checkbox –; 5 checkbox –; 6 checkboxes –; 7 radio – Overall merit; 8 radio – Overall merit; 9 radio – Overall merit; 10 radio – Reviewer confidence; 11 radio – Reviewer expertise; 12 radio – Confidence; 13 text – Paper summary; 14 text – Paper summary; 15 text – Comments for authors; 16 text – Comments for PC; 17 text – Questions for authors’ response; 18 radio – Novelty; 19 radio – Writing quality; 20 radio – Experimental methodology; 21 text – Strengths; 22 text – Weaknesses.
+
+Other fields (display text such as `legend`, `title`) are not specified.
+
+## Changes to earlier features
+
+- **Reviews (F13):** F13's five fields are now only the default `rf`; review objects, `POST /review` and completeness follow the configured fields. **Change to F13:** a value outside a field's choices (for example `OveMer: 9`) is not stored and is reported with an error message, with `ok: true`.
+- **Settings (F01, N001):** new setting `rf`.
+
+## Who may use it
+
+- **`rf`** and **`GET /reviewfieldlibrary`:** chairs only. A PC member gets 403.
+- **Field values:** whoever may write or read the review (F13).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown field type (`"type": "slider"`) | 200 | false, `valid: false` | `rf/N/type` |
+| a PC member reads `GET /reviewfieldlibrary` | 403 | false | none |
+| value outside a field's choices in `POST /review` | 200 | **true** | not specified |
+| no or unknown token | 401 | false | — |
+
+`N` is the field object's position in the posted `rf` list, counting from 1: `{"rf": [{"name": "Bad", "type": "slider"}]}` gives `rf/1/type`.
+
+## Examples
+
+Paper 1 is submitted; reviewing is open. The chair adds a required dropdown:
+
+```
+POST /api/settings   {"rf": [{"name": "Clarity", "type": "dropdown", "required": true, "order": 6,
+                      "values": [{"symbol": "A", "name": "Clear"}, {"symbol": "B", "name": "Muddy"}]}]}   (as Jane Chair, chair)
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"rf": [{"name": "Overall merit", "type": "radio", "required": true, ...}, ...,
+       {"name": "Clarity", "type": "dropdown", "required": true, "values": [{"symbol": "A", ...}, {"symbol": "B", ...}], ...}], ...}, ...}
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "Cla": "C", "submitted": true}        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "review": {"status": "draft", "OveMer": 3, "Cla": null, ...}, ...}
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "Cla": "B", "submitted": true}        (as Deborah Estrin)
+→ 200 {"ok": true, "review": {"status": "complete", "Cla": "B", ...}, ...}
+```
+
+Removing Reviewer expertise:
+
+```
+POST /api/settings   {"rf": [{"id": "s02", "delete": true}]}        (as Jane Chair)
+POST /api/review?p=1   JSON {"OveMer": 4, "submitted": true}        (as Deborah Estrin)
+→ 200 {"ok": true, "review": {"status": "complete", "OveMer": 4, ...}, ...}        (no RevExp)
+```

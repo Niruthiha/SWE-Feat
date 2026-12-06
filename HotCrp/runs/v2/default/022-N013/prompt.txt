@@ -1,0 +1,148 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N013 · PC early access to drafts and documents (cross-cutting, S)
+
+## Goal
+
+Some conferences let the program committee look at submissions before the deadline, to plan reviewing. Two chair settings allow this: one lets PC members see unfinished (draft) papers, the other lets them read the PDFs of completed submissions before the submission deadline. Neither setting reveals anything to users without a PC role, and neither reveals a draft's PDF.
+
+## Interface
+
+### `POST /settings` / `GET /settings`
+
+Two new settings (body **JSON**, as for other settings). `GET /settings` reports them as `settings.draft_submission_early_visibility` and `settings.document_early_visibility`.
+
+| Settings key | Values | Meaning |
+|---|---|---|
+| `draft_submission_early_visibility` | `true` / `false`, initially `false` | PC members can see draft (incomplete) papers |
+| `document_early_visibility` | `true` / `false`, initially `false` | PC members can read the documents of **submitted** papers before the submission deadline |
+
+**With `draft_submission_early_visibility` true**, for a PC member who is not an author or chair:
+
+- `GET /{p}/paper` on a draft answers 200 with the paper (`status: "draft"`). Authors stay hidden under the usual anonymity rules (on a blind paper `paper.authors` is omitted).
+- `GET /search`: the default scope for a PC member covers drafts as well as submitted papers, so `q=all` lists both.
+- `GET /papers` lists drafts too, each with its `status`.
+
+**With `document_early_visibility` true**, a PC member may read a submitted paper's documents before the submission deadline:
+
+- `GET /document?p=P&dt=0` answers the raw PDF (200, not JSON);
+- `GET /documentlist?p=P` lists the current document in `document_history`.
+
+**A draft's documents stay hidden from PC members even with both settings true:** `GET /document` answers 403 and `GET /documentlist` answers `document_history: []`. (With `draft_submission_early_visibility` false, the PC member may not see the draft at all, and the same request answers 404.)
+
+## Changes to earlier features
+
+- **Papers (F03):** "a PC member reads a draft → 403" now holds only while `draft_submission_early_visibility` is false. Users without a PC role still cannot open other people's drafts (404).
+- **Search (F07):** a PC member's default scope is "submitted papers" only while `draft_submission_early_visibility` is false; when it is true, it is submitted papers and drafts.
+- **Documents:** previously a PC member could read a submitted paper's PDF only after the submission deadline (403 before it, and an empty `document_history`). With `document_early_visibility` true, also before it.
+
+## Who may use it
+
+- The two settings: chairs, through `POST /settings`.
+- The extra access applies to PC members only. Authors and chairs keep their access; users with no role gain nothing.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| a PC member asks for a **draft's** PDF with both settings true | 403 | false | none |
+| a PC member reads a draft while `draft_submission_early_visibility` is false | 403 | false | none |
+| a user with no role, not an author or contact, reads someone else's draft (setting true or false) | 404 | false | none |
+| a PC member asks for a submitted paper's PDF before the deadline while `document_early_visibility` is false | 403 | false | none |
+
+## Examples
+
+In each example the chair has set `{"submission_open": true, "submission_done": "2030-01-01 00:00", "sf": [{"id": "submission", "required": "no"}]}`.
+
+Eddie Kohler saved paper 1 "A draft" as a draft, and Randy Katz submitted paper 2. The chair then sets `{"draft_submission_early_visibility": true}`:
+
+```
+GET /api/1/paper          (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"title": "A draft", "status": "draft", ...}, ...}     (no "authors")
+
+GET /api/search?q=all     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+
+GET /api/papers?q=all     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "papers": [{"pid": 1, "status": "draft", ...}, {"pid": 2, "status": "submitted", ...}], ...}
+
+GET /api/1/paper          (as Randy Katz, no roles)
+→ 404 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Eddie Kohler submitted paper 1 and attached a PDF. The chair sets `{"document_early_visibility": true}`; before the deadline:
+
+```
+GET /api/document?p=1&dt=0    (as Deborah Estrin, pc)
+→ 200   %PDF-1.4
+        1 0 obj<<>>endobj
+        trailer<<>>
+        %%EOF
+
+GET /api/documentlist?p=1     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "document_history": [
+        {"hash": "sha2-5a838678058f6de375e8635b5f2fea47a4e5f07cb1a882a44b10f39abc6f34ff", ...}], ...}
+```

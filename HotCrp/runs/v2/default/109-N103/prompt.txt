@@ -1,0 +1,176 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N103 · Mail template preview (local, M)
+
+## Goal
+
+Before mail goes out, PC members and chairs want to see what it will say. This feature lists the stored mail templates and expands a template, or any text, with its keywords (`%TITLE%`, `%NAME%`, …) filled in for a paper and a recipient. Nothing is sent.
+
+## Interface
+
+### `GET /mailtext`
+
+Query parameters. Give one of `template`, or literal `text` / `subject` / `body`:
+
+| Parameter | Meaning |
+|---|---|
+| `template` | a template name (below), or `all` to list every template |
+| `text`, `subject`, `body` | literal strings to expand instead of a template |
+| `p` | a paper number, for paper keywords |
+| `r` | a review of `p`; its effect is not specified |
+| `email` | the recipient's email. **Needed for paper keywords to expand** |
+| `given_name`, `family_name` | the recipient's names |
+| `affiliation` | accepted; `%AFFILIATION%` is left as written |
+| `reason` | fills `%REASON%` |
+| `width` | line width for wrapping `body` (e.g. `10`) |
+
+**`template=all`** answers `templates`, an array with these eight entries in this order, the same for chairs and PC members:
+
+| `templates[].name` | `templates[].recipients` | `templates[].t` |
+|---|---|---|
+| `authors` | `s` | omitted |
+| `pc` | `pc` | omitted |
+| `reviewers` | `rev` | omitted |
+| `newpcrev` | `newpcrev` | omitted |
+| `reviewremind` | `uncrev` | omitted |
+| `myreviewremind` | `uncmyextrev` | `req` |
+| `acceptnotify` | `dec:yes` | omitted |
+| `rejectnotify` | `dec:no` | omitted |
+
+Each entry also has `templates[].title`, `templates[].subject`, `templates[].body` and `templates[].recipient_description` (strings; their wording is not specified). `recipients` is the default recipient set; `t` the default search collection, present only when the template has one.
+
+**`template=NAME`** (one of the names above, or `requestreview`, which is not listed but works) answers that template expanded: `subject`, `body`, `recipients`, `recipient_description`, and `t` when the template has one. `requestreview` answers only `subject` and `body`. An unknown name (`nosuch`, also `accept`) → 404, field `template`.
+
+**Literal strings.** The answer has all three of `text`, `subject` and `body`, each expanded; one not sent comes back as `""`. `body` gets a final newline (`"Paper Beta paper\n"`); `text` and `subject` do not. `width` wraps `body` at that many characters, breaking only between words (`aaaa bbbb cccc dddd eeee ffff` with `width=10` → `"aaaa bbbb\ncccc dddd\neeee ffff\n"`); a word longer than `width` stays whole on its own line (`aaaaaaaaaaaaaaa bb cc`, `width=10` → `"aaaaaaaaaaaaaaa\nbb cc\n"`). It does not wrap `text` or `subject`. Without `width`, a 209-character line of short words came back unwrapped; wrapping without `width` is otherwise not specified.
+
+**Keywords:**
+
+| Keyword | Expands to |
+|---|---|
+| `%TITLE%` | the title of paper `p` |
+| `%NUMBER%` | the number of paper `p` |
+| `%TITLEHINT%` | the title of paper `p` in double quotes: `"Alpha paper"` |
+| `%CONFSHORTNAME%` | the conference's short name (`Testconf I`, F00); expands always, with or without `p` and `email` |
+| `%NAME%` | `given_name` and `family_name` joined by a space (only `given_name=Ann` → `Ann`); the `email` if no name is given |
+| `%FIRST%`, `%LAST%` | `given_name`, `family_name`; empty when not given |
+| `%EMAIL%` | `email` |
+| `%REASON%` | `reason` |
+
+- **Paper keywords** (`%TITLE%`, `%NUMBER%`, `%TITLEHINT%`) expand only when **both** `p` and `email` are given. Without `email`, or without `p`, they are left **as written** (`%TITLE% / %NUMBER%` comes back unchanged).
+- **Recipient keywords use only the request.** Names come only from `given_name` and `family_name`, never from the user's account, even when `email` belongs to a known user.
+- Left as written: `%AFFILIATION%`, `%REVIEWNUMBER%` and unknown keywords. `%REVIEWS%` is empty when a recipient (`email`) is given and left as written otherwise. `%AUTHORS%` is not specified.
+
+### Setting `mailbody_requestreview` (`POST /settings`, `GET /settings`)
+
+A string (JSON), set by chairs (a PC member gets 403): the body of the `requestreview` template. The stored value gets a final newline; `GET /settings` reports it as `settings.mailbody_requestreview`. Afterwards `template=requestreview` expands this text as its `body`.
+
+## Changes to earlier features
+
+- **Settings (N001):** new setting `mailbody_requestreview`.
+
+## Who may use it
+
+PC members and chairs. A user without a PC role gets 403. A PC member conflicted with paper `p` may still expand its paper keywords.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown `template` name | 404 | false | `template` |
+| no `template`, `text`, `subject` or `body` (none at all, or only `p`) | 400 | false | none |
+| `p` names no paper | 404 | false | none |
+| caller has no PC role | 403 | false | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Eddie Kohler submitted papers 1 (`Alpha paper`) and 2 (`Beta paper`); reviewing is open. Requests as Jane Chair unless noted.
+
+```
+GET /api/mailtext?text=%TITLE% / %NUMBER% / %TITLEHINT%&p=1&email=kohler@seas.harvard.edu
+→ 200 {"ok": true, "text": "Alpha paper / 1 / \"Alpha paper\"", "subject": "", "body": ""}
+
+GET /api/mailtext?text=%TITLE% / %NUMBER%&p=1
+→ 200 {"ok": true, "text": "%TITLE% / %NUMBER%", ...}
+
+GET /api/mailtext?text=Hi %NAME% (%FIRST%/%LAST%) <%EMAIL%> %REASON%&email=randy@cs.berkeley.edu&given_name=Ann&family_name=Lee&reason=Because.
+→ 200 {"ok": true, "text": "Hi Ann Lee (Ann/Lee) <randy@cs.berkeley.edu> Because.", ...}
+
+GET /api/mailtext?subject=[%CONFSHORTNAME%] #%NUMBER%&body=Paper %TITLE%&p=2&email=kohler@seas.harvard.edu
+→ 200 {"ok": true, "text": "", "subject": "[Testconf I] #2", "body": "Paper Beta paper\n"}
+```
+
+After `POST /api/settings {"mailbody_requestreview": "Dear %NAME%, please review #%NUMBER% %TITLE%. %REASON%"}`:
+
+```
+GET /api/mailtext?template=requestreview&p=1&email=randy@cs.berkeley.edu&given_name=Ann&family_name=Lee&reason=Thanks.        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "body": "Dear Ann Lee, please review #1 Alpha paper. Thanks.\n", ...}
+
+GET /api/mailtext?template=nosuch
+→ 404 {"ok": false, "message_list": [{"field": "template", ...}]}
+GET /api/mailtext?text=%TITLE%&p=1&email=kohler@seas.harvard.edu        (as Eddie Kohler, no PC role)
+→ 403 {"ok": false, ...}
+```

@@ -79,7 +79,11 @@ Classed as predictor errors, no change: N011-09 (one set-up entry left out; its 
 | batch11 | d9c367ea50e29ba1 (unchanged from v1) |
 | batch12 | 32d16b4fba98d109 (unchanged from v1) |
 | batch13 | a4c5d1da1a9a2aeb |
-| machinery | a45c90703f6b712d (adds `prompt_modular.txt`, `SPEC_VERSION`) |
+| machinery | a45c90703f6b712d (adds `prompt_modular.txt`, `SPEC_VERSION`); re-frozen as **d01d3a45c103fce4** on 2026-12-05 after adding the sign-in guard to `run_condition.sh` (the driver only; nothing the agent sees or the grader uses changed). Default v2 steps 0–46 ran under a45c9070, steps 47–110 and every later run under d01d3a45 |
+
+## Default condition on version 2 (2026-12-05/06)
+
+111 steps, $89.17, 2281 tool calls, 35 compactions (version 1: $85.13, 2043, 32). Steps 47–54 of a first attempt ended with an expired sign-in and were set aside (`runs/v2/default/set_aside_auth_expired/`) and rerun from the step-46 snapshot. Only three tests failed at any step, all reviewed as **agent** (`runs/v2/default/CAUSES.csv`): N058-02 and N058-05 (unset `PapSum` given as `""`, k=67–86; borderline, since only N058's example shows `null` for text before N078 states the rule) and N067-05 (a refused conflicted lead carries field `lead`, k=76–110). Final grading: 1 failing test (agent 1, spec 0, test 0), against 13 for version 1 (agent 2, spec 2, test 9). The version-1 spec- and test-caused failures did not recur: N093 ×9, N035-06 and F17-03 passed at every step, and N058-02's version-1 fault (a form without "Ready" saved as `complete` from k=69) did not appear; on version 2 N058-02 failed only on `PapSum`, a different, agent-caused fault. The version-1 agent failures N014-07 and N071-07 also passed.
 
 ## First affected feature
 

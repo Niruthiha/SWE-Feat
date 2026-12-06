@@ -1,0 +1,178 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N045 · More review assignment actions (cross-cutting, M)
+
+## Goal
+
+Beyond F11's `primary`, `secondary` and `clearreview`, chairs need finer control over review assignments: one generic `review` action that takes the review type, optional PC reviews and metareviews, removal of only one kind of review, and returning a submitted review to its writer for more work.
+
+## Interface
+
+### `POST /assign` (F11) — new actions
+
+Rows take `pid`, `action`, `email` (the reviewer) and, for `review`, `review_type`.
+
+| `action` | Effect |
+|---|---|
+| `review` | gives `email` a review of the type in `review_type` (table below). **Without `review_type`** it gives a PC member a PC review (type 2) and a user **without a PC role** an external review (type 1, F13); the answer is 200, `ok: true` in both cases. On a member who **already has a review** of the paper, it changes that review's type and keeps the reviewer (primary → secondary) |
+| `pcreview` | gives `email` an optional PC review (`rtype` 2) |
+| `clearprimaryreview` | removes `email`'s review of the paper **only if it is a primary review** |
+| `clearsecondaryreview` | the same for a secondary review |
+| `clearpcreview` | the same for an optional PC review |
+| `unsubmitreview` | returns `email`'s **complete** review of the paper to `draft` |
+
+| `review_type` | Review type (`rtype`, F13) |
+|---|---|
+| `primary` | 4 |
+| `secondary` | 3 |
+| `pc` | 2 |
+| `meta` | 5 (metareview) |
+| `external`, for a PC member | 2: a PC member gets an optional PC review, not an external one |
+
+Any other value (`bogus`, `none`, a number such as `4`) refuses the request.
+
+**Removal of the wrong kind** is not an error: `clearprimaryreview` on a secondary review answers `valid: true` and changes nothing (no row). A removed review disappears from `GET /reviews`; if the member is assigned again, the new review comes last among the paper's reviews that have never been complete. (`GET /reviews` lists, within a paper, first the reviews that have been complete at least once, in the order they first became complete (a review returned to `draft` by `unsubmitreview` keeps its place); then all other reviews (drafts never completed and unwritten `"empty"` ones together), in creation order.)
+
+**`unsubmitreview`** keeps the review's scores and type; its `status` becomes `"draft"`. Like any review that is not complete (F13), its writer again sees **only her own review** of the paper until she submits it. On a member without a review, or with a review that is not submitted, it answers `valid: true` and changes nothing (`assignment_count: 0`).
+
+**How rows are reported.** In `assignments` a review row is named by the **kind of review**, not by the action sent:
+
+| Result | `assignments[].action` |
+|---|---|
+| primary review given (also by F11's `primary`) | `primaryreview` |
+| secondary review | `secondaryreview` |
+| optional PC review (`pcreview`, `review` with `pc`, `external` or no type) | `pcreview` |
+| metareview | `metareview` |
+| review removed (any `clear…review`, also F11's `clearreview`) | `clearreview` |
+| `unsubmitreview` | **two rows**: one naming the review's kind (e.g. `primaryreview`), then `unsubmitreview`; `assignment_count` is **1** |
+
+Each row also has `pid` and `email` (`assignments[].pid`, `assignments[].email`) and the member's `name`. A row of `review` that changes a type, a row of `clearprimaryreview` and the first row of `unsubmitreview` also have a `round` column (`""`), and `assignment_header` then includes `round`; whether other rows that change or remove an existing review have it is not specified.
+
+### `GET /reviews` (F13)
+
+Each entry of `reviews` reports its review type as **`reviews[].rtype`** (integer, F13 table), together with `reviews[].reviewer_email` and `reviews[].status` (assigned, unwritten reviews are `"empty"`, F11).
+
+### `GET /assigners`
+
+Lists the new actions with their parameters. (It marks `review_type` as required, but `review` without it is accepted, as above.)
+
+## Changes to earlier features
+
+- **Reviews (F13):** `unsubmitreview` returns a complete review to an unfinished state (`draft`), so its writer stops seeing others' reviews. `reviews[].rtype` is now part of every `GET /reviews` entry. **Order correction to F13:** `GET /reviews` lists, within a paper, first the reviews that have been complete at least once, in the order they first became complete (a review returned to `draft` by `unsubmitreview` keeps its place); then all other reviews (drafts never completed and unwritten `"empty"` ones together), in creation order. F13's plain creation order holds only when reviews were completed in creation order.
+- **Assignments (F11, N029):** review rows are reported by kind as above. `assignment_count` normally equals the number of rows; for `unsubmitreview` it counts one assignment for two rows.
+
+## Who may use it
+
+Only chairs may use these actions. A PC member's `unsubmitreview` (or other review action) answers 403.
+
+## Errors
+
+All refusals change nothing.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown `review_type` (`bogus`, `none`, `4`) | 403 | false, `valid: false` | none (no `field`) |
+| `review` with `review_type: pc` for a user without a PC role | 403 | false, `valid: false` | none |
+| PC member (not chair) uses a review action, including `unsubmitreview` | 403 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1–3 are submitted.
+
+```
+POST /api/assign   [{"pid": 1, "action": "review", "email": "estrin@usc.edu", "review_type": "primary"},
+                    {"pid": 1, "action": "review", "email": "varghese@ccrc.wustl.edu", "review_type": "secondary"},
+                    {"pid": 1, "action": "review", "email": "christophe.diot@sophia.inria.fr", "review_type": "pc"},
+                    {"pid": 1, "action": "review", "email": "jon@cs.ucl.ac.uk", "review_type": "meta"}]        (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, "assignments": [
+        {"pid": 1, "action": "primaryreview", "email": "estrin@usc.edu", ...},
+        {"pid": 1, "action": "secondaryreview", ...}, {"pid": 1, "action": "pcreview", ...}, {"pid": 1, "action": "metareview", ...}], ...}
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", ...},
+        {"rtype": 3, ...}, {"rtype": 2, ...}, {"reviewer_email": "jon@cs.ucl.ac.uk", "rtype": 5, ...}]}
+```
+
+Removal by kind: Estrin and Varghese have secondary reviews of paper 1.
+
+```
+POST /api/assign   [{"pid": 1, "action": "clearprimaryreview", "email": "estrin@usc.edu"},
+                    {"pid": 1, "action": "clearsecondaryreview", "email": "varghese@ccrc.wustl.edu"}]        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 1, "action": "clearreview", "email": "varghese@ccrc.wustl.edu", ...}], ...}
+```
+
+Unsubmitting: Estrin and Varghese both submitted primary reviews of paper 1 (`review_open: true`).
+
+```
+POST /api/assign   [{"pid": 1, "action": "unsubmitreview", "email": "estrin@usc.edu"}]        (as Jane Chair)
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "draft", ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "rtype": 4, "status": "complete", ...}]}
+GET /api/reviews?p=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "draft", ...}]}
+POST /api/assign   [{"pid": 1, "action": "review", "email": "estrin@usc.edu", "review_type": "bogus"}]        (as Jane Chair)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```

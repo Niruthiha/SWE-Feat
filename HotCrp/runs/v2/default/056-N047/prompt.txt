@@ -1,0 +1,192 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N047 · Automatic review assignment (local, L)
+
+## Goal
+
+Chairs let the system compute review assignments ("give every paper two reviewers"), respecting conflicts, preferences (N041), a maximum load and members to keep apart. The computation runs as a **background job**: the request starts it; the caller follows it until it is done.
+
+## Interface
+
+### `GET /autoassigners`
+
+Lists the methods: `autoassigners`, an array of `{name, description, parameters}` (`parameters`: `{name, type, required, ...}`), including `review`, `review_ensure`, `review_per_pc` and N048's.
+
+### `POST /autoassign`
+
+Starts an automatic assignment. Body: **form fields**.
+
+| Field | Meaning |
+|---|---|
+| `autoassigner` | the method (table below) |
+| `q` | the search selecting the papers (F07), e.g. `1-3` |
+| `count` | a whole number ≥ 1; for the review methods, the number of reviews (see table). **Missing → 1** |
+| `u` | the PC members who may be assigned: a **JSON array** in one field, of emails (or user numbers): `["estrin@usc.edu", "varghese@ccrc.wustl.edu"]`. **Default: the whole PC, chairs included** |
+| `disjoint` | a JSON array of strings; each string is a comma-separated list of members who must **never be assigned the same paper**: `["estrin@usc.edu,varghese@ccrc.wustl.edu"]` |
+| `param` | method settings: a JSON array of `NAME=VALUE` strings (`["max_load=1"]`), or one `NAME=VALUE` string. Settings sent as top-level fields (`rtype=pc`) are **ignored** |
+| `dry_run` | `1`: compute and report, but change nothing |
+
+| `autoassigner` | Assigns |
+|---|---|
+| `review` | `count` **new** reviews to every paper of `q` |
+| `review_ensure` | to each paper of `q`, enough new reviews that it has **at least `count`**, counting only existing reviews **of the type being assigned (`rtype`) by members of `u`** (an optional PC review, when primary reviews are assigned, does not count; nor does a review by a member outside `u`) |
+| `review_per_pc` | `count` new reviews (papers of `q`) to **every member of `u`**, or as many as the papers allow (2 papers, `count=3`: each member gets 2) |
+
+**`param` settings** of the review methods:
+
+| Setting | Meaning |
+|---|---|
+| `rtype` | type of the new reviews: `primary` (**default**, `rtype` 4), `secondary` (3), `pc` (2), `meta` (5), as N045's `review_type`. `param=["rtype=secondary"]` gives secondary reviews |
+| `max_load` | no member ends the run with more than this many reviews **in total**, counting the reviews they already have (any type, any paper). A member who already has `max_load` gets none |
+
+**Rules every result meets:**
+- each new review goes to a member of `u`, never to a member conflicted with the paper, and never to a member who already has a review of that paper (of any type); a paper never gets the same member twice;
+- `disjoint` and `max_load` are respected;
+- within these rules, the run assigns **as many of the requested reviews as possible**; when `count` can be met, it is met exactly;
+- next, the new reviews are **spread evenly**: as far as the rules above allow, the numbers of new reviews the members of `u` get in this run differ by at most one (7 papers × 2 reviews over 3 members: 5, 5, 4). Only this run's reviews count. Completeness comes first (Estrin conflicted with papers 1–3 of 4: Varghese gets three, Estrin one); the even spread comes before preferences (a member who gave every paper 100 still gets only their share);
+- preferences: if the new reviews can be given, within the rules and the even spread, so that each goes to a member for whom that paper carries their **highest preference** among the papers of `q` (ties included), the run gives them that way (example below).
+
+Otherwise **which members get which papers is not specified**; it may differ between runs of the same request, even when one choice has a higher total preference. Which papers stay incomplete is not specified either.
+
+The new reviews are ordinary assigned reviews (F11): `GET /reviews` shows them as `"empty"` with `reviews[].rtype` 4 (or the `rtype` asked), and `re:` searches (N025) find them.
+
+**Answer.** The request never waits for the result: it answers **202** with
+
+| Field | Meaning |
+|---|---|
+| `job` | the job id (a string) |
+| `job_url` | address of `GET /job` for this job |
+
+Errors found before the job starts answer at once (see Errors), most of them with `status: "failed"`.
+
+### `GET /job`
+
+Reports a job. **No sign-in needed**: the job id grants access.
+
+| Parameter | Meaning |
+|---|---|
+| `job` | the job id |
+| `output` | `string`: include the result CSV as `output` |
+
+| Response field | Meaning |
+|---|---|
+| `status` | `"run"` while the job is running (HTTP 202), **`"done"`** when it has finished (HTTP 200) |
+| `progress` | text (content not specified) |
+| `valid`, `assigned` | `true` when done and valid |
+| `exit_status` | `0` on success |
+| `assignment_pids` | papers that received changes, increasing. **Omitted** when nothing changed |
+| `assignment_actions` | the distinct kinds of action, as in N046 `format=summary` |
+| `incomplete_pids` | papers that did not get all `count` reviews (increasing). **Omitted** when every paper got them |
+| `dry_run` | `true` for a dry run (nothing was changed) |
+| `output_mimetype`, `output_size` | `"text/csv"` and the length of the CSV in bytes |
+| `output` | **only with `output=string`**: CSV with header `pid,action,email,name,round`, one line per new review: `1,primaryreview,estrin@usc.edu,Deborah Estrin,` (empty `round`, so a trailing comma). When no member of `u` is conflicted with a paper of `q`, lines are ordered by paper, then by the members' order in `u` (`GET /pc` order, F02, when `u` is not given); otherwise their order is not specified |
+
+Callers poll `GET /job` until `status` is `"done"` (for a few papers, well under a second).
+
+## Changes to earlier features
+
+- **Assignments (F11):** reviews can now be assigned automatically.
+- **SHARED.md:** `GET /job` needs no token; `POST /autoassign` answers 202.
+
+## Who may use it
+
+Chairs only. A PC member's `POST /autoassign` answers 403; `GET /autoassigners` is 403 for PC members and authors. `GET /job`: anyone with the job id.
+
+## Errors
+
+| Situation | HTTP | `ok` | `status` | `field` in `message_list` |
+|---|---|---|---|---|
+| `count` 0 or negative | 400 | false | `"failed"` | `count` |
+| `count` not a number (`abc`) | 400 | false | absent | `count` |
+| bad method setting (`param=method=bogus`) | 400 | false | `"failed"` | `method` |
+| unknown review type (`param=rtype=bogus`) | 400 | false | `"failed"` | `rtype` |
+| unknown `autoassigner` | 404 | false | absent | `autoassigner` |
+| caller is a PC member (not chair) | 403 | false | absent | none (no `field`) |
+
+Nothing is started or changed.
+
+## Examples
+
+Papers 1–3 are submitted; all requests as Jane Chair (chair).
+
+```
+POST /api/autoassign   form: autoassigner=review&q=1-3&count=2&u=["estrin@usc.edu", "varghese@ccrc.wustl.edu"]
+→ 202 {"ok": true, "job": "...", "job_url": "..."}
+GET /api/job?job=...&output=string        (after polling until done)
+→ 200 {"ok": true, "status": "done", "valid": true, "exit_status": 0, "assignment_pids": [1, 2, 3],
+       "output": "pid,action,email,name,round\n1,primaryreview,estrin@usc.edu,Deborah Estrin,\n1,primaryreview,varghese@ccrc.wustl.edu,George Varghese,\n2,primaryreview,estrin@usc.edu,Deborah Estrin,\n...", ...}
+```
+
+Preferences decide: Estrin, Varghese and Diot gave 20 to papers 1, 2 and 3 respectively (nothing elsewhere); each paper goes to the member who gave it 20.
+
+```
+POST /api/autoassign   form: autoassigner=review&q=1-3&count=1&u=["estrin@usc.edu", "varghese@ccrc.wustl.edu", "christophe.diot@sophia.inria.fr"]
+GET /api/job?job=...&output=string
+→ 200 {"ok": true, "status": "done", "assignment_pids": [1, 2, 3],
+       "output": "pid,action,email,name,round\n1,primaryreview,estrin@usc.edu,Deborah Estrin,\n2,primaryreview,varghese@ccrc.wustl.edu,George Varghese,\n3,primaryreview,christophe.diot@sophia.inria.fr,Christophe Diot,\n", ...}
+```
+
+`review_ensure` with `count=1` and the same three members, when paper 1 already has Estrin's primary review: the job reports `assignment_pids: [2, 3]`. A PC member's `POST /autoassign` → 403 `{"ok": false, ...}`.

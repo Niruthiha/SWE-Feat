@@ -1,0 +1,172 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N017 · Word and count limits (local, S)
+
+## Goal
+
+Conferences limit how much authors write and how many choices they tick: a summary of at most so many words, at most two keywords, at least one keyword. The chair puts limits on submission fields; the system marks text that runs over a soft limit, cuts text at a hard limit, and refuses selections outside the allowed count.
+
+## Interface
+
+**Submission fields are named by their name.** A custom submission field (an `sf` entry with a numeric `id`) appears in paper objects under its **name**, exactly as written (`"Summary"`), is set on `POST /paper` by sending that name as a key, and messages about it carry that name as `field`.
+
+### `POST /settings`
+
+New properties of `sf` entries:
+
+| Property | Applies to | Meaning |
+|---|---|---|
+| `wordlimit` | `text`, `mtext`, and the abstract (`{"id": "abstract", "wordlimit": 3}`) | soft word limit (integer) |
+| `hard_wordlimit` | the same | hard word limit (integer) |
+| `max` | `checkboxes` (also `topics`, see N018) | most choices allowed |
+| `min` | the same | fewest choices required to submit. A `checkboxes` field with `min` 1 or more is reported by `GET /settings` with `required: "submit"` |
+
+Words are runs of non-space characters separated by white space (spaces, tabs, newlines; punctuation does not split words: `"one,two three."` is two words). Text with exactly the limit's number of words is not over it.
+
+**Cutting** text at N words keeps the first N words, each followed by the white space that originally followed it: `"one  two\tthree\nfour five six seven"` cut at 5 is `"one  two\tthree\nfour five "`.
+
+### `POST /paper`
+
+**Soft limit.** Text over `wordlimit` words is saved **in full**, `ok: true`, with an information message (status below 1) on the field. The paper object gets `paper.overlong`, an object mapping each such field's name to `true`, e.g. `{"Summary": true}`. In the `POST /paper` answer the field's full text is shown and `paper.truncated` is absent.
+
+**Hard limit, edit of a draft.** On a paper that is and stays a draft, text over `hard_wordlimit` words is **saved cut at the limit** (`"one two three four five "` for a limit of 5). `ok: true`, with an information message on the field; the answer's paper object has `paper.truncated` with `{"<Field>": "hard"}`, e.g. `{"Motivation": "hard"}`, and the field's name is in `change_list`. `GET /{p}/paper` then also shows `truncated` `"hard"`.
+
+**Hard limit, submitted paper or edit that submits.** If the paper is submitted, or the same request submits it (`"submitted": true`), the over-limit field is **not saved**: `ok: true`, a status-2 message on the field, and the field keeps its old value (here: unset, so `paper.Motivation` is absent). A draft stays a draft. Other keys of the request are still saved (`{"title": "Changed", "Motivation": <6 words>, "submitted": true}` gives `change_list: ["title"]`); with only the field sent, `change_list: []`.
+
+**Checkbox `max`.** More choices than `max` are not saved: `ok: true`, a status-2 message, `change_list: []`; the field keeps its previous value (`[]` for a new paper). A selection within `max` is saved.
+
+**Checkbox `min`.** A paper that is submitted with fewer than `min` choices is saved as a draft, with a status-2 message (as for any field `required: "submit"`). With enough choices it is submitted normally.
+
+### `GET /{p}/paper`
+
+| Parameter | Meaning |
+|---|---|
+| `word_limit` | `soft` (default) or `hard` |
+
+- Default (`soft`): every text over its soft limit (custom fields and `paper.abstract`) is returned **cut at the soft limit**, in the same way as hard cutting, and `paper.truncated` maps each cut field to `"soft"`, e.g. `{"Summary": "soft"}` or `{"abstract": "soft"}`. `paper.overlong` is still reported (`{"abstract": true}` for the abstract).
+- `word_limit=hard`: soft-limited text is returned in full and `paper.truncated` is omitted.
+
+`paper.truncated` and `paper.overlong` are omitted when they would be empty. Text and multi-line text fields (`paper.Summary`, `paper.Motivation`) are strings; a checkboxes field (`paper.Keywords`) is an array of choice names, `[]` when none.
+
+## Changes to earlier features
+
+- **Papers (F03):** the catalogue's idea that a change over a hard limit is refused does not hold: an edit of a draft is saved cut at the limit; only on a submitted paper (or an edit that submits) is the over-limit field refused. The `paper` object in the `POST /paper` answer shows soft-limited text in full, whereas `GET /{p}/paper` cuts it by default.
+- **Custom fields:** an unset text field is absent from the paper object.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| setting limits (`POST /settings`) | chairs |
+| `POST /paper`, `GET /{p}/paper` | as in F03 |
+
+## Errors
+
+| Situation | HTTP | `ok` | Result |
+|---|---|---|---|
+| text over a soft limit | 200 | `true` | saved in full; `paper.overlong` |
+| text over a hard limit, edit of a draft | 200 | `true` | saved cut; `paper.truncated` `"hard"` |
+| text over a hard limit on a submitted paper, or in an edit that submits | 200 | `true` | field not saved (other keys are); status-2 message on the field; a draft stays `"draft"` |
+| more checkbox choices than `max` | 200 | `true`, `change_list: []` | not saved; status-2 message |
+| submitting with fewer choices than `min` | 200 | `true` | saved as draft; status-2 message |
+
+## Examples
+
+In each example the chair has set `{"submission_open": true, "submission_done": "2030-01-01 00:00", "sf": [{"id": "submission", "required": "no"}]}`, then `{"sf": [{"id": 1, "name": "Summary", "type": "mtext", "wordlimit": 5}, {"id": 2, "name": "Motivation", "type": "mtext", "hard_wordlimit": 5}, {"id": 3, "name": "Keywords", "type": "checkboxes", "values": [{"name": "a"}, {"name": "b"}, {"name": "c"}], "max": 2}]}`.
+
+Soft limit: saved in full, cut when read, full again with `word_limit=hard` (paper 1 is Eddie Kohler's submitted paper):
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)     {"Summary": "one two three four five six"}
+→ 200 {"ok": true, "change_list": ["Summary"],
+       "paper": {"Summary": "one two three four five six", "overlong": {"Summary": true}, ...}, ...}
+GET /api/1/paper         (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"Summary": "one two three four five ", "overlong": {"Summary": true},
+       "truncated": {"Summary": "soft"}, ...}}
+GET /api/1/paper?word_limit=hard      (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"Summary": "one two three four five six", ...}}     (no "truncated")
+```
+
+Hard limit on Eddie Kohler's draft paper 1: an edit is cut; an edit that submits is not saved:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)     {"Motivation": "one two three four five six"}
+→ 200 {"ok": true, "change_list": ["Motivation"],
+       "paper": {"Motivation": "one two three four five ", "truncated": {"Motivation": "hard"}, ...}, ...}
+
+POST /api/paper?p=1      (as Eddie Kohler; a fresh draft without Motivation)
+     {"Motivation": "one two three four five six", "submitted": true}
+→ 200 {"ok": true, "change_list": [], "paper": {"status": "draft", ...}, ...}     (no "Motivation")
+```
+
+With `"min": 1` on Keywords, a new paper with one choice is submitted:
+
+```
+POST /api/paper?p=new    (as Eddie Kohler, no roles)
+     {"title": "With a keyword", "abstract": "An abstract.",
+      "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": true, "Keywords": ["a"]}
+→ 200 {"ok": true, "paper": {"status": "submitted", "Keywords": ["a"], ...}, ...}
+```

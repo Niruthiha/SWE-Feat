@@ -1,0 +1,182 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N003 · Withdraw and revive submissions (cross-cutting, M)
+
+## Goal
+
+Authors sometimes need to pull a paper out of the conference, for example after finding a serious error. With this feature an author can withdraw their paper, optionally giving a reason, and can later revive it. A withdrawn paper stays in the system and its authors and the chairs can still see it, but it leaves the program committee's view: PC members can no longer open it, find it, or start reviewing it.
+
+## Interface
+
+### `POST /paper`
+
+Two new keys in the JSON paper object.
+
+| Request key | Meaning |
+|---|---|
+| `withdrawn` | `true`: withdraw the paper. `false`: revive a withdrawn paper |
+| `withdraw_reason` | optional text explaining the withdrawal, sent together with `withdrawn: true` |
+
+**Withdrawing** gives the paper status `"withdrawn"`; `withdraw_reason` may be left out. **Reviving** returns the paper to the status it had when it was withdrawn (`"submitted"`, or `"draft"` for a withdrawn draft) and removes the reason.
+
+| Response field | Meaning |
+|---|---|
+| `change_list` | array naming the paper fields the request changed. Withdrawing or reviving is reported as `"status"` (so a revive answers `change_list: ["status"]`) |
+| `paper` | the saved paper, as `GET /{p}/paper` returns it |
+
+While a paper is withdrawn, any edit that does not revive it is refused (see Errors). An edit that sends `withdrawn: false` together with other fields revives the paper and applies them (e.g. `change_list: ["title", "status"]`).
+
+**Deadlines.** Withdrawing is accepted even after `submission_done` has passed. Reviving after `submission_done` has passed (no grace period) is refused: HTTP 200, `ok: false`, `field` `status:withdrawn`.
+
+### `GET /{p}/paper`, `GET /papers`
+
+The paper object gains:
+
+| Response field | Meaning |
+|---|---|
+| `paper.status` | now one of `"draft"`, `"submitted"`, `"withdrawn"` |
+| `paper.withdrawn` | `true` when the paper is withdrawn. **Omitted** otherwise |
+| `paper.withdraw_reason` | the reason given, when the paper is withdrawn and a reason was given. **Omitted** otherwise |
+| `paper.submitted` | **omitted** while the paper is withdrawn |
+
+A withdrawn paper may also carry the time of withdrawal; it is not checked.
+
+`GET /papers` lists withdrawn papers (to callers who may see them) with `papers[].status` `"withdrawn"`, in increasing `pid` order like other papers.
+
+### `GET /search`
+
+New search keyword:
+
+| Keyword | Matches |
+|---|---|
+| `status:withdrawn` | withdrawn papers, among those in the caller's scope |
+
+## Changes to earlier features
+
+- **Papers (F03):** status gains the value `"withdrawn"`. Authors and contacts of a paper can withdraw and revive it through `POST /paper`.
+- **Paper visibility (F03), `GET /{p}/paper`:** a PC member who is not a chair, author or contact of the paper, and has no review of it, may **not** open a withdrawn paper: 403. A PC member who already has a review of the paper (even a draft) can still open it. Its authors, contacts and chairs still see it with all fields.
+- **Search (F07), `GET /search` and lists:** withdrawn papers leave the PC's view:
+  - for a PC member (not chair), withdrawn papers are never in the results, whatever the search: `q=all` and `q=status:withdrawn` both leave them out. The scope `s` ("submitted") never includes withdrawn papers;
+  - for a chair, the default scope still contains withdrawn papers, so `q=all` and `q=status:withdrawn` find them;
+  - authors still find their own withdrawn papers, with `t=a` and in their default scope.
+- **Reviews (F13), `POST /review`:** a PC member who has **no** review of a withdrawn paper cannot start one, even with `review_open` and `review_self_assign` on: 403, no `field`. A PC member who **already** had a review of the paper (for example a draft saved before the withdrawal) can still save and submit it after the withdrawal; for example `review.status` becomes `"complete"`.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `POST /paper` with `withdrawn` | the paper's authors and contacts; chairs |
+| reading a withdrawn paper | its authors and contacts; chairs; PC members who have a review of it |
+| `status:withdrawn` search | any signed-in user, within the caller's scope (PC members who are not chairs get no withdrawn papers) |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| an author edits a withdrawn paper (anything other than reviving it) | 200 | `false` | `status:withdrawn` |
+| an author revives a withdrawn paper after `submission_done` (no grace left) | 200 | `false` | `status:withdrawn` |
+| a PC member (not chair, author or contact, without a review of it) opens a withdrawn paper | 403 | `false` | none |
+| a PC member with no review of a withdrawn paper writes a review | 403 | `false` | none |
+| no or unknown token | 401 | `false` | none |
+
+## Examples
+
+In each example the chair has opened submissions (`submission_open: true`, `submission_done` in 2030, document optional), and Eddie Kohler has submitted paper 1. Where a paper 2 exists, Randy Katz has submitted it.
+
+Eddie Kohler withdraws paper 1 and reads it back:
+
+```
+POST /api/paper?p=1     (as Eddie Kohler, no roles)
+     {"withdrawn": true, "withdraw_reason": "Found a bug"}
+
+GET /api/1/paper        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "paper": {"status": "withdrawn", "withdrawn": true,
+       "withdraw_reason": "Found a bug", ...}, ...}           (no "submitted")
+```
+
+After the withdrawal, a PC member can neither open nor find it, while the chair still lists it:
+
+```
+GET /api/1/paper        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+
+GET /api/search?q=all   (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [2], ...}
+
+GET /api/papers?q=all   (as Jane Chair, chair)
+→ 200 {"ok": true, "papers": [{"pid": 1, "status": "withdrawn", ...}, {"pid": 2, "status": "submitted", ...}], ...}
+```
+
+Editing while withdrawn is refused; reviving works:
+
+```
+POST /api/paper?p=1     (as Eddie Kohler, no roles)     {"title": "Edited while withdrawn"}
+→ 200 {"ok": false, "message_list": [{"field": "status:withdrawn", "message": "..."}]}
+
+POST /api/paper?p=1     (as Eddie Kohler, no roles)     {"withdrawn": false}
+→ 200 {"ok": true, "change_list": ["status"], "paper": {"status": "submitted", ...}, ...}
+       (no "withdrawn", no "withdraw_reason")
+```
