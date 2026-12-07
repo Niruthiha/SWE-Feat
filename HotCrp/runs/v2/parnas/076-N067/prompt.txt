@@ -1,0 +1,211 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N067 · Discussion leads (cross-cutting, M)
+
+## Goal
+
+At the PC meeting each paper's discussion is led by one PC member, its **discussion lead**. Chairs choose the lead of each paper; the PC can see who it is, search by it and download the list. The lead may read the paper's submitted reviews to prepare the discussion.
+
+## Interface
+
+A paper has at most one lead. The lead must be a **PC member** who is **not conflicted** with the paper (F06, F11).
+
+### `GET /{p}/lead`
+
+Reads the lead of paper `p`. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `lead` | the lead's email, or `"none"` when the paper has no lead |
+| `lead_html` | display text naming the lead (content not specified, never compared) |
+| `color_classes` | display classes, may be present (content not specified, never compared) |
+
+### `POST /{p}/lead`
+
+Sets or clears the lead. Body: **form fields**.
+
+| Field | Meaning |
+|---|---|
+| `lead` | the new lead's email, or `none` to clear the lead |
+
+The answer has the same fields as `GET /{p}/lead`, describing the new state: `{"ok": true, "lead": "estrin@usc.edu", ...}`, or `"lead": "none"` after clearing. A request **without** `lead` changes nothing and answers 200 with the current lead. An empty `lead`, or an email that is not a PC member's, is refused (403, see Errors).
+
+### `POST /assign` (F11) — new actions `lead`, `clearlead`
+
+| `action` | Row fields | Effect |
+|---|---|---|
+| `lead` | `pid`, `email` | makes `email` the lead of the paper (replacing any earlier lead) |
+| `clearlead` | `pid`, optionally `email` | without `email`: removes the paper's lead, whoever it is. With `email`: removes the lead only if it is that member; otherwise nothing changes |
+
+`pid` may also be `"all"`: the row applies to every paper.
+
+**Rows in the answer (`assignments`):** a `lead` row is reported as `{"pid": 1, "action": "lead", "email": "estrin@usc.edu", "name": ...}` (`name`: display text, not specified); a `clearlead` row that removes a lead is reported as `{"pid": 2, "action": "lead", "email": "none"}` (no `name`). A `clearlead` row that changes nothing (no lead, or another member is lead) gives no row: `assignments: []`.
+
+### `GET /search` (F07) — keyword `lead:`
+
+| Search | Papers matched |
+|---|---|
+| `lead:NAME` | papers whose lead is the PC member named, as `re:NAME` names reviewers (N025): a whole word of the name (`lead:estrin`, `lead:deborah`), the full name (`lead:"Deborah Estrin"`), the email, or a word of the email's domain (`lead:usc`) |
+| `lead:me` | papers the caller leads |
+| `lead:none` | papers without a lead |
+| `lead:any` | papers with a lead |
+
+A mere start of a word (`lead:estri`) names nobody: nothing matches (a warning may come, not checked).
+
+Chairs and PC members may use these searches. For a PC member, a paper she is **conflicted** with is treated as having no lead (`lead:estrin` leaves it out, `lead:none` matches it). For a user without a PC role (an author, `t=a`), `lead:NAME` and `lead:any` match nothing.
+
+### `GET /searchaction` (N030) — new download `get/lead`
+
+`GET /searchaction?action=get/lead&q=...`: GET only, as every N030 download. Answers **CSV text** (no `ok`) written by N030's CSV rules, with the header
+
+```
+paper,title,given_name,family_name,leademail
+```
+
+then one line per paper of `q` **that has a lead**, in increasing paper number: the paper number, its title, the lead's given name, family name and email. Papers without a lead are left out, and so are, for a PC member, papers she is conflicted with.
+
+### Setting `review_visibility_lead` (`GET /settings`, `POST /settings`)
+
+`settings.review_visibility_lead` / `review_visibility_lead`, a boolean, **default `true`**.
+
+- **`true`:** the lead of paper P sees P's other **complete** reviews (`GET /reviews?p=P`, `GET /{p}/review`) even when she has no review of P, or her own is unfinished. Score searches (F07, N026) by the lead also use those reviews.
+- **`false`:** being lead gives no extra access: the lead sees P's reviews only as any PC member would (F13, N052). With the default rule, a lead without a complete review of her own sees no other review (`reviews: []` when she has none). She remains the lead.
+
+## Changes to earlier features
+
+- **Reviews (F13, N052):** with `review_visibility_lead` on (the default), a paper's lead is an exception to the PC member rule: she reads its complete reviews without having completed her own.
+- **Assignments (F11):** two new actions.
+- **Search (F07):** new keyword `lead:`.
+- **Correction to N025:** `re:NAME` matches the same way as `lead:NAME` above (a whole word of the name, the full name, the email, or a word of the email's domain), not any text the name contains: `re:est` and `re:varg` find nothing.
+- **Downloads (N030):** new download `get/lead`.
+- **Settings (F01, N001):** new setting `review_visibility_lead`.
+
+## Who may use it
+
+- **`GET /{p}/lead`:** chairs and PC members not conflicted with the paper. A conflicted PC member and the paper's author (no PC role) get 403; a user with no PC role and no connection to the paper gets 404 (F03: no access).
+- **`POST /{p}/lead`, actions `lead`/`clearlead`:** chairs. (N069 adds the paper's administrator.) Other PC members get 403, including the lead herself.
+- **`get/lead`:** chairs and PC members. A user without a PC role gets 405 (as N030's chair-only downloads).
+- **The setting:** chairs (F01).
+
+## Errors
+
+Refusals change nothing.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| the paper's author (no PC role), or a conflicted PC member, reads `GET /{p}/lead` | 403 | false, no `lead` | none |
+| PC member (not chair) sets a lead (`POST /{p}/lead`) | 403 | false, no `lead` | none |
+| the new lead is conflicted with the paper | 403 | false, no `lead` | none |
+| the new lead has no PC role (for example the paper's author), is unknown, or `lead` is empty | 403 | false, no `lead` | none |
+| the same refusals through `POST /assign` (`lead` row) | 403 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 ("Alpha paper") and 2 ("Beta paper") are submitted by Eddie Kohler; reviewing is open.
+
+```
+POST /api/1/lead   form: lead=estrin@usc.edu        (as Jane Chair, chair)
+→ 200 {"ok": true, "lead": "estrin@usc.edu", ...}
+GET /api/1/lead        (as George Varghese, pc)
+→ 200 {"ok": true, "lead": "estrin@usc.edu", ...}
+GET /api/1/lead        (as Eddie Kohler, no role)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/search?q=lead:estrin        (as George Varghese)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=lead:none        (as George Varghese)
+→ 200 {"ok": true, "ids": [2], ...}
+```
+
+When paper 1 declares a conflict with J. J. Garcia-Luna-Aceves:
+
+```
+POST /api/1/lead   form: lead=jj@cse.ucsc.edu        (as Jane Chair)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/1/lead   form: lead=jon@cs.ucl.ac.uk        (as Jane Chair)
+→ 200 {"ok": true, "lead": "jon@cs.ucl.ac.uk", ...}
+```
+
+Assignment actions and the download:
+
+```
+POST /api/assign   [{"pid": 1, "action": "lead", "email": "estrin@usc.edu"},
+                    {"pid": 2, "action": "lead", "email": "christophe.diot@sophia.inria.fr"}]        (as Jane Chair)
+POST /api/assign   [{"pid": 2, "action": "clearlead"}]
+GET /api/searchaction?action=get/lead&q=all
+→ 200 paper,title,given_name,family_name,leademail
+      1,Alpha paper,Deborah,Estrin,estrin@usc.edu
+```
+
+Varghese submitted a complete review of paper 1 (`OveMer` 3); Estrin, who has no review, is made lead:
+
+```
+GET /api/reviews?p=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "varghese@ccrc.wustl.edu", "status": "complete", "OveMer": 3, ...}]}
+```
+
+After `POST /api/settings {"review_visibility_lead": false}` the same request answers `{"ok": true, "reviews": []}`, and `GET /api/1/lead` still answers `"lead": "estrin@usc.edu"`.

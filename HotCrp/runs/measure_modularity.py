@@ -6,12 +6,15 @@ Reads <cond>/<k>-<F>/code_snapshot.tar (the agent's code after step k; Python on
 
 Two dependency graphs per snapshot.
 
-1. FILE graph: one node per .py file. Edge A -> B when A uses B:
+1. FILE graph: one node per .py file. Edge A -> B when A uses something defined in B, the rule of MacCormack,
+   Rusnak and Baldwin (2006: a file depends on another when it calls a function defined there):
    - a static import (`import x.y`, `from .x import y`, `from . import x`; relative imports resolved), or
-   - an injected shared object: `services.<attr>` -> the file defining the class named by the `Services` field
-     `<attr>`; the parameter names `store`, `router`, `services` -> the file defining `Store`, `Router`,
-     `Services`. (Without this, code that reaches other modules through a passed-in object would look
-     less coupled than it is.)
+   - a use of an injected shared object: `services.<attr>` -> the file defining the class named by the
+     `Services` field `<attr>`; a use of `store` / `router` -> the file defining `Store` / `Router`.
+     Receiving the `services` container adds no edge to the file that defines the container (changed
+     2026-12-07: the old rule linked every module taking `services` to that file, which in the
+     information-hiding code is server.py, and created a 59-module cycle that no import or call has).
+   Two variants are also written: imports only (file_pc_imports) and the old rule (file_pc_container).
 2. DEFINITION graph: one node per top-level function or class (a class's methods belong to the class node).
    Edge u -> v when u's body refers to v: by name in the same file, by a name imported from v's file, by
    `module.v`, or through `services.<attr>` (-> the attr's class). Method calls on other objects
@@ -128,7 +131,13 @@ class Snapshot:
             return None
         return (prefer if prefer in fs else fs[0], cname)
 
-    def file_graph(self):
+    def file_graph(self, mode='calls'):
+        """mode 'calls' (main, as MacCormack et al. 2006: A depends on B when A uses something defined in B):
+             imports, `services.<attr>` -> the file of the attr's class, and a use of `store` / `router` -> the
+             file of Store / Router. Receiving the `services` container, or naming a parameter, adds nothing.
+           mode 'imports': static imports only.
+           mode 'container' (the rule used before 2026-12-07): as 'calls', plus any `services`/`store`/`router`
+             name or parameter -> the file that defines Services / Store / Router."""
         g = {f: set() for f in self.trees}
         for f in self.trees:
             mods, names = self.imports(f)
@@ -136,17 +145,20 @@ class Snapshot:
                 g[f].add(tf)
             for tf, _ in names.values():
                 g[f].add(tf)
+            if mode == 'imports':
+                g[f].discard(f)
+                continue
             for n in ast.walk(self.trees[f]):
                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'services':
                     c = self.services_field.get(n.attr)
                     t = c and self.class_target(c)
                     if t:
                         g[f].add(t[0])
-                elif isinstance(n, ast.Name) and n.id in INJECTED:
+                elif isinstance(n, ast.Name) and n.id in INJECTED and (mode == 'container' or n.id != 'services'):
                     t = self.class_target(INJECTED[n.id])
                     if t:
                         g[f].add(t[0])
-                elif isinstance(n, ast.arg) and n.arg in INJECTED:
+                elif mode == 'container' and isinstance(n, ast.arg) and n.arg in INJECTED:
                     t = self.class_target(INJECTED[n.arg])
                     if t:
                         g[f].add(t[0])
@@ -169,10 +181,8 @@ class Snapshot:
                             tgt.append((f, n.id))
                         elif n.id in names and names[n.id] in self.defs:
                             tgt.append(names[n.id])
-                        elif n.id in INJECTED:
+                        elif n.id in INJECTED and n.id != 'services':   # same rule as file_graph('calls')
                             t = self.class_target(INJECTED[n.id]); t and tgt.append(t)
-                    elif isinstance(n, ast.arg) and n.arg in INJECTED:
-                        t = self.class_target(INJECTED[n.arg]); t and tgt.append(t)
                     elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
                         v = n.value.id
                         if v in mods and (mods[v], n.attr) in self.defs:
@@ -272,9 +282,12 @@ def run(cond):
         files = load(p / 'code_snapshot.tar')
         s = Snapshot(files)
         fg, dgs, dgl = measures(s.file_graph()), measures(s.def_graph(False)), measures(s.def_graph(True))
+        fi, fc = measures(s.file_graph('imports')), measures(s.file_graph('container'))
         fp, ffp = fingerprints(s), file_fp(files)
         row = dict(k=k, feature=p.name.split('-', 1)[1], py_files=len(files), defs=len(s.defs),
                    file_pc=fg['pc'], file_core=fg['core'], file_fanout=fg['fanout'], file_fanin_max=fg['fanin_max'],
+                   file_pc_imports=fi['pc'], file_core_imports=fi['core'],
+                   file_pc_container=fc['pc'], file_core_container=fc['core'],
                    def_pc_strict=dgs['pc'], def_core_strict=dgs['core'], def_fanout_strict=dgs['fanout'],
                    def_pc_lenient=dgl['pc'], def_core_lenient=dgl['core'], def_fanout_lenient=dgl['fanout'])
         if prev:

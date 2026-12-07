@@ -1,0 +1,145 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N089 · Comment search (local, S)
+
+## Goal
+
+Users can find papers by their discussion: papers with comments, with many comments, with comments by a given person, with comments the authors can read, or with comments and author responses together. Only comments the searcher may read count.
+
+## Interface
+
+### Search keywords (`GET /search`, and every operation that takes `q`)
+
+| Keyword | Counts, on each paper, the comments the caller may read that are … |
+|---|---|
+| `cmt:` | ordinary comments (reviewer and PC discussion). **Responses are not counted** (N081) |
+| `aucmt:` | ordinary comments visible to authors (visibility `au`). Responses are not counted |
+| `anycmt:` | ordinary comments **and** submitted responses together (a draft response does not count, even for chairs) |
+
+Each keyword takes one of these values:
+
+| Form | Matches a paper with … |
+|---|---|
+| `KEYWORD:any` | at least one such comment: `cmt:any`, `aucmt:any`, `anycmt:any` |
+| `KEYWORD:>=N` | at least N such comments: `cmt:>=2`, `anycmt:>=2` (also `aucmt:>=1`) |
+| `cmt:NAME` | at least one such comment written by a user whose name or email contains the text: `cmt:varghese`, `cmt:estrin` |
+
+- Every visibility and every thread counts for `cmt:` (`rev`, `pc`, `admin`, `au` comments; review, submission and decision threads alike), as long as the caller may read the comment. `aucmt:` counts `au` comments on every thread.
+- `anycmt:>=2` adds the paper's response to its comments: a paper with one comment and one response matches.
+- The operators of F07 and N021 apply: `-cmt:any` finds the papers without any readable ordinary comment, including a paper whose only discussion is a response.
+
+**Which comments count.** A comment counts only if the caller may read it (F17, threads N084, author comments N083, access N085):
+
+- chairs count every comment;
+- a PC member who may not read a paper's review thread (with N052's default, no completed review of her own) counts only its submission-thread (`topic` `paper`) comments;
+- an author (searching her own papers, `t=a`) counts the `au` comments she may read (once reviews are visible to her).
+
+## Changes to earlier features
+
+- **Search (F07, N021):** new keywords `cmt:`, `aucmt:` and `anycmt:`.
+
+## Who may use it
+
+Anyone who may search (F07). Results depend on the comments the caller may read.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example Eddie Kohler has submitted papers 1, 2 and 3; reviewing is open; Deborah Estrin (pc) is the primary reviewer of all three and has completed her reviews; the chair has set `review_visibility_author` to `yes` and opened the response round (`response_active`). Then:
+
+- paper 1: Estrin's comment "One." (review thread), and George Varghese's comment "Two." on the submission thread (`topic` `paper`);
+- paper 2: Estrin's `au` comment "For authors.";
+- paper 3: only Eddie Kohler's response "A response.".
+
+```
+GET /api/search?q=cmt:any        (as Jane Chair)      → 200 {"ok": true, "ids": [1, 2]}
+GET /api/search?q=cmt:>=2        (as Jane Chair)      → 200 {"ok": true, "ids": [1]}
+GET /api/search?q=cmt:varghese   (as Jane Chair)      → 200 {"ok": true, "ids": [1]}
+GET /api/search?q=cmt:estrin     (as Jane Chair)      → 200 {"ok": true, "ids": [1, 2]}
+GET /api/search?q=aucmt:any      (as Jane Chair)      → 200 {"ok": true, "ids": [2]}
+GET /api/search?q=anycmt:any     (as Jane Chair)      → 200 {"ok": true, "ids": [1, 2, 3]}
+GET /api/search?q=-cmt:any       (as Jane Chair)      → 200 {"ok": true, "ids": [3]}
+```
+
+After Estrin also comments "Three." on paper 3:
+
+```
+GET /api/search?q=anycmt:>=2     (as Jane Chair)      → 200 {"ok": true, "ids": [1, 3]}
+```
+
+What other callers count:
+
+```
+GET /api/search?q=cmt:any        (as Christophe Diot, pc, no reviews)   → 200 {"ok": true, "ids": [1]}
+GET /api/search?q=cmt:any        (as Deborah Estrin, pc)                → 200 {"ok": true, "ids": [1, 2]}
+GET /api/search?q=cmt:any&t=a    (as Eddie Kohler, author)              → 200 {"ok": true, "ids": [2]}
+```

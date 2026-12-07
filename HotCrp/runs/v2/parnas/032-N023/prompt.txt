@@ -1,0 +1,163 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N023 · Tag search extensions (local, S)
+
+## Goal
+
+Tags become a full search tool: find papers without a tag, match a family of tags by their start, compare tag values ("rank above 1"), and list papers in the order a tag's values give, so that a ranking tag reads as a ranked list.
+
+## Interface
+
+### `GET /search`
+
+New and extended tag terms in `q`. Tag names ignore letter case. Every term can be combined and negated with N021's operators.
+
+| Term | Matches |
+|---|---|
+| `tag:NAME` | papers with tag `NAME`, any value. Same papers as F08's `#NAME`. Only the exact name: `tag:discuss` does not match `discussion` |
+| `tag:~NAME` | the caller's own private tag `~NAME` |
+| `-tag:NAME`, `NOT #NAME`, `-#NAME` | papers without the tag |
+| `tag:PREFIX*`, `#PREFIX*` | papers with any tag whose name starts with the text: `tag:disc*` matches `disc`, `discuss`, `discussion`. `#disc` (no `*`) matches only `disc` |
+| `#*TEXT*` | papers with any tag whose name contains the text, e.g. `#*cuss*` |
+| `tag:any`, `#any` | papers with at least one tag the caller may see |
+| `tag:none`, `#none` | **no paper** (the answer is always `ids: []`, untagged papers included) |
+| `tag:NAME>V`, `tag:NAME=V`, `tag:NAME<V` | papers whose `NAME` tag has a value greater than, equal to, less than V (e.g. `tag:rank>1`, `tag:rank=2`, `tag:rank<4`). Papers without the tag never match |
+| `#NAME#V` | the tag with value exactly V, e.g. `#rank#2` |
+| `#NAME>=V` | the tag with value at least V, e.g. `#rank>=2` |
+| `#NAME:V` | matches nothing (`:` is not a comparison) |
+| `order:NAME` | papers that have tag `NAME`, listed by **increasing** tag value |
+| `rorder:NAME` | papers that have tag `NAME`, listed by **decreasing** tag value |
+
+`order:#NAME` is the same as `order:NAME`. `order:` and `rorder:` also filter: untagged papers are left out. Combined with other terms they keep their ordering role: `order:rank 1-2` lists papers 1 and 2 by `rank` value.
+
+A tag without an explicit value has value 0 (F08).
+
+### Result order (`ids`)
+
+| Search | Order of `ids` |
+|---|---|
+| contains `order:NAME` / `rorder:NAME` | by increasing / decreasing value of `NAME`; papers with equal values by increasing paper number |
+| `#NAME` alone, with a value comparison (`#rank<5`, `#rank#2`), or AND-ed with other terms (`#rank 1-3`, `#rank ti:paper`) | by increasing value of `NAME`, then paper number |
+| `tag:NAME`, a `#NAME` inside an `OR` (`#rank OR #other`), and every other search | increasing paper number (F07) |
+
+If the search also contains a `sort:` keyword (N027):
+- with `order:`/`rorder:`, the tag value still decides, and the `sort:` keyword only orders papers with **equal** values (`order:rank sort:-id`, with papers 1 and 5 both at value 2 → `[2, 5, 1, 3]`);
+- with a `#NAME` search, the `sort:` keyword decides (`#rank sort:-id` → decreasing paper number).
+
+A `sort` request parameter (N027) wins over both: `order:rank&sort=id` and `#rank&sort=id` list by paper number.
+
+`order:none` and `order:any` give `ids: []` with a warning (`status` 1 in `message_list`, no `field`): `none` and `any` are reserved tag names. The answer stays `ok: true`.
+
+## Changes to earlier features
+
+- **Tags (F08):** `#NAME` gains wildcards, value comparisons and the special names `any` and `none`, and can be negated. A search consisting of `#NAME` now lists papers by tag value instead of paper number.
+- **Search (F07):** `ids` is no longer always in increasing paper number: `order:`, `rorder:` and `#NAME` searches use tag order (table above).
+
+## Who may use it
+
+- **PC members and chairs:** every tag they may see (F08). Another user's private tag is never found: `tag:~mine` finds only the caller's own `~mine`.
+- **Any other user** (for example an author searching their own papers with `t=a`): tag terms match nothing. A term naming a tag (`tag:rank`, `#rank`, `-#rank`, `order:rank`) adds a warning (`status` 1, no `field`) that they may not access that tag; `tag:any` matches nothing without a warning. A negated tag term such as `-#rank` therefore matches all papers in their scope.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| a caller who may not see tags uses a tag term | 200 | true, the term matches nothing (warning, `status` 1, when the term names a tag) | — |
+| `order:none` / `order:any` (reserved tag names) | 200 | true, `ids: []` (warning, `status` 1) | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Four submitted papers; the chair tagged paper 1 `rank#2 discuss`, paper 2 `rank#1 discussion`, paper 3 `rank#5 disc`, paper 4 `other`; Deborah Estrin added her private `~mine` to paper 4.
+
+```
+GET /api/search?q=order:rank        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [2, 1, 3], ...}
+
+GET /api/search?q=rorder:rank        (as Jane Chair)
+→ 200 {"ok": true, "ids": [3, 1, 2], ...}
+
+GET /api/search?q=tag:rank>1        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 3], ...}
+
+GET /api/search?q=-tag:discuss        (as Jane Chair)
+→ 200 {"ok": true, "ids": [2, 3, 4], ...}
+```
+
+Private tags and authors:
+
+```
+GET /api/search?q=tag:~mine        (as George Varghese, pc)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=tag:~mine        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [4], ...}
+
+GET /api/search?q=tag:rank&t=a        (as Eddie Kohler, no role, author of all four)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=tag:rank        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2, 3], ...}
+```

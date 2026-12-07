@@ -1,0 +1,187 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N049 · Review rounds (cross-cutting, M)
+
+## Goal
+
+Large conferences review in rounds: a first round for every paper, a second round for papers that need more opinions. Chairs define named review rounds, choose the round that new reviews go into, place individual assignments into a round, move a review from one round to another, and search for papers by round. Every review reports its round.
+
+## Interface
+
+### Settings: `review` and `review_default_round` (`GET /settings`, `POST /settings`)
+
+**`review`** is a list of round objects:
+
+| Component | Meaning |
+|---|---|
+| `id` | the round's id (integer). Ids of new rounds are chosen by the system and are not predictable |
+| `name` | the round's name, a single word such as `"R1"`. The empty string `""` is the **unnamed round** |
+| `soft`, `done`, `external_soft`, `external_done` | the round's deadlines (feature N050) |
+
+- **Default:** one round, the unnamed round, with `id` 1 and `name` `""`.
+- **Posting the list:** an object **without** `id` adds a new round. An object **with** `id` changes that round's components. Rounds not mentioned in the list stay as they are (with their deadlines); in particular the unnamed round stays in the list.
+- **Reporting order** (`settings.review[].name`), not the order of adding:
+  1. rounds with a soft deadline (N050), earliest first;
+  2. then named rounds without one, in alphabetical order of name;
+  3. then the unnamed round, when it has no deadline.
+
+  After `{"review": [{"name": "R1"}, {"name": "R2"}]}` it is `["R1", "R2", ""]`; after `{"review": [{"name": "Zeta"}, {"name": "Alpha"}]}` it is `["Alpha", "Zeta", ""]`. Other cases (only a hard deadline, equal deadlines) are not specified.
+- Giving the unnamed round a name (`{"id": 1, "name": "R1"}`) renames it: its reviews then belong to `R1`, the renamed round is reported with a new `id`, and the list no longer has an unnamed round.
+
+**`review_default_round`** (`settings.review_default_round`): the name of the round that **new** reviews are placed in, whether assigned (F11, N045, N047) or started by the reviewer. It must name a round in the `review` list. Existing reviews keep their round when it changes. **Default:** `"unnamed"`, meaning the unnamed round; posting `""` or `"unnamed"` selects the unnamed round, reported as `"unnamed"`.
+
+Both settings follow N001's rules for `POST /settings` (all or nothing, HTTP 200 with `ok: false` and `valid: false` on an invalid value).
+
+### Review objects (F13): `round`
+
+Every review object gains **`round`**: the name of the review's round (`reviews[].round` in `GET /reviews`, `review.round` in `GET /{p}/review` and `POST /review`). A review in the unnamed round has **no** `round` field (absent, not `""` or `null`).
+
+### `POST /{p}/reviewround`
+
+Moves one review of paper `p` into another round. Body: **form fields**.
+
+| Request field | Meaning |
+|---|---|
+| `r` | the review number (`rid`) |
+| `round` | the name of the destination round |
+
+On success the answer is just `{"ok": true}`. Later reads report the new round.
+
+### `POST /assign` (F11): `review_round`
+
+A review assignment row (`primary`, `secondary`, N045's `review`, …) may carry **`review_round`**, the name of a round. The assigned review is placed in that round instead of the default round. Rows in the same request without `review_round` use the default round.
+
+When a row names a round, its entry in `assignments` has a **`round`** column, `assignments[].round`, holding that round's name, and `assignment_header` includes `round`. Entries of rows without `review_round` have no `round`; a request in which no row names a round has no `round` in `assignment_header`.
+
+### Search keyword `round:` (`GET /search`)
+
+| Term | Matches |
+|---|---|
+| `round:NAME` | papers with at least one review in round `NAME`, e.g. `round:R1` |
+| `round:unnamed` | papers with at least one review in the unnamed round (none when no review is in it) |
+
+## Changes to earlier features
+
+- **Reviews (F13):** each review belongs to a round and its objects carry `round` as above. Before any round is defined, every review is in the unnamed round and no review object has `round`.
+- **Assignments (F11):** review rows accept `review_round`; their answer rows may carry `round` (N045 already mentions a `round` column, `""`, on some rows).
+- **Search (F07, N025):** new keyword `round:`.
+
+## Who may use it
+
+- **Settings:** chairs only (F01).
+- **`POST /{p}/reviewround`:** chairs only. A PC member gets 403, **even for her own review**.
+- **`review_round`:** chairs, as for all of `POST /assign`.
+- **`round:`** and the `round` field: anyone who may see the review (F13).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `POST /{p}/reviewround` to a round that does not exist (e.g. `R9`) | 400 | false | `round` |
+| a PC member (not chair) uses `POST /{p}/reviewround` | 403 | false | none |
+| a round name containing a space (`"R 1"`) | 200 | false, `valid: false` | `review/N/name`, **twice** (two entries) |
+| `review_default_round` naming a round that is not defined (`"Nope"`) | 200 | false, `valid: false` | `review_default_round` |
+| no or unknown token | 401 | false | — |
+
+In `review/N/name`, `N` is the position of the round object in the posted `review` list, counting from 1 (`{"review": [{"id": 1, "name": "R 1"}]}` gives `review/1/name`).
+
+## Examples
+
+Paper 1 is submitted; reviewing is open. Deborah Estrin submitted a review **before** the rounds were defined. The chair then defines rounds and assigns George Varghese:
+
+```
+POST /api/settings   {"review": [{"name": "R1"}, {"name": "R2"}], "review_default_round": "R2"}   (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, ...}
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"review": [{"name": "R1", ...}, {"name": "R2", ...}, {"name": "", ...}],
+       "review_default_round": "R2", ...}, ...}
+POST /api/assign   [{"pid": 1, "action": "primary", "email": "varghese@ccrc.wustl.edu"}]   (as Jane Chair)
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "round": "R2", ...}]}
+```
+
+With the same rounds, a row can name its round, and a chair can move a review:
+
+```
+POST /api/assign   [{"pid": 1, "action": "primary", "email": "varghese@ccrc.wustl.edu", "review_round": "R1"},
+                    {"pid": 1, "action": "secondary", "email": "christophe.diot@sophia.inria.fr"}]   (as Jane Chair)
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "varghese@ccrc.wustl.edu", "round": "R1", ...},
+        {"reviewer_email": "christophe.diot@sophia.inria.fr", "round": "R2", ...}]}
+POST /api/1/reviewround   r=<Estrin's rid>&round=R1        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/1/reviewround   r=<Estrin's rid>&round=R9        (as Jane Chair)
+→ 400 {"ok": false, "message_list": [{"status": 2, "field": "round", "message": "..."}]}
+```
+
+Invalid round settings:
+
+```
+POST /api/settings   {"review": [{"id": 1, "name": "R 1"}]}        (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "review/1/name", ...}, {"field": "review/1/name", ...}]}
+```

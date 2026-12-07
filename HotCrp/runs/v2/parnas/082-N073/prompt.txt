@@ -1,0 +1,197 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N073 · Decisions (cross-cutting, L)
+
+## Goal
+
+Chairs decide each paper's outcome: accepted, rejected, or another outcome the conference defines. A decision can be set per paper, through assignments, or for every paper of a search.
+
+## Interface
+
+**Decision types.** Each type has a number (its **decision ID**), a name and a category:
+
+| Category | Meaning |
+|---|---|
+| `accept` | an accept-class outcome |
+| `reject` | rejected |
+| `desk_reject` | rejected without review |
+| `maybe` | undecided outcome (e.g. "discuss more") |
+
+Built in: `Accepted` (ID `1`, `accept`) and `Rejected` (ID `-1`, `reject`). Accept-class types have positive IDs, all others negative IDs. ID `0` means **no decision** (or one the caller may not see, below). A paper carries at most one decision.
+
+**Who sees a decision (default).** Chairs who are not conflicted with the paper, and the paper's administrator (N069), see it. Everyone else, including a chair conflicted with the paper, other PC members and the authors, sees **no decision**: ID `0`, no `paper.decision`, `paper.status` stays `submitted`. (Later features let authors and the PC see decisions.)
+
+**Exception: `desk_reject`.** A decision in category `desk_reject` is visible at once to everyone who may view the paper (its authors, PC members including conflicted ones, conflicted chairs): they read its ID, `paper.decision` and status `desk_reject`, whatever the visibility settings (N075).
+
+### `GET /{p}/decision`
+
+| Response field | Meaning |
+|---|---|
+| `decision` | the decision ID, `0` if none or not visible to the caller |
+| `decision_html` | the decision's name as display text (content never compared) |
+| `editable` | `true` when the caller may change the decision (below) and sees it; otherwise **absent** |
+
+### `POST /{p}/decision`
+
+**Form-fields** body:
+
+| Field | Meaning |
+|---|---|
+| `decision` | a decision **name**, or a decision ID as a string (`"-1"`; `"0"` clears the decision) |
+
+**Name matching.** Letter case is ignored, and the start of any word of a name is enough: `accepted`, `Acc`, `desk` (`Desk reject`), `pap` (`Short paper`). Text from inside a word (`cept`) or matching no name (`Bogus`) → 403 (below). Which type is chosen when the text starts words of several names is not specified.
+
+The answer has the fields of `GET /{p}/decision` for the new state, as the caller sees it. A chair **conflicted** with the paper may set its decision: it is saved, but his answer shows `decision: 0` without `editable`, and so does his own `GET`; other chairs read the new decision.
+
+### `POST /assign` (F11): actions `decision`, `cleardecision`
+
+| `action` | Row key | Effect |
+|---|---|---|
+| `decision` | `decision`: a decision name, matched as above (an ID such as `"-1"` is **not** accepted: 403) | sets the paper's decision |
+| `cleardecision` | — | removes the paper's decision |
+
+The answer lists the rows in `assignments`, with `assignments[].pid`, `assignments[].action` and `assignments[].decision`. Both actions are reported with `action: "decision"`; `decision` is the new decision's name, or `"none"` after `cleardecision`. Exception: a `decision` row giving a paper the decision it already has produces no entry (a `cleardecision` row is listed even when the paper had no decision). All or nothing, as F11 states.
+
+### `POST /searchaction` (N029): action `decide`
+
+Sets the decision of every paper of a search. Parameters (form fields): `action=decide`, `decision` (a name), and the papers as `q` (a search, N029) or `p`. The name is matched as above. The answer is like `/assign`'s: `valid: true` and one `assignments` entry per paper changed, in paper order, with `pid`, `action: "decision"` and `decision` (the name); papers that already have that decision get no entry.
+
+### Setting `decision` (`GET /settings`, `POST /settings`)
+
+`settings.decision` / `decision` is a list of decision types; each entry has (in answers: `settings.decision[].id`, `settings.decision[].name`, `settings.decision[].category`):
+
+| Component | Meaning |
+|---|---|
+| `id` | the decision ID (a whole number) |
+| `name` | the name |
+| `category` | `accept`, `reject`, `desk_reject` or `maybe` |
+
+- An entry **without** `id` adds a type (`{"name": "Short paper", "category": "accept"}`). Types not mentioned stay. Re-sending an existing type (`{"name": "Accepted", "category": "accept"}`) changes nothing.
+- **Order of the list:** accept-class types first (`Accepted` first, then added ones), then the others, starting with `Rejected`, then added ones in the order added. After adding `Short paper` (accept): names `["Accepted", "Short paper", "Rejected"]`, categories `["accept", "accept", "reject"]`. After also adding `Desk reject` and then `Discuss more`: `["Accepted", "Short paper", "Rejected", "Desk reject", "Discuss more"]`.
+- Added types get IDs chosen by the system (observed: `2` for the first added accept-class type, `-2`, `-3` for the next others); refer to them by name.
+- **Deleting** a type: an entry with its `id` and `"delete": true` (`{"id": 2, "delete": true}`), as for review fields (N051). A paper that carried it then has no decision (`0`, no `paper.decision`, status `submitted`).
+
+### `GET /{p}/paper` (F03)
+
+For a caller who sees the decision:
+
+| Field | Meaning |
+|---|---|
+| `paper.decision` | the decision's **name** (`"Accepted"`, `"Desk reject"`). Absent when there is no decision or the caller may not see it |
+| `paper.status` | follows the category: `"accept"`, `"reject"`, `"desk_reject"`. A `maybe` decision keeps `"submitted"` |
+
+## Changes to earlier features
+
+- **Papers (F03):** `paper.status` may also be `accept`, `reject` or `desk_reject`; `paper.decision` is new.
+- **Assignments (F11):** new actions `decision`, `cleardecision` with row key `decision`; their entries in `assignments` carry `decision`.
+- **Search actions (N029):** new action `decide`.
+- **Settings (F01, N001):** new list setting `decision`.
+- **Administrators (N069):** the paper's administrator may set and see its decision (`editable: true`), also through `/assign` and `decide`.
+
+## Who may use it
+
+- **`GET /{p}/decision`:** whoever may view the paper: chairs, PC members and the paper's authors (they read `0` unless the decision is visible to them). A user who may not view the paper gets 404.
+- **Setting a decision** (`POST /{p}/decision`): chairs (also conflicted ones, and a chair who is not a sysadmin) and the paper's administrator (N069), only for that paper. Other PC members and authors get 403.
+- **`/assign` actions:** chairs, and the paper's administrator for her paper. Another PC member gets 403.
+- **`decide`:** chairs, and an administrator for searches containing only her papers. A PC member or author without that right gets 404 (the action is not offered to them).
+- **The setting:** chairs (F01).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| PC member who is not chair or the paper's administrator, or author, posts a decision; unknown name (`"Bogus"`) | 403 | false, no `decision` | none |
+| unknown decision name in an `/assign` row or in `decide` | 403 | false, `valid: false` | none |
+| PC member (not the administrator) uses the `/assign` decision actions | 403 | false, `valid: false` | none |
+| administrator's `decide` search includes a paper she does not administer | 403 | false, `valid: false` (nothing changed) | none |
+| `decide` by a PC member (not chair or administrator) or author; `/{p}/decision` by a user who may not view the paper | 404 | false | none |
+| setting entry with an unknown category | 200 | false, `valid: false` | `decision/1/category` |
+| setting entry with an empty name | 200 | false, `valid: false` | `decision/1/name` (two messages) |
+| no or unknown token | 401 | false | — |
+
+(`1` is the entry's position in the posted list, counted from 1: the same error in the second entry gives `decision/2/category`.)
+
+## Examples
+
+Papers 1 and 2 are submitted by Eddie Kohler; reviewing is open.
+
+```
+POST /api/1/decision   form: decision=Accepted        (as Jane Chair, chair)
+→ 200 {"ok": true, "decision": 1, "editable": true, ...}
+GET /api/1/decision        (as Christophe Diot, pc)
+→ 200 {"ok": true, "decision": 0, ...}        (no "editable")
+POST /api/1/decision   form: decision=Accepted        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Assignments:
+
+```
+POST /api/assign   [{"pid": 1, "action": "decision", "decision": "Accepted"}, {"pid": 2, "action": "cleardecision"}]        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 1, "action": "decision", "decision": "Accepted", ...},
+       {"pid": 2, "action": "decision", "decision": "none", ...}], ...}
+```

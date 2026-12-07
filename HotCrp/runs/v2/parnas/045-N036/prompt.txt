@@ -1,0 +1,198 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N036 · Tag annotations (local, M)
+
+## Goal
+
+An ordered tag, such as a discussion order `agenda`, can be divided into labelled sections: "Morning" from value 0, "Afternoon" from value 5. These labels are the tag's **annotations**. PC members and chairs read and edit them, and searches that list papers by the tag's value report them as groups.
+
+## Interface
+
+### Annotation objects
+
+| Field | Meaning |
+|---|---|
+| `annoid` | integer id of the annotation |
+| `tag` | the tag, as in `tag` below (`"agenda"`, `"4~mine"`) |
+| `tagval` | integer: the tag value at which the section starts |
+| `legend` | the label. **Omitted** when the annotation has no legend |
+| `blank` | `true` when the annotation has no legend (a blank divider). **Omitted** when it has a legend |
+
+**Annotation ids.** Each tag numbers its annotations separately: the first annotation created for a tag gets id **1**, the next **2**, then 3, …, in creation order (within one request, in the order of the entries). Another tag's first annotation is again 1. Whether the ids of deleted annotations are reused is not specified.
+
+### `GET /taganno`
+
+| Parameter | Meaning |
+|---|---|
+| `tag` | **required**: the tag, written as in F08 (`agenda`, or `~mine` for the caller's private tag) |
+
+| Response field | Meaning |
+|---|---|
+| `tag` | the tag. A private tag is written with its owner's user number: `~mine` asked by user 4 → `"4~mine"` |
+| `editable` | `true` if the caller may change the annotations (see Who may use it), else `false` |
+| `anno` | array of annotation objects, ordered by **increasing `tagval`**; equal values in creation order. `[]` when the tag has none |
+
+The fields above appear in answers as `anno[].tag`, `anno[].tagval`, `anno[].legend`, `anno[].blank`.
+
+### `POST /taganno`
+
+Body: **form fields** only. A JSON request body is not read: the request then lacks `tag` (400, no `field`), or, if `tag` is given in the query string, lacks `anno` (400, field `anno`).
+
+| Field | Meaning |
+|---|---|
+| `tag` | **required**: the tag, as for `GET` |
+| `anno` | **JSON text** inside the form field: an array of change entries. A single object is accepted in place of an array |
+
+Each entry is one of:
+
+| Entry | Effect |
+|---|---|
+| `annoid` a string starting with `n` (`"n1"`, `"n2"`) | **creates** an annotation with the given `tagval` (missing → 0) and `legend` (missing → a blank divider). It gets the next id of the tag (see above) |
+| `annoid` an existing integer id (`1`) | **changes** only the fields given: `{"annoid": 1, "legend": "Early"}` changes the legend and keeps `tagval` |
+| `annoid` plus `"delete": true` | **deletes** that annotation |
+
+Annotations not mentioned are kept. The answer has the same fields as `GET /taganno` (`tag`, `editable`, `anno`), showing the annotations after the change.
+
+### `GET /search`
+
+When the result is listed by the value of a tag that has annotations, `groups` (N027) carries one entry per annotation, in `anno` order (also when no paper matches: `ids: []`, each `pos: 0`):
+
+| Field | Meaning |
+|---|---|
+| `groups[].pos` | index in `ids` of the first paper whose tag value is ≥ the annotation's `tagval`; the length of `ids` when there is none |
+| `groups[].annoid`, `groups[].tag` | as in the annotation |
+| `groups[].tagval` | the annotation's `tagval` |
+| `groups[].legend` | the annotation's legend; for a blank annotation `legend` is omitted and `blank: true` |
+
+- **Leading group:** when the first listed paper's value is **below** the first annotation's `tagval`, `groups` starts with one extra entry `{"pos": 0, "tag": "agenda", "blank": true, "legend": "none"}` (no `annoid`, no `tagval`) for the papers before the first annotation. With an annotation at or below the first paper's value there is no such entry.
+- This applies to `order:NAME` searches and to `#NAME` searches listed by tag value (N023), also when combined with other terms: with `order:agenda 2-3` and values 5 (paper 2) and 10 (paper 3), annotations at 0 and 5 both get `pos: 0`.
+- **`rorder:NAME` gives no annotation groups** (`groups: []`).
+
+## Changes to earlier features
+
+- **Search (F07, N023, N027):** `groups` was `[]` except for `THEN` and `LEGEND:` searches. Now `order:` and `#` searches on an annotated tag report annotation groups as above.
+- **Read-only tags (N031):** a PC member may not change the annotations of a read-only tag.
+
+## Who may use it
+
+| Caller | Read (`GET`) | Change (`POST`) |
+|---|---|---|
+| chair | every tag except other users' private tags; `editable: true` | yes |
+| PC member, ordinary tag | `editable: true` | **yes** |
+| PC member, read-only tag (N031) | `editable: false` | no: 403, field `tag` |
+| owner of a private tag `~name` | own private tag, `editable: true` | yes |
+| author without a PC role | no: 403, field `tag` | no |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `GET /taganno` without `tag` | 400 | false | none (no `field`) |
+| caller is not a PC member or chair (an author) | 403 | false | `tag` |
+| PC member changes annotations of a read-only tag | 403 | false | `tag` |
+| `POST /taganno` without `tag` (for example a JSON body) | 400 | false | none |
+| `POST /taganno` without `anno` | 400 | false | `anno` |
+| `anno` is not valid JSON | 400 | false | `anno` |
+| another user's private tag (`tag=4~mine` asked by someone else, chairs included) | 400 | false | none |
+| no or unknown token | 401 | false | — |
+
+Failed answers carry no `tag`, `editable` or `anno`.
+
+## Examples
+
+Papers 1–3 carry `agenda#1`, `agenda#5`, `agenda#10`.
+
+```
+GET /api/taganno?tag=agenda          (as Jane Chair, chair)
+→ 200 {"ok": true, "tag": "agenda", "editable": true, "anno": [], ...}
+POST /api/taganno   form: tag=agenda&anno=[{"annoid": "n1", "tagval": 0, "legend": "Morning"}, {"annoid": "n2", "tagval": 5, "legend": "Afternoon"}]        (as Jane Chair)
+→ 200 {"ok": true, "tag": "agenda", "editable": true,
+       "anno": [{"tag": "agenda", "tagval": 0, "legend": "Morning", ...}, {"tag": "agenda", "tagval": 5, "legend": "Afternoon", ...}], ...}
+GET /api/search?q=order:agenda       (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2, 3],
+       "groups": [{"pos": 0, "tagval": 0, "legend": "Morning", ...}, {"pos": 1, "tagval": 5, "legend": "Afternoon", ...}], ...}
+```
+
+Renaming annotation 1 and deleting annotation 2; then a blank divider on a fresh tag:
+
+```
+POST /api/taganno   form: tag=agenda&anno=[{"annoid": 1, "legend": "Early"}, {"annoid": 2, "delete": true}]        (as Jane Chair)
+→ 200 {"ok": true, "anno": [{"tag": "agenda", "tagval": 0, "legend": "Early", ...}], ...}
+POST /api/taganno   form: tag=agenda&anno=[{"annoid": "n1", "tagval": 8}]        (as Jane Chair, no annotations yet)
+→ 200 {"ok": true, "anno": [{"tag": "agenda", "tagval": 8, "blank": true, ...}], ...}      (no "legend")
+```
+
+A private tag; a read-only tag for a PC member (`tag_readonly: "agenda"`):
+
+```
+POST /api/taganno   form: tag=~mine&anno=[{"annoid": "n1", "tagval": 3, "legend": "Mine"}]        (as Deborah Estrin, pc, user 4)
+→ 200 {"ok": true, "tag": "4~mine", "editable": true, "anno": [{"tag": "4~mine", "tagval": 3, "legend": "Mine", ...}], ...}
+POST /api/taganno   form: tag=agenda&anno=[...]        (as Deborah Estrin)
+→ 403 {"ok": false, "message_list": [{"field": "tag", ...}]}
+GET /api/taganno?tag=agenda          (as Deborah Estrin)
+→ 200 {"ok": true, "editable": false, ...}
+```

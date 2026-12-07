@@ -1,0 +1,218 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F03 · Submit and edit papers (local)
+
+## Goal
+
+Authors need to submit their papers to the conference. While submissions are open, any signed-in user can create a paper with a title, an abstract and a list of authors, either as a draft or as a finished submission, and can edit it later. PC members can read submitted papers, but submission is blind: they do not see who wrote them. Chairs see and can delete every paper, and can list all papers.
+
+## Interface
+
+### `POST /paper`
+
+Creates or edits a paper. **Body: JSON**, a paper object holding the fields to set.
+
+| Parameter | Meaning |
+|---|---|
+| `p` (query) | `new` to create a paper; otherwise the number of the paper to edit |
+
+| Request key | Meaning |
+|---|---|
+| `title` | title (string) |
+| `abstract` | abstract (string) |
+| `authors` | array of author objects, each with `email` and optionally `given_name`, `family_name`, `affiliation`. Order is kept |
+| `submitted` | `true`: the paper is submitted; `false`: it is a draft |
+| `draft` | `true`: the paper is a draft; `false`: it is submitted |
+
+When editing, absent keys leave the paper unchanged. A new paper given neither `submitted` nor `draft` is a draft.
+
+**Numbering:** papers are numbered 1, 2, 3, … in the order they are created, starting at 1.
+
+The user who creates a paper becomes one of its contacts.
+
+| Response field | Meaning |
+|---|---|
+| `pid` | the number of the created or edited paper |
+| `paper` | the saved paper object, as `GET /{p}/paper` returns it to the caller |
+
+### `GET /{p}/paper`
+
+Returns paper `{p}` in `paper`. Fields the caller may not see are **omitted**.
+
+| Response field | Meaning |
+|---|---|
+| `paper.pid` | paper number |
+| `paper.title` | title |
+| `paper.abstract` | abstract |
+| `paper.status` | `"draft"` or `"submitted"` |
+| `paper.submitted` | `true` when the status is `"submitted"`; otherwise `false` or omitted |
+| `paper.draft` | `true` when the status is `"draft"`; otherwise `false` or omitted |
+| `paper.authors` | author list, in the order given. **Omitted** for callers who are neither an author of the paper nor a chair |
+| `paper.authors[].email` | author's email |
+| `paper.authors[].given_name` | author's given name, when known |
+| `paper.authors[].family_name` | author's family name, when known |
+| `paper.contacts` | the paper's contact users. **Omitted** under the same rule as `authors` |
+| `paper.contacts[].email` | contact's email |
+
+### `DELETE /{p}/paper`
+
+Deletes paper `{p}`. No body. Answers 200 `{"ok": true, ...}`. Afterwards the paper does not exist: `GET /{p}/paper` answers 404, and the paper is missing from lists.
+
+### `GET /papers`
+
+Lists papers.
+
+| Parameter | Meaning |
+|---|---|
+| `q` | search expression. `all` matches every paper |
+
+| Response field | Meaning |
+|---|---|
+| `papers` | array of paper objects (same fields and omissions as `GET /{p}/paper`), only papers the caller may view, in increasing `pid` order |
+| `papers[].pid` | paper number |
+| `papers[].title` | title |
+| `papers[].status` | `"draft"` or `"submitted"` |
+
+### `POST /papers`
+
+Creates or edits several papers in one request. Chairs only. Not tested in this feature.
+
+## Changes to earlier features
+
+`GET /settings` and `POST /settings` (F01) gain these keys:
+
+| Settings key | Meaning |
+|---|---|
+| `submission_open` | boolean; `true` opens submissions. Initially `false` |
+| `submission_done` | submission deadline, a date and time written `"YYYY-MM-DD HH:MM"` in requests. Initially no deadline |
+| `sf` | array of submission-field objects. An entry `{"id": "submission", "required": "no"}` makes the uploaded paper document optional. Uploading documents is outside this specification |
+
+`GET /settings` reports them as `settings.submission_open` and `settings.submission_done` (and `settings.sf`).
+
+Submissions are **open** when `submission_open` is `true` and the `submission_done` deadline, if any, has not passed.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `POST /paper?p=new` | any signed-in user, while submissions are open |
+| `POST /paper?p={p}` | the paper's authors and contacts, while submissions are open; chairs at any time |
+| `GET /{p}/paper` | the paper's authors and contacts and chairs: always, with all fields. PC members: submitted papers only, without `authors` and `contacts`. Anyone else: no access |
+| `DELETE /{p}/paper` | chairs only |
+| `GET /papers` | any signed-in user; the list holds only papers the caller may view |
+
+An "author of the paper" is any user whose email appears in its `authors` list.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| an author edits a paper after `submission_open` has been set to false | **200**, `ok: false`; `message_list` has an entry with `field` `status:submitted`. The paper is unchanged |
+| creating a paper while submissions are closed (the initial settings) | **200**, `ok: false`; `message_list` has exactly two entries, in this order: one with `field` `submission`, then one with `field` `status:submitted`. No paper is created |
+| a PC member (not an author or chair) reads a draft | 403, `ok: false`; no `field` in `message_list` |
+| a user with no role who is not an author or contact reads a paper | 404, `ok: false`; no `field` in `message_list` |
+| reading a paper that does not exist or was deleted | 404, `ok: false`; no `field` in `message_list` |
+| deleting a paper as a non-chair | 403, `ok: false` |
+| no or unknown token | 401, `ok: false` |
+
+## Examples
+
+In each example the chair has first opened submissions:
+
+```
+POST /api/settings      (as Jane Chair, chair)
+     {"submission_open": true, "submission_done": "2030-01-01 00:00",
+      "sf": [{"id": "submission", "required": "no"}]}
+```
+
+An author creates a draft:
+
+```
+POST /api/paper?p=new   (as Eddie Kohler, no roles)
+     {"title": "Draft One", "abstract": "Abstract one.",
+      "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": false}
+→ 200 {"ok": true, "pid": 1, "paper": {"title": "Draft One", "abstract": "Abstract one.",
+       "status": "draft", "authors": [{"email": "kohler@seas.harvard.edu", ...}], ...}, ...}
+```
+
+After Eddie Kohler submits paper 1 ("Blind One"), a PC member reads it without authors:
+
+```
+GET /api/1/paper        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"pid": 1, "title": "Blind One", "abstract": "An abstract.",
+       "status": "submitted", "submitted": true, ...}, ...}      (no "authors")
+```
+
+Without the chair's settings change, submissions are closed:
+
+```
+POST /api/paper?p=new   (as Eddie Kohler, no roles)
+     {"title": "Too Early", "abstract": "x",
+      "authors": [{"email": "kohler@seas.harvard.edu"}], "submitted": true}
+→ 200 {"ok": false, "message_list": [{"field": "submission", ...},
+       {"field": "status:submitted", ...}, ...]}
+```

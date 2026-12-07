@@ -1,0 +1,195 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N030 · Paper information downloads (local, M)
+
+## Goal
+
+Chairs and committee members need paper information outside the system: a spreadsheet, the author list, topics, PC conflicts, or a machine-readable export, for the papers of a search. Each caller gets only what they may see.
+
+## Interface
+
+### `GET /searchaction`
+
+Runs a download action on the papers of a search. Query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `action` | `get/csv`, `get/authors`, `get/topics`, `get/pcconf`, `get/json`, `get/jsontags` (also `get/abstract`, below) |
+| `q` | the search (F07 and later). Empty means `all` |
+| `t` | optional scope, as for `GET /search` (F07) |
+
+The papers are those `GET /search` returns to the caller for the same `q` and `t`, in that order. So a PC member's download leaves out drafts (default scope), and an author with `t=a` gets their own papers.
+
+The download actions must use GET: `POST /searchaction` with a download action answers **405**, `ok: false`.
+
+**Answers are not JSON objects.** This is an exception to SHARED.md's rule that every answer is a JSON object with `ok`:
+- the CSV actions answer **plain text** (CSV): a header row, then one line per row, each line ending in `\n`; there is no `ok`;
+- `get/json` and `get/jsontags` answer a JSON **array** (below), with no `ok`.
+
+Errors are still JSON objects with `ok: false`.
+
+**CSV writing.** Values are separated by commas. A value made only of letters, digits, spaces, `.` and `@` (titles such as `Zeta timers`, names, emails, numbers) is written bare. A value containing a comma, a double quote, `#`, `<`, `>`, `;` or `'` is enclosed in double quotes, with each inner `"` doubled: `"# Reviews"`, `"<none>"`, `"LBL, Berkeley"`, `"Zeta, ""quoted"" timers"`. Empty values are written as nothing (`1,Zeta timers,,,kohler@seas.harvard.edu,`).
+
+| Action | Header row | One row per |
+|---|---|---|
+| `get/csv` | chair and PC members: `ID,Title,Status`, then `Review` if the caller has a review or a conflict on one of the papers, then `"# Reviews"` (see below) | paper. `Status` is `Submitted` or `Draft` |
+| `get/csv` | an author (no PC role): `ID,Title,Status,Review` | paper; the last column reads `Conflict` on the author's own papers |
+| `get/authors` | chair: `paper,title,given_name,family_name,email,affiliation,iscontact`. Author (no PC role): `paper,title,given_name,family_name,email,affiliation` | author of each paper, in author order. Names and affiliation are those given in the paper's author list (empty when not given). `iscontact` read `yes` for every author seen, including an author without an account; its meaning is not specified further |
+| `get/topics` | `paper,title,topic` | selected topic of each paper (N018): a paper with two topics gets two rows (seen in topic-name order). A paper with no topic gets one row with topic `"<none>"` |
+| `get/pcconf` | `paper,title,given_name,family_name,email,conflicttype` | PC member conflicted with each paper (F06), with the PC member's account names and email. `conflicttype` reads `Conflict` for a conflict entered by the chair, `Author` for a PC member listed as an author. Papers without PC conflicts have no rows |
+
+**`get/csv` columns for chair and PC members:**
+- `Review`: the caller's own relation to the paper: `Primary`, `Secondary` (an assigned review), `Conflict`; empty otherwise. Present only when at least one row has a value.
+- `# Reviews`: the number of complete reviews; when some of the paper's reviews (assigned, draft) are not complete, `complete/total` (`0/1`, `1/2`); `0` when none. Empty on a paper the caller is conflicted with.
+- Further columns may follow when complete reviews exist (for example `OveMer` for the chair); they are not specified.
+
+`get/abstract` answers a formatted plain-text report of the papers (content not specified).
+
+**`get/json`** answers a JSON array with one paper object per paper of the search, in search order. Each object has the fields of the paper object of `GET /{p}/paper` that the caller may see, including:
+
+| Field | Meaning |
+|---|---|
+| `_list[].pid` | the paper number (`_list` stands for the array itself) |
+| `_list[].title` | title |
+| `_list[].status` | `"submitted"` or `"draft"` (lower case, as in the paper object, unlike `get/csv`) |
+| `_list[].authors` | author objects; `_list[].authors[].email` is each author's email (only chairs may use `get/json`, see below) |
+| `_list[].contacts` | contact objects with the contacts' account names |
+| `_list[].topics` | array of the selected topic names; `[]` when none |
+| `_list[].pc_conflicts` | the paper's PC conflicts, an object from PC member email to conflict type (seen: `"author"`, and `"administrative"` for a conflict entered by the chair) |
+
+Timestamps and other fields may follow. When the search matches **exactly one** paper, the answer is that paper's object itself, not an array.
+
+**`get/jsontags`** answers the same as `get/json`, plus `_list[].tags` on each object: an array of the paper's visible tags as `name#value` strings (F08), e.g. `["hot#0"]`. **Omitted** on a paper with no visible tag.
+
+## Changes to earlier features
+
+- **Search actions (F07, N029):** `/searchaction` gains the download actions above; they work with GET (unlike tag actions).
+- **Answers (SHARED.md):** successful download answers are CSV text or a JSON array, not a JSON object with `ok`.
+- **Anonymity (N008), conflicts (F06), topics (N018), tags (F08):** downloads follow the same visibility rules.
+
+## Who may use it
+
+| Action | Chair | PC member (not chair) | Author (no PC role) |
+|---|---|---|---|
+| `get/csv`, `get/topics`, `get/abstract` | yes | yes (papers they can see) | yes (own papers) |
+| `get/authors` | yes | only for papers whose authors they may see; **403** when the search includes blind papers (N008) | yes (own papers; no `iscontact`) |
+| `get/pcconf` | yes | **no: 403** | **no: 403** |
+| `get/json`, `get/jsontags` | yes | **no: 405** | **no: 405** |
+
+`get/pcconf` appears in the `/searchactions` list of PC members and authors (N029), but running it answers 403 for them.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| PC member asks `get/authors` and may not see the authors of the papers (blind) | 403 | false | none (no `field`) |
+| PC member (not chair) or author asks `get/json` or `get/jsontags` | 405 | false | none (no `field`) |
+| PC member (not chair) or author asks `get/pcconf` | 403 | false | none (no `field`) |
+| a download action sent with POST | 405 | false | none (no `field`) |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Topics "Networking" and "Security". Papers: 1 "Zeta timers" (Eddie Kohler, topic "Security"), 2 "Alpha multicast" (Van Jacobson, no topic), 3 "Beta wheels" (Eddie Kohler, a draft, no topic). Each author gave only an email.
+
+```
+GET /api/searchaction?action=get/csv&q=1-3        (as Jane Chair, chair)
+→ 200 ID,Title,Status,"# Reviews"
+      1,Zeta timers,Submitted,0
+      2,Alpha multicast,Submitted,0
+      3,Beta wheels,Draft,0
+GET /api/searchaction?action=get/topics&q=1-3     (as Jane Chair)
+→ 200 paper,title,topic
+      1,Zeta timers,Security
+      2,Alpha multicast,"<none>"
+      3,Beta wheels,"<none>"
+GET /api/searchaction?action=get/authors&q=all&t=a     (as Eddie Kohler, no role)
+→ 200 paper,title,given_name,family_name,email,affiliation
+      1,Zeta timers,,,kohler@seas.harvard.edu,
+      3,Beta wheels,,,kohler@seas.harvard.edu,
+```
+
+JSON exports (paper 1 tagged `hot`):
+
+```
+GET /api/searchaction?action=get/json&q=1-3        (as Jane Chair)
+→ 200 [{"pid": 1, "title": "Zeta timers", "status": "submitted",
+        "authors": [{"email": "kohler@seas.harvard.edu", ...}], "topics": ["Security"], ...},
+       {"pid": 2, "title": "Alpha multicast", "status": "submitted", "topics": [], ...},
+       {"pid": 3, "title": "Beta wheels", "status": "draft", "topics": [], ...}]
+GET /api/searchaction?action=get/jsontags&q=1-2    (as Jane Chair)
+→ 200 [{"pid": 1, "tags": ["hot#0"], ...}, {"pid": 2, ...}]
+```
+
+Refusals for a PC member:
+
+```
+GET /api/searchaction?action=get/authors&q=1-2     (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/searchaction?action=get/json&q=1          (as Deborah Estrin, pc)
+→ 405 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

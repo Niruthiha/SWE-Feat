@@ -52,24 +52,24 @@ Static measures from `measure_modularity.py` (method and limits in its docstring
 | after feature | design | files | definitions | file propagation cost | definition propagation cost (strict / lenient) | definition core (strict) |
 |---|---|---|---|---|---|---|
 | 25 | default | 1 | 194 | 1.000 | 0.072 / 0.072 | 0.031 |
-| 25 | modular | 65 | 342 | 0.201 | 0.028 / 0.031 | 0.003 |
+| 25 | modular | 65 | 342 | 0.154 | 0.020 / 0.024 | 0.003 |
 | 50 | default | 1 | 359 | 1.000 | 0.046 / 0.046 | 0.017 |
-| 50 | modular | 115 | 607 | 0.155 | 0.024 / 0.036 | 0.005 |
+| 50 | modular | 115 | 607 | 0.098 | 0.014 / 0.022 | 0.005 |
 | 75 | default | 1 | 532 | 1.000 | 0.039 / 0.039 | 0.011 |
-| 75 | modular | 167 | 887 | 0.133 | 0.019 / 0.028 | 0.003 |
+| 75 | modular | 167 | 887 | 0.084 | 0.010 / 0.017 | 0.003 |
 | 100 | default | 1 | 683 | 1.000 | 0.072 / 0.072 | 0.057 |
-| 100 | modular | 218 | 1111 | 0.136 | 0.020 / 0.032 | 0.003 |
+| 100 | modular | 218 | 1111 | 0.072 | 0.009 / 0.020 | 0.003 |
 
 **At matched code size** (propagation cost tends to fall as a graph grows, and the modular code is larger; here steps are grouped by code size in tokens, and the mean over the steps of each design in the band is shown):
 
 | code size (tokens) | default: steps, definition PC strict / lenient | modular: steps, definition PC strict / lenient |
 |---|---|---|
-| 25k–50k | 19, 0.065 / 0.065 | 14, 0.028 / 0.030 |
-| 50k–75k | 17, 0.053 / 0.053 | 13, 0.028 / 0.039 |
-| 75k–100k | 13, 0.043 / 0.043 | 11, 0.025 / 0.039 |
-| 100k–125k | 16, 0.040 / 0.040 | 10, 0.023 / 0.034 |
-| 125k–150k | 19, 0.066 / 0.066 | 12, 0.020 / 0.029 |
-| 150k–175k | – | 16, 0.020 / 0.032 |
+| 25k–50k | 19, 0.065 / 0.065 | 14, 0.023 / 0.026 |
+| 50k–75k | 17, 0.053 / 0.053 | 13, 0.017 / 0.026 |
+| 75k–100k | 13, 0.043 / 0.043 | 11, 0.016 / 0.025 |
+| 100k–125k | 16, 0.040 / 0.040 | 10, 0.013 / 0.020 |
+| 125k–150k | 19, 0.066 / 0.066 | 12, 0.011 / 0.017 |
+| 150k–175k | – | 16, 0.010 / 0.020 |
 
 **What each feature changed** (from the code before to the code after the step; features 1–100):
 
@@ -83,5 +83,5 @@ Static measures from `measure_modularity.py` (method and limits in its docstring
 | existing files modified, count (median) | 1.0 | 4.0 |
 | files added (median) | 0.0 | 2.0 |
 
-Limits: static analysis of Python only; dynamic dispatch, `getattr` and registries are not seen. Dependencies through the passed-in `services`, `store` and `router` objects are counted (otherwise the modular code, which reaches other modules through them, would look less coupled than it is).
+Limits: static analysis of Python only; dynamic dispatch, `getattr` and registries are not seen. A file depends on another when it uses something defined there (MacCormack, Rusnak and Baldwin 2006): an import, a field of the passed-in `services` object (-> the file of that field's class), or a use of `store` / `router`. Receiving the `services` container itself adds no dependency (rule changed 2026-12-07; the imports-only and old-rule values are in modularity.csv as file_pc_imports and file_pc_container).
 

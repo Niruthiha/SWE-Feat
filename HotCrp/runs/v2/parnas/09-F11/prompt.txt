@@ -1,0 +1,152 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F11 · Assignments (cross-cutting)
+
+## Goal
+
+Chairs decide who reviews which paper instead of waiting for PC members to volunteer. In one request, a chair can give a PC member a primary or secondary review, take a review assignment away, record a conflict of interest, or put a tag on a paper. An assigned PC member can then write their review even when self-assignment is closed.
+
+## Interface
+
+### `POST /assign`
+
+Performs a list of assignments. Body: **JSON**, an array of assignment objects (a single object is accepted as a one-element array).
+
+| Request field (per object) | Meaning |
+|---|---|
+| `pid` | the paper number, as a number or a string of digits |
+| `action` | the kind of assignment (table below) |
+| `email` | the PC member concerned; for review and conflict actions |
+| `tag` | the tag; for the `tag` action. Written as in F08 (`name` or `name#value`) |
+
+| `action` | Effect |
+|---|---|
+| `primary` | gives the PC member `email` a primary review of the paper (review type `rtype` 4) |
+| `secondary` | gives the PC member `email` a secondary review of the paper (`rtype` 3) |
+| `clearreview` | removes the review of `email` on the paper. It then no longer appears in `GET /reviews` |
+| `conflict` | records the PC member `email` as conflicted with the paper |
+| `tag` | adds `tag` to the paper, as if the chair had added it with F08 |
+
+**All or nothing.** If any object in the array is invalid or not allowed, nothing is changed. Otherwise every object is applied, in array order.
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `true` when the assignments were applied |
+
+Other fields describing the performed assignments may be present. A **refused** request (`ok: false`) performs nothing and its answer has **no** `assignments`.
+
+### `GET /assigners` (mention only)
+
+Lists the assignment actions the caller may use, in the field `assigners`.
+
+## Changes to earlier features
+
+- **Reviews (F13), `POST /review`:** a PC member with a `primary` or `secondary` assignment on a paper may write that review while `review_open` is on, **even when `review_self_assign` is off**. The saved review keeps its assigned type: `review.rtype` is 4 (primary) or 3 (secondary), not the self-assigned type 2. Saving and submitting otherwise works as in F13 (for example `review.status` becomes `complete`).
+- **Reviews (F13), `GET /reviews`:** an assigned review exists as soon as it is assigned, before anything is written. Chairs see it with `reviews[].reviewer_email` set to the assigned member and `reviews[].status` = `"empty"`. Reviews appear in the order they were created; reviews assigned in one request follow the array order.
+- **Conflicts (F06):** a conflict recorded with the `conflict` action shows in `paper.pc_conflicts` as `"administrative"` (for example `{"estrin@usc.edu": "administrative"}`). It has every effect F06 gives a conflict.
+- **Tags (F08):** a tag added with the `tag` action appears in `GET /{p}/tags` like any other tag (`"discuss"` is listed as `"discuss#0"`).
+
+## Who may use it
+
+Only chairs may call `POST /assign`. Any signed-in user may call `GET /assigners`.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| caller is not a chair (for example a PC member) | 403, `ok: false`, one message with no `field`; nothing changes |
+| `primary` or `secondary` review for a PC member who is conflicted with the paper | 403, `ok: false`, one message with no `field`; nothing changes |
+
+## Examples
+
+Paper 1 is submitted; the chair has set `review_open: true`, `review_self_assign: false`. The chair assigns a primary review, and the assigned PC member writes it:
+
+```
+POST /api/assign   [{"pid": "1", "action": "primary", "email": "varghese@ccrc.wustl.edu"}]
+     Authorization: Bearer <chair's token>
+
+POST /api/review?p=1   {"OveMer": 3, "RevExp": 2, "submitted": true}
+     Authorization: Bearer <George Varghese's token (pc)>
+→ 200 {"ok": true, "review": {"status": "complete", "rtype": 4, ...}}
+```
+
+The chair assigns a primary review to George Varghese and a secondary review to Christophe Diot in one request, then reads the reviews:
+
+```
+GET /api/reviews?p=1   Authorization: Bearer <chair's token>
+→ 200 {"ok": true, "reviews": [
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "status": "empty", ...},
+        {"reviewer_email": "christophe.diot@sophia.inria.fr", "status": "empty", ...}]}
+```
+
+The author has declared a conflict with Deborah Estrin; the chair tries to assign her a review. A PC member trying to assign gets the same answer:
+
+```
+POST /api/assign   [{"pid": "1", "action": "primary", "email": "estrin@usc.edu"}]
+     Authorization: Bearer <chair's token>
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

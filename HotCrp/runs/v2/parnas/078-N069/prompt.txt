@@ -1,0 +1,183 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N069 · Submission administrators (cross-cutting, L)
+
+## Goal
+
+Chairs often hand a paper to a PC member who administers it in their place, for example when a chair is conflicted. This **administrator** (the paper's *manager*) gets chair rights on that paper only: she sees its authors, assigns its reviews, reads all its reviews and chooses its lead and shepherd. Chairs choose administrators.
+
+## Interface
+
+A paper has at most one administrator. She must be a **PC member** who is **not conflicted** with the paper.
+
+### `GET /{p}/manager`
+
+Reads the administrator of paper `p`. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `manager` | the administrator's email, or `"none"` when the paper has none |
+| `manager_html` | display text naming her (content not specified, never compared) |
+| `color_classes` | display classes, may be present (content not specified, never compared) |
+
+### `POST /{p}/manager`
+
+Sets or clears the administrator. Body: **form fields**.
+
+| Field | Meaning |
+|---|---|
+| `manager` | the new administrator's email, or `none` to clear |
+
+A request without `manager` changes nothing (200, the current administrator).
+
+The answer has the same fields as `GET /{p}/manager`, describing the new state: `{"ok": true, "manager": "estrin@usc.edu", ...}`.
+
+### `POST /assign` (F11) — new actions `administrator`, `clearadministrator`
+
+| `action` | Row fields | Effect |
+|---|---|---|
+| `administrator` | `pid`, `email` | makes `email` the paper's administrator (replacing any earlier one) |
+| `clearadministrator` | `pid` | removes the paper's administrator |
+
+**Rows in the answer (`assignments`):** an `administrator` row is reported as `{"pid": 1, "action": "administrator", "email": "estrin@usc.edu", ...}`; a `clearadministrator` row as `{"pid": 2, "action": "administrator", "email": "none"}`. `administrator` rows also carry a `name` (display text); `clearadministrator` rows do not. A `clearadministrator` row for a paper without an administrator gives no row.
+
+### What the administrator may do on her paper
+
+On the paper she administers, and **only** on it, the administrator has a chair's rights:
+
+| Operation | On her paper | On any other paper |
+|---|---|---|
+| `GET /{p}/paper` of a blind paper (N008) | `paper.authors` (and `paper.contacts`) are shown, as to a chair | as any PC member (authors hidden) |
+| `POST /assign` with rows for the paper (for example `primary`, F11) | allowed: `valid: true`, rows reported as usual (`"action": "primaryreview"`, N045) | 403, `ok: false`, `valid: false`, no `field`; nothing changes. A request mixing rows for her paper and another paper is refused as a whole |
+| `GET /reviews?p=P` | **every** review of the paper, as a chair sees them, without having reviewed it | as any PC member (F13, N052) |
+| `POST /{p}/lead` (N067), `POST /{p}/shepherd` (N068), and the `lead`/`clearlead`/`shepherd`/`clearshepherd` actions | allowed | 403 |
+
+### `GET /search`, `GET /papers` — scope `t=alladmin` (N024)
+
+For a PC member, `t=alladmin` now covers the submitted papers she administers (`GET /search?q=&t=alladmin` → `ids: [1]`). For a chair it still covers every submitted paper, whether or not it has an administrator.
+
+## Changes to earlier features
+
+- **Anonymity (N008), papers (F03):** a paper's administrator sees its authors and contacts like a chair.
+- **Assignments (F11, N045):** a paper's administrator may make assignments on that paper; two new actions `administrator`, `clearadministrator`.
+- **Reviews (F13, N052):** a paper's administrator reads all its reviews, whatever the review visibility settings.
+- **Leads (N067), shepherds (N068):** `POST /{p}/lead`, `POST /{p}/shepherd` and their assignment actions are also allowed to the paper's administrator.
+- **Scopes (N024):** `t=alladmin` lists a PC member's administered papers (before this feature it was always empty for PC members).
+
+## Who may use it
+
+- **`GET /{p}/manager`:** chairs and PC members not conflicted with the paper. A conflicted PC member and the paper's author (without a PC role) get 403; a user with no PC role and no connection to the paper gets 404 (F03).
+- **`POST /{p}/manager`, actions `administrator`/`clearadministrator`:** **chairs**, including a chair who is not a sysadmin (Christian Huitema). PC members get 403, even the paper's own administrator.
+
+## Errors
+
+Refusals change nothing.
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| the author (no PC role), or a conflicted PC member, reads `GET /{p}/manager` | 403 | false, no `manager` | none |
+| PC member (not chair) sets an administrator, including the paper's own administrator | 403 | false, no `manager` | none |
+| the new administrator is conflicted with the paper, or has no PC role | 403 | false, no `manager` | none |
+| administrator sends `POST /assign` rows for a paper she does not administer | 403 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted (blind) by Eddie Kohler; reviewing is open; George Varghese has submitted a complete review (`OveMer` 3) of each.
+
+```
+POST /api/1/manager   form: manager=estrin@usc.edu        (as Jane Chair, chair)
+→ 200 {"ok": true, "manager": "estrin@usc.edu", ...}
+GET /api/1/manager        (as Jon Crowcroft, pc)
+→ 200 {"ok": true, "manager": "estrin@usc.edu", ...}
+GET /api/1/manager        (as Eddie Kohler, no role)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Estrin's rights on paper 1 only:
+
+```
+GET /api/1/paper        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"authors": [{"email": "kohler@seas.harvard.edu", ...}], ...}}
+GET /api/reviews?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "varghese@ccrc.wustl.edu", "status": "complete", "OveMer": 3, ...}]}
+POST /api/assign   [{"pid": 1, "action": "primary", "email": "christophe.diot@sophia.inria.fr"}]        (as Deborah Estrin)
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 1, "action": "primaryreview", "email": "christophe.diot@sophia.inria.fr", ...}], ...}
+POST /api/assign   [{"pid": 2, "action": "primary", "email": "christophe.diot@sophia.inria.fr"}]        (as Deborah Estrin)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/search?q=&t=alladmin        (as Deborah Estrin)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+Who sets administrators:
+
+```
+POST /api/1/manager   form: manager=jon@cs.ucl.ac.uk        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/1/manager   form: manager=jon@cs.ucl.ac.uk        (as Christian Huitema, chair, not sysadmin)
+→ 200 {"ok": true, "manager": "jon@cs.ucl.ac.uk", ...}
+```

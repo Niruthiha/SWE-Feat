@@ -1,0 +1,193 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N005 · Paper contacts and co-author accounts (local, M)
+
+## Goal
+
+Besides its authors, a paper can have other contacts: people who manage the submission, such as a student's supervisor or an administrative assistant. Authors can name these contacts when editing the paper, and chairs can add or remove contacts through assignments. A contact can read, edit and find the paper like an author. Naming someone who has no account yet creates one for them.
+
+## Interface
+
+### `POST /paper`
+
+New key in the JSON paper object.
+
+| Request key | Meaning |
+|---|---|
+| `contacts` | array of objects, each with `email`. It **replaces** the paper's non-author contacts: afterwards the contacts are the paper's authors plus exactly the users listed |
+
+- The paper's authors (users whose email is in `authors`) are **always** contacts; they cannot be removed through `contacts`.
+- If the caller is a contact of the paper (author or not) and leaves themselves out of `contacts`, the change is not applied: the answer is HTTP 200, `ok: true`, with a `message_list` entry of status 2 whose `field` is `contacts`, and `change_list` is `[]`. The contacts stay as they were.
+- An email that belongs to no account creates a new, ordinary account with that email (see `GET /account` below).
+
+### `GET /{p}/paper`
+
+| Response field | Meaning |
+|---|---|
+| `paper.contacts` | every contact of the paper: its authors that have ordinary (not placeholder, see below) accounts and its non-author contacts, ordered by user number (fixture `id`; accounts created later have higher numbers than all fixture users, in order of creation). **Omitted** for callers who are not a contact, author or chair |
+| `paper.contacts[].email` | contact's email |
+| `paper.contacts[].given_name`, `paper.contacts[].family_name`, `paper.contacts[].affiliation` | contact's name and affiliation, when known |
+
+`paper.authors` is unchanged by contacts: a non-author contact does not appear in `authors`.
+
+### `POST /assign`
+
+Two new values of `action` (body: JSON array of assignment objects, as before).
+
+| `action` | Effect |
+|---|---|
+| `contact` | makes the user `email` a contact of paper `pid`. If no account has that email, a new ordinary account is created, named from `name` if given |
+| `clearcontact` | removes the user `email` from the paper's non-author contacts. On an author of the paper it is accepted but has no effect: authors remain contacts |
+
+| Request field (per object) | Meaning |
+|---|---|
+| `pid` | paper number |
+| `action` | `contact` or `clearcontact` |
+| `email` | the user concerned |
+| `name` | optional, for `contact` with a new email: the new user's full name. The last word is the family name and the words before it the given name (`"Nora Named"` → given name `Nora`, family name `Named`) |
+
+The all-or-nothing rule and the `valid` response field are as for other assignments.
+
+### `GET /account`
+
+| Response field | Meaning |
+|---|---|
+| `placeholder` | `true` for a placeholder account (see below); `false` for an ordinary account. Fixture accounts and accounts created for contacts are ordinary: `placeholder: false`, `disabled: false` |
+
+### Accounts created from author lists
+
+An `authors` entry (F03) whose email belongs to no account creates a **placeholder** account, not an ordinary one: `GET /account` reports `placeholder: true`, `disabled: false`, and `GET /user` does not match it (`match: false`). A placeholder author is not listed in `paper.contacts`, and naming them as a contact later (by `contacts` or a `contact` assignment) changes neither: the account stays `placeholder: true`. A paper a chair creates whose only author is a placeholder therefore has `contacts: []`.
+
+## Changes to earlier features
+
+- **Papers (F03):** non-author contacts have the same rights as authors on the paper: they can read it with all fields (`GET /{p}/paper`), edit it under the same deadline rules (`POST /paper`), and see it in `GET /papers`.
+- **Search (F07):** the scope `t=a` ("my papers"), and the default scope of callers without a role, include papers the caller is a contact of.
+- **People (F02), `GET /user`:** chairs match accounts created for contacts, with the given and family name from `name`. `GET /account` gains `placeholder`.
+- **Assignments (F11):** `email` may name any user, not just PC members, for `contact` and `clearcontact`.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `POST /paper` with `contacts` | the paper's authors and contacts; chairs |
+| `POST /assign` with `contact`, `clearcontact` | chairs; also the paper's authors, on their own paper (the change is applied as for a chair) |
+| reading `paper.contacts` | the paper's contacts and authors; chairs |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `clearcontact` that would leave the paper with no contacts at all (even when the user is an author) | 403 | `false` (`valid: false`) | none |
+| a PC member (not chair, not an author of the paper) uses `contact` or `clearcontact` | 403 | `false` (`valid: false`) | none |
+| a contact (author or not) leaves themselves out of `contacts` | 200 | **`true`** (not applied, `change_list: []`) | `contacts` (status 2) |
+| no or unknown token | 401 | `false` | none |
+
+## Examples
+
+In each example the chair has opened submissions, and Eddie Kohler (user 5) has submitted paper 1 as its only author.
+
+Eddie Kohler adds Randy Katz (user 22) as a contact; Randy Katz can then edit the paper:
+
+```
+POST /api/paper?p=1     (as Eddie Kohler, no roles)
+     {"contacts": [{"email": "kohler@seas.harvard.edu"}, {"email": "randy@cs.berkeley.edu"}]}
+
+GET /api/1/paper        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "paper": {"authors": [{"email": "kohler@seas.harvard.edu", ...}],
+       "contacts": [{"email": "kohler@seas.harvard.edu", ...}, {"email": "randy@cs.berkeley.edu", ...}], ...}, ...}
+
+POST /api/paper?p=1     (as Randy H. Katz, no roles)     {"title": "Edited by contact"}
+→ 200 {"ok": true, "paper": {"title": "Edited by contact", ...}, ...}
+```
+
+A contact with an unknown email gets an ordinary account:
+
+```
+POST /api/paper?p=1     (as Eddie Kohler, no roles)
+     {"contacts": [{"email": "kohler@seas.harvard.edu"}, {"email": "fresh.contact@example.org"}]}
+
+GET /api/account?email=fresh.contact@example.org     (as Jane Chair, chair)
+→ 200 {"ok": true, "email": "fresh.contact@example.org", "disabled": false, "placeholder": false, ...}
+```
+
+The chair adds a new named contact:
+
+```
+POST /api/assign     (as Jane Chair, chair)
+     [{"pid": "1", "action": "contact", "email": "nora.named@example.org", "name": "Nora Named"}]
+
+GET /api/user?email=nora.named@example.org     (as Jane Chair, chair)
+→ 200 {"ok": true, "match": true, "email": "nora.named@example.org", "given_name": "Nora", "family_name": "Named", ...}
+```
+
+Without that, Eddie Kohler is paper 1's only contact, and the chair cannot remove him:
+
+```
+POST /api/assign     (as Jane Chair, chair)
+     [{"pid": "1", "action": "clearcontact", "email": "kohler@seas.harvard.edu"}]
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```

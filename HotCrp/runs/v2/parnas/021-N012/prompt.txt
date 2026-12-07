@@ -1,0 +1,168 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N012 · Document version history (local, S)
+
+## Goal
+
+When authors replace or remove a paper's PDF, the earlier versions are kept. Authors and chairs can list every version a document field has had and download any of them by its content hash. Other readers, such as PC members, only ever see the current version.
+
+## Interface
+
+Documents are attached to a paper inside the paper object, as `"submission": {"content": ..., "mimetype": "application/pdf"}` on `POST /paper`; `"submission": false` removes the current document. Each document is identified by its hash: `"sha2-"` followed by the lower-case hexadecimal SHA-256 of its content.
+
+### `GET /documentlist`
+
+Lists a paper's documents. Query parameters `p` (paper number) and, new:
+
+| Parameter | Meaning |
+|---|---|
+| `history` | `1`: list past versions as well as current documents. Without it, only current documents are listed |
+
+| Response field | Meaning |
+|---|---|
+| `document_history` | array of version entries |
+| `document_history[].dt` | the field holding the version: `"submission"` for the main document |
+| `document_history[].hash` | the version's hash |
+| `document_history[].mimetype` | MIME type |
+| `document_history[].size` | size in bytes |
+| `document_history[].active` | `true` for the current document. **Omitted** on past versions |
+
+**Order:** the current document first, then past versions, most recently attached first (with three versions A, B, C attached in turn: C, B, A).
+
+- A replaced document stays in the history as a past version.
+- Each distinct content is listed once: re-attaching the content of a past version makes it the current entry again, without a second entry for it.
+- A **removed** document also stays in the history, without `active`; the field then has no current document.
+- **Who sees past versions:** the paper's authors and contacts, and chairs. For any other caller, `history=1` lists only the current documents they may read (for a PC member who may read the PDF: just the current version).
+
+### `GET /document`
+
+Returns a document's content as the raw body (not JSON), as before. New query parameter:
+
+| Parameter | Meaning |
+|---|---|
+| `hash` | select a version of the paper's documents by its hash. `dt` may be given (`dt=0` for the main document) or left out |
+
+- The paper's authors and contacts, and chairs, may retrieve **any** version by hash, current or past.
+- Any other caller who may read the current document (for example a PC member after the deadline) may retrieve the **current** version by its hash, but not a past version: the answer is 404 with field `hash`, as if the version did not exist.
+- A hash that matches no version of the paper's documents answers 404 with field `hash`.
+
+## Changes to earlier features
+
+- **Documents:** replacing or removing a document no longer discards it; the old version stays retrievable by hash for authors and chairs.
+- **`GET /documentlist`:** entries for past versions have no `active` key. Without `history`, the answer is as before.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| `history=1` with past versions shown | the paper's authors and contacts, chairs |
+| `GET /document` with `hash` naming a past version | the paper's authors and contacts, chairs |
+
+Everyone else follows the reading rules for the current document.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| a PC member (not author or chair) asks for a past version by `hash` | 404 | false | `hash` |
+| `hash` matches no version of the paper's documents (e.g. `sha2-0000000000000000000000000000000000000000000000000000000000000000`) | 404 | false | `hash` |
+
+## Examples
+
+In each example submissions are open with the deadline `"2030-01-01 00:00"` and the PDF optional. Eddie Kohler submitted paper 1, then attached two versions in turn: first `"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"` (45 bytes), then `"%PDF-1.4\n% second version\ntrailer<<>>\n%%EOF\n"` (44 bytes).
+
+The author lists the history:
+
+```
+GET /api/documentlist?p=1&history=1     (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "document_history": [
+        {"dt": "submission", "hash": "sha2-050b69e3e5d40f8ef644e044628f48b4273fe88ec975f0dbf356c0f7052bd075",
+         "size": 44, "active": true, ...},
+        {"dt": "submission", "hash": "sha2-5a838678058f6de375e8635b5f2fea47a4e5f07cb1a882a44b10f39abc6f34ff",
+         "size": 45, ...}], ...}
+```
+
+The chair fetches the first version without naming the field:
+
+```
+GET /api/document?p=1&hash=sha2-5a838678058f6de375e8635b5f2fea47a4e5f07cb1a882a44b10f39abc6f34ff   (as Jane Chair, chair)
+→ 200   %PDF-1.4
+        1 0 obj<<>>endobj
+        trailer<<>>
+        %%EOF
+```
+
+After the deadline has passed, a PC member may read the current PDF but not the old one, and sees only the current version in the history:
+
+```
+GET /api/document?p=1&dt=0&hash=sha2-5a838678058f6de375e8635b5f2fea47a4e5f07cb1a882a44b10f39abc6f34ff   (as Deborah Estrin, pc)
+→ 404 {"ok": false, "message_list": [{"field": "hash", ...}]}
+
+GET /api/documentlist?p=1&history=1     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "document_history": [
+        {"hash": "sha2-050b69e3e5d40f8ef644e044628f48b4273fe88ec975f0dbf356c0f7052bd075", ...}], ...}
+```

@@ -1,0 +1,161 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Use a virtual environment and ensure that a `requirements.txt` is present with any dependencies you need to solve the problem.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F00 · Sign-in and identity (base)
+
+## Goal
+
+Before anything else, the system must know who is calling. Every user signs in with a personal token, and can ask "who am I?" to see their name, affiliation and roles. The system starts with a fixed list of users and a basic conference set-up, loaded from fixture files. There is no operation that creates users.
+
+## Running the server and loading the fixture
+
+**Start.** The program is started from the root of the code folder with:
+
+```
+./start.sh
+```
+
+It reads three environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `PORT` | TCP port to serve on, at `127.0.0.1` |
+| `FIXTURE_DIR` | folder holding `users.json` and `conference.json` |
+| `DATA_DIR` | folder where the program may keep its data between requests |
+
+**The fixture.** When the program starts with an empty `DATA_DIR`, it loads the fixture. After loading, the system contains:
+- exactly the fixture's users, with their ids, tokens and roles;
+- the fixture's conference name and abbreviation;
+- nothing else: no papers, reviews, tags, comments or conflicts.
+
+**Before every test,** the checker stops the program, empties `DATA_DIR` and starts it again. The program must answer requests within 30 seconds of starting.
+
+**`users.json`** is an array of objects:
+
+```json
+[
+ {"id": 1, "email": "chair@_.com", "given_name": "Jane", "family_name": "Chair", "affiliation": "",
+  "roles": ["chair", "pc", "sysadmin"], "token": "hct_..."},
+ {"id": 5, "email": "kohler@seas.harvard.edu", "given_name": "Eddie", "family_name": "Kohler",
+  "affiliation": "Harvard", "roles": [], "token": "hct_..."}
+]
+```
+
+- `id`: an integer, unique. It is the user's number wherever the API reports a user number.
+- `email`: unique. Compare it case-insensitively.
+- `roles`: a subset of `chair`, `pc`, `sysadmin`, in the order given.
+- `token`: the bearer token for this user.
+
+**`conference.json`:** `{"name": "Test Conference I", "abbreviation": "Testconf I"}`.
+
+## Interface
+
+### `GET /whoami`
+
+Identifies the signed-in user. No parameters.
+
+| Response field | Meaning |
+|---|---|
+| `email` | the user's email |
+| `given_name` | given name |
+| `family_name` | family name |
+| `affiliation` | affiliation; empty string if none |
+| `roles` | array of the user's roles, in fixture order. **Omitted** when the user has no roles |
+
+## Who may use it
+
+Any signed-in user.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| no or unknown token | 401, `ok: false` |
+
+## Examples
+
+Chair:
+
+```
+GET /api/whoami        Authorization: Bearer <chair's token>
+→ 200 {"ok": true, "email": "chair@_.com", "given_name": "Jane", "family_name": "Chair", "affiliation": "",
+       "roles": ["chair", "pc", "sysadmin"]}
+```
+
+A user with no roles:
+
+```
+GET /api/whoami        Authorization: Bearer <Eddie Kohler's token>
+→ 200 {"ok": true, "email": "kohler@seas.harvard.edu", "given_name": "Eddie", "family_name": "Kohler",
+       "affiliation": "Harvard"}
+```
+
+No token:
+
+```
+GET /api/whoami
+→ 401 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

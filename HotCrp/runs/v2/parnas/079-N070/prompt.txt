@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N070 · Automatic lead and shepherd assignment (local, S)
+
+## Goal
+
+Choosing a discussion lead (N067) or a shepherd (N068) for every paper by hand is tedious. Chairs let the system choose: each paper gets one of the PC members who reviewed it.
+
+## Interface
+
+### `POST /autoassign` (N047) — new methods `lead` and `shepherd`
+
+Body: **form fields**, as in N047. The request starts a background job and answers **202** with `job` and `job_url`; the caller polls `GET /job` until `status` is `"done"`, exactly as in N047.
+
+| `autoassigner` | Assigns |
+|---|---|
+| `lead` | a discussion lead (N067) to papers of `q` |
+| `shepherd` | a shepherd (N068) to papers of `q` |
+
+Fields used (N047 meanings):
+
+| Field | Meaning |
+|---|---|
+| `q` | the search selecting the papers, e.g. `all` |
+| `u` | the PC members who may be chosen: a JSON array of emails in one field. Default: the whole PC |
+| `param` | method settings: a JSON array of `NAME=VALUE` strings (`["allow_incomplete=1", "max_load=1"]`) |
+| `dry_run` | `1`: compute and report, but change nothing |
+
+`count` is not used by these methods: any value (even `0`) is accepted and changes nothing; the job's `message_list` may carry a warning about it (not checked).
+
+**`param` settings:**
+
+| Setting | Meaning |
+|---|---|
+| `allow_incomplete` | `1`: also members whose review of the paper is not yet complete (assigned and `empty`, or a `draft`) are eligible (see below). Default: off |
+| `max_load` | a positive whole number: no member receives more than this many papers in this run. Whether leads (shepherds) a member already holds also count is **not specified**. `0` sets no limit |
+| `score` | the name of a score field of the review form (`OveMer`, `RevExp`). It must exist (see Errors). May be omitted (although `GET /autoassigners` lists it as required). Its effect on the choice is **not specified** |
+| `method` (`default`, `random`, `stupid`), `balance` (`all`, `new`), `max_load_tag` (a tag) | listed by `GET /autoassigners` and accepted; their effect is not specified |
+
+**Who is eligible for a paper:** a member of `u` who has a **complete** review of the paper (F13), assigned or started by herself. With `allow_incomplete=1`, also a member of `u` whose review of the paper is not complete (assigned and `empty`, or a `draft`, including one she started herself). Nobody else is ever chosen: PC members who do not review the paper are never chosen, and neither are members conflicted with the paper (even one whose complete review was written before the conflict was recorded).
+
+**Rules every result meets:**
+- each paper of `q` that **already has** a lead (for `shepherd`: a shepherd) keeps it unchanged; it is not part of the run;
+- every other paper of `q` gets **exactly one** lead (shepherd), chosen among its eligible members, unless `max_load` stops it;
+- no member receives more than `max_load` papers in the run;
+- a paper of the run that gets nothing (no eligible member, or `max_load` stops it) is listed in the job's `incomplete_pids`.
+
+**Which** eligible member is chosen when there are several is **not specified**; it may differ between runs. A paper with exactly one eligible member gets that member (unless `max_load` stops it).
+
+**Job report (`GET /job`, N047):** `assignment_pids` lists the papers that received a lead (shepherd), increasing (omitted when none did); `incomplete_pids` the papers of the run that got none (omitted when every paper got one). Papers that kept an earlier lead are in neither. With `dry_run=1` the report has `dry_run: true` and the same `assignment_pids`, and nothing changes. With `output=string`, `output` is a CSV with header `pid,action,email,name` and one line per new lead (`2,lead,varghese@ccrc.wustl.edu,George Varghese`; action `shepherd` for shepherds).
+
+The new leads and shepherds are ordinary ones: `GET /{p}/lead`, `lead:` searches and `get/lead` (N067), and their shepherd counterparts (N068), show them.
+
+### `GET /autoassigners` (N047)
+
+Also lists `lead` and `shepherd` with their parameters.
+
+## Changes to earlier features
+
+- **Automatic assignment (N047):** two new methods; their errors follow N047's pattern.
+- **Leads (N067), shepherds (N068):** can now be assigned automatically.
+
+## Who may use it
+
+Chairs only. A PC member's `POST /autoassign` answers 403. `GET /job`: anyone with the job id (N047).
+
+## Errors
+
+Nothing is started or changed.
+
+| Situation | HTTP | `ok` | `status` | `field` in `message_list` |
+|---|---|---|---|---|
+| `score` names no score field of the review form (`param=["score=xyz"]`) | 400 | false | `"failed"` | `score` |
+| bad `method` or `balance` value, `max_load` not a number, `allow_incomplete` not a boolean | 400 | false | `"failed"` | that setting's name |
+| caller is a PC member (not chair) | 403 | false | absent | none |
+| no or unknown token | 401 | false | absent | — |
+
+## Examples
+
+Papers 1 ("Alpha paper"), 2 ("Beta paper") and 3 ("Gamma paper") are submitted. Primary reviews: paper 1 Estrin and Varghese; paper 2 Varghese and Diot; paper 3 Diot. Estrin completed her review of paper 1 and Varghese his of paper 2; the others are unwritten. All requests as Jane Chair (chair).
+
+```
+POST /api/autoassign   form: autoassigner=lead&q=all
+→ 202 {"ok": true, "job": "...", "job_url": "..."}
+GET /api/job?job=...        (polled until "status": "done")
+GET /api/searchaction?action=get/lead&q=all
+→ 200 paper,title,given_name,family_name,leademail
+      1,Alpha paper,Deborah,Estrin,estrin@usc.edu
+      2,Beta paper,George,Varghese,varghese@ccrc.wustl.edu
+```
+
+Paper 3 has no complete review, so it gets no lead (it is in `incomplete_pids`). With `autoassigner=shepherd` the `get/shepherd` download shows the same two lines. If paper 1 already had Jon Crowcroft as lead, it would keep him and paper 2 would still get Varghese.
+
+Restricting the candidates:
+
+```
+POST /api/autoassign   form: autoassigner=lead&q=all&u=["varghese@ccrc.wustl.edu", "christophe.diot@sophia.inria.fr"]
+GET /api/search?q=lead:any        (after the job is done)
+→ 200 {"ok": true, "ids": [2], ...}
+
+POST /api/autoassign   form: autoassigner=lead&q=all&u=["christophe.diot@sophia.inria.fr"]&param=["allow_incomplete=1"]
+GET /api/search?q=lead:diot        (on a fresh copy of the data, after the job is done)
+→ 200 {"ok": true, "ids": [2, 3], ...}
+```
+
+`u=["varghese@ccrc.wustl.edu"]` with `param=["allow_incomplete=1", "max_load=1"]`: Varghese becomes lead of exactly one of papers 1 and 2 (which one is not specified). A bad score field:
+
+```
+POST /api/autoassign   form: autoassigner=lead&q=all&param=["score=xyz"]
+→ 400 {"ok": false, "status": "failed", "message_list": [{"field": "score", ...}], ...}
+```

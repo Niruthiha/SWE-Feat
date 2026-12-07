@@ -1,0 +1,175 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N021 · Search operators (local, M)
+
+## Goal
+
+Users write searches the way they would in a search box: two words where either may match, a word to leave out, a group in parentheses, an exact phrase, the start of a word, or a list or range of paper numbers. They can also choose which fields plain words are looked up in, and ask to be warned when a paper number they typed does not exist.
+
+## Interface
+
+### `GET /search`
+
+New query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `qt` | the fields that **plain words** (words without a keyword) are matched in. Exactly one of `ti` (title only), `ab` (abstract only), `au` (author names and emails only). Any other value, including `title` and `abstract`, is silently ignored: the default fields are used (title, abstract and, if the caller may see them, authors, as in F07). With `qt=au`, a caller who may not see a paper's authors (a PC member on a blind paper) never matches it by a plain word |
+| `warn_missing` | `1`: add a warning for each paper number written in `q` that the caller cannot get (below) |
+
+`qt` changes only plain words and phrases. Keyword terms (`ti:`, `au:`, `#tag`, ...) keep their own meaning.
+
+**Operators in `q`.** Matching ignores letter case, and so do the operator words: `and`, `or`, `xor`, `not` work like `AND`, `OR`, `XOR`, `NOT`.
+
+| Form | Meaning |
+|---|---|
+| `A B`, `A AND B` | both match |
+| `A OR B`, `A or B` | either matches. `\|` is not an operator |
+| `A XOR B` | exactly one of the two matches. A chain is applied pair by pair: `A XOR B XOR C` = `(A XOR B) XOR C`, so a paper matching all three matches |
+| `-A`, `NOT A` | A does not match. `A -B` and `A NOT B` mean "A and not B" |
+| `( ... )` | grouping, e.g. `(timers OR protocol) NOT multicast` |
+| `"very new"` | the words appear together and in this order (a phrase), in the searched fields |
+| `ve*` | a word that **starts with** `ve` |
+| `*me*` | a word that **contains** `me` |
+| a plain word without `*` | a **whole** word: `time` does not match "timers" |
+
+Precedence: `NOT`/`-` binds tightest, then `AND` (and juxtaposition), then `XOR`, then `OR`. For example `multicast OR scalable timers` = `multicast OR (scalable AND timers)`, and `timers XOR wheels OR multicast` = `(timers XOR wheels) OR multicast`.
+
+**Paper numbers.**
+
+| Form | Meaning |
+|---|---|
+| `1`, `#1` | paper 1 |
+| `1-3`, `#1-#2` | the papers in the range |
+| `1 2`, `#1 #9` | numbers listed next to each other are **OR-ed**: any of them |
+| `1-3 timers` | a number (or list or range) next to a word is **AND-ed**: only the numbered papers that also match the word |
+| `802` | always a paper number, never text (no paper 802 → no match) |
+| `"802"` | a quoted number searches the text like a word |
+
+**Response field added:**
+
+| Field | Meaning |
+|---|---|
+| `message_list[].status` | with `warn_missing=1`: `1` (warning) for each listed number the caller cannot get; the entry has no `field`. The answer stays 200, `ok: true`, and `ids` lists the papers that were found |
+
+`warn_missing` warns for each number written on its own (`#9`, `9`) that is:
+- a paper that does not exist;
+- for a PC member (not chair), a draft they may not see (with N013's early draft visibility on, the draft is found and there is no warning);
+- for a user without a PC role, a paper they may not see (for example another author's paper).
+
+Numbers inside a range (`1-9`) never warn. Without `warn_missing=1` there is no warning.
+
+`GET /papers` takes `q`, `qt` and `warn_missing` with the same meaning. There, the `warn_missing` warning (`status` 1) carries `field: "q"`.
+
+## Changes to earlier features
+
+- **Search (F07):** previously plain words were only AND-ed. Now terms combine with `AND`, `OR`, `XOR`, `NOT`, `-` and parentheses; phrases and `*` wildcards are allowed; F07's rule "several plain words: every word matches" still holds. Plain words still match the title, abstract and visible authors unless `qt` says otherwise.
+- **Paper numbers (N007):** a list of numbers matches any of them (unchanged); a number combined with a word is AND-ed; a quoted number is text.
+- Keyword terms (`ti:`, `au:`, `#tag`, ...) can be combined with every operator.
+
+## Who may use it
+
+Any signed-in user. The operators never widen the scope: only papers the caller may see (F07) are found.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `warn_missing=1` and a listed paper number does not exist or is hidden from the caller | 200 | true (warning, `status` 1) | none on `/search` (no `field`); `q` on `/papers` |
+| unknown `qt` value | 200 | true (ignored; no message required) | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers: 1 "Scalable timers" (abstract "We study very new timer wheels for kernels.", Eddie Kohler), 2 "Reliable multicast" (abstract "A new protocol for timers. Mentions 802 networks.", Van Jacobson), 3 "Timer wheels draft" (draft, Eddie Kohler), 4 "Kernel timers and multicast" (five authors including Eddie Kohler).
+
+```
+GET /api/search?q=timers OR wheels&qt=ti        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1, 3, 4], ...}
+
+GET /api/search?q=(timers OR protocol) NOT multicast&qt=ab        (as Jane Chair)
+→ 200 {"ok": true, "ids": [2], ...}
+
+GET /api/search?q=1-3 timers&qt=ti        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+`qt=au` for a PC member, who may not see authors, and for the chair:
+
+```
+GET /api/search?q=kohler OR wheels&qt=au        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [], ...}
+GET /api/search?q=kohler OR wheels&qt=au        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 3, 4], ...}
+```
+
+A missing paper number:
+
+```
+GET /api/search?q=#1 #9&warn_missing=1        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], "message_list": [{"status": 1, "message": "..."}], ...}
+```

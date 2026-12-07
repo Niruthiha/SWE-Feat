@@ -1,0 +1,162 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N050 · Review deadlines (cross-cutting, M)
+
+## Goal
+
+Each review round (N049) has deadlines. After a round's soft deadline reviews are late but can still be written; after its hard deadline the round's reviews are closed to their reviewers. A chair can still change or create reviews after the hard deadline by asking explicitly to override it.
+
+## Interface
+
+### Settings: deadlines inside `review` round objects (`GET /settings`, `POST /settings`)
+
+Each round object of N049's `review` setting has four date components:
+
+| Component | Meaning |
+|---|---|
+| `review[].soft` | soft deadline: after it, reviews are late but may still be written |
+| `review[].done` | hard deadline: after it, reviewers may no longer write or change reviews of this round |
+| `review[].external_soft` | soft deadline for external reviewers (not otherwise specified here) |
+| `review[].external_done` | hard deadline for external reviewers (not otherwise specified here) |
+
+- **Input:** a date and time such as `"2029-06-01 00:00"`, read in the site's time zone (below). A value may name its own zone: `"2029-06-01 00:00 UTC"` is reported as `"2029-05-31 20:00:00 -0400"`. Components may be sent when a round is created (`{"name": "R1", "soft": "…", "done": "…"}`) or later on an existing round by `id` (the unnamed round has `id` 1).
+- **Reporting:** `settings.review[].soft` and `settings.review[].done` give the date as `"YYYY-MM-DD HH:MM:SS ±hhmm"` in the site's time zone, which is **US Eastern time, with daylight saving**: `"2020-01-01 00:00"` is reported as `"2020-01-01 00:00:00 -0500"`, `"2029-06-01 00:00"` as `"2029-06-01 00:00:00 -0400"`.
+- **Validation** (N001 rules: HTTP 200, `ok: false`, `valid: false`, nothing saved): a value that is not a date, and a soft deadline later than the hard deadline. See Errors.
+
+### Effect on `POST /review` (F13)
+
+A review is **closed** when the hard deadline (`done`) of its round has passed. A new review would be placed in the default round (N049), so starting a review is closed when the default round's hard deadline has passed. When only the soft deadline has passed, reviews can still be written as before.
+
+- **PC member:** changing a closed review, or starting a review in a closed round, is refused (400, no `field`); nothing is saved. Deadlines are per round: with R1's hard deadline passed and R2's in the future, a member's R1 review is refused while her R2 review stays open.
+- **Chair without override:** changing a closed review, creating her own review in a closed round, or creating one for a member with `u` is refused (400, `valid: false`, nothing saved). `message_list` has exactly two entries, in this order: an error without `field`, then an entry whose `field` is `override`. A **dry run** (`dry_run=1`) of such a request is refused in the same way (400, the same two entries).
+- **Chair with `override`:** saved, as if the deadline had not passed. This lets a chair change a member's review, create a review for a member, or write her own. The reviewer is still refused afterwards; the chair's change stands.
+
+### `POST /review` (F13): new request parameters
+
+`POST /review` now also accepts a **form-fields** body. Field values are sent as text: `OveMer=4` sets the score 4.
+
+| Parameter | Where | Meaning |
+|---|---|---|
+| `override` | **form field only** | `1`: a chair overrides the review deadline. Ignored everywhere else: as a key of a JSON body (a warning may be reported), as a query parameter with a JSON body, and in `POST /reviews` |
+| `r` | query | the review number (`rid`) of the review to change. A chair may name any review of paper `p`; without `r` the caller's own review is meant |
+| `u` | query | a chair writes the review of the user with this email instead of her own. A PC member without a review of the paper gets a new PC review (`rtype` 2) |
+| `dry_run` | query | `1`: check the request without saving. The answer has `valid: true` and `dry_run: true` and **no** `review` or top-level `rid`; later reads show the old values. This holds for JSON bodies too |
+
+**Submitting in a form:** a form field `submitted=1` does **not** submit. A new review written with form fields is saved as a `draft`. Changing a review that is already `complete` keeps it `complete`.
+
+The answer carries `review` as in F13 (`review.reviewer_email`, `review.status`, `review.OveMer`, `review.RevExp`, …). Its top-level `rid` is a string made of the paper number and the review's display label, such as `"1A"`; `review.rid` is the review number.
+
+## Changes to earlier features
+
+- **Reviews (F13):** saving a review after its round's hard deadline is refused unless a chair overrides it. `POST /review` accepts form fields and the parameters `override`, `r`, `u` and `dry_run`. **Correction to F13:** the top-level `rid` of a `POST /review` answer is a string such as `"1A"`, not the review number.
+- **Review rounds (N049):** round objects carry the four deadlines.
+
+## Who may use it
+
+- **Deadline settings:** chairs only (F01).
+- **`override`, `r` for another member's review, `u`:** chairs only.
+- **Writing reviews:** as in F13 and F11, but closed rounds refuse reviewers.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| PC member changes her review after its round's hard deadline | 400 | false | none; no `review` in the answer |
+| PC member starts a new review after the default round's hard deadline | 400 | false | none |
+| chair changes a review, or creates one, in a closed round without `override=1` in a form body | 400 | false, `valid: false` | an entry without `field`, and `override` |
+| a deadline that is not a date (`"soft": "garbage"`) | 200 | false, `valid: false` | `review/N/soft` |
+| soft deadline later than hard deadline | 200 | false, `valid: false` | `review/N/soft` and `review/N/done` (one entry each, in that order) |
+| no or unknown token | 401 | false | — |
+
+`N` is the round object's position in the posted `review` list, counting from 1.
+
+## Examples
+
+Paper 1 is submitted; reviewing is open; Deborah Estrin submitted a complete review (`OveMer` 2, `RevExp` 2). The chair closes the unnamed round:
+
+```
+POST /api/settings   {"review": [{"id": 1, "soft": "2020-01-01 00:00", "done": "2020-01-01 00:00"}]}   (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, ...}
+POST /api/review?p=1   JSON {"OveMer": 4, "submitted": true}        (as Deborah Estrin, pc)
+→ 400 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/review?p=1&r=<Estrin's rid>   FORM override=1&OveMer=4        (as Jane Chair)
+→ 200 {"ok": true, "review": {"reviewer_email": "estrin@usc.edu", "status": "complete", "OveMer": 4, ...}, ...}
+POST /api/review?p=1&u=varghese@ccrc.wustl.edu   FORM override=1&OveMer=2&RevExp=1&submitted=1   (as Jane Chair)
+→ 200 {"ok": true, "review": {"reviewer_email": "varghese@ccrc.wustl.edu", "status": "draft", "OveMer": 2, "RevExp": 1, ...}, ...}
+POST /api/review?p=1&r=<Estrin's rid>&dry_run=1   FORM override=1&OveMer=5        (as Jane Chair)
+→ 200 {"ok": true, "valid": true, "dry_run": true, ...}        (no review)
+```
+
+Reported and invalid deadlines:
+
+```
+POST /api/settings   {"review": [{"id": 1, "soft": "2029-06-01 00:00", "done": "2029-07-01 00:00"}]}   (as Jane Chair)
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"review": [{"soft": "2029-06-01 00:00:00 -0400", "done": "2029-07-01 00:00:00 -0400", ...}], ...}, ...}
+POST /api/settings   {"review": [{"id": 1, "soft": "2030-01-01 00:00", "done": "2029-01-01 00:00"}]}   (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "review/1/soft", ...}, {"field": "review/1/done", ...}]}
+```

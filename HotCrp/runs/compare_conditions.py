@@ -170,8 +170,10 @@ for lab, key, f in [('existing definitions modified, share (median)', 'share_def
     a, b = f(col(MOD['default'], key, ks1)), f(col(MOD['modular'], key, ks1))
     out.append(f'| {lab} | {a:.3f} | {b:.3f} |' if 'share' in lab else f'| {lab} | {a:.1f} | {b:.1f} |')
 out += ['', 'Limits: static analysis of Python only; dynamic dispatch, `getattr` and registries are not seen. '
-        'Dependencies through the passed-in `services`, `store` and `router` objects are counted (otherwise the '
-        'modular code, which reaches other modules through them, would look less coupled than it is).', '']
+        'A file depends on another when it uses something defined there (MacCormack, Rusnak and Baldwin 2006): '
+        'an import, a field of the passed-in `services` object (-> the file of that field\'s class), or a use of '
+        '`store` / `router`. Receiving the `services` container itself adds no dependency (rule changed '
+        '2026-12-07; the imports-only and old-rule values are in modularity.csv as file_pc_imports and file_pc_container).', '']
 (V2 / 'COMPARISON.md').write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 # chart: definition propagation cost (strict) per feature, both designs

@@ -1,0 +1,172 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N076 · Authors see their reviews (cross-cutting, L)
+
+## Goal
+
+Authors finally get to read what reviewers wrote about their paper. The chair opens the reviews to authors, for every paper or only for papers matching a search (for example the accepted ones). Authors see only finished reviews, only the fields meant for them, and not who wrote them. Reviews are named by letters `A`, `B`, … instead of reviewer names.
+
+## Interface
+
+### Settings (`GET /settings`, `POST /settings`)
+
+| Setting | Values | Default |
+|---|---|---|
+| `review_visibility_author` (answers: `settings.review_visibility_author`) | `no`, `yes`, `condition` | `no` |
+| `review_visibility_author_condition` (`settings.review_visibility_author_condition`) | a search (F07, N021), used with `condition` | `""` |
+
+The authors of a paper may read its reviews when:
+- `review_visibility_author` is `yes`: on every paper they wrote;
+- it is `condition`: on the papers that match `review_visibility_author_condition` (e.g. `dec:yes`, N074). Whether a paper matches is judged on its real state, as a chair would see it: `dec:yes` works even while decisions are hidden from authors (N075);
+- it is `no`: never (F13: their `reviews` list is empty).
+
+`GET /settings` reports both, e.g. `"review_visibility_author": "condition"`, `"review_visibility_author_condition": "dec:yes"`.
+
+### What the author sees
+
+Only **complete** reviews (status `complete`) are shown to the author. Drafts and unwritten reviews are left out. Each review she sees has:
+
+| Field | Meaning |
+|---|---|
+| `ordinal` (`reviews[].ordinal`, `review.ordinal`) | the review's display ordinal (`"A"`, `"B"`, …) |
+| `status` | `"complete"` |
+| `OveMer`, `RevExp` | the scores |
+| `PapSum` (`reviews[].PapSum`) | the paper summary (text, ending in one newline, F13) |
+| `ComAut` (`reviews[].ComAut`) | the comments for the authors (text) |
+
+Other fields may be present. Absent from the author's view: `ComPC` (`reviews[].ComPC`, comments for the PC only); the reviewer's identity (`reviewer`, `reviewer_email`), because reviews are anonymous to authors; and `rtype`, `editable`, `user_rating`.
+
+**Ordinals** (N057): a paper's reviews get `A`, `B`, … in the order they became **complete**, not the order they were assigned or created. The author's list is in ordinal order. Example: Varghese completes his review first, then Estrin: Varghese's is `A`, Estrin's `B`.
+
+### `GET /reviews?p=P` (F13)
+
+For the author of `P`, when its reviews are visible to her: `reviews` lists the complete reviews as above, in ordinal order. When they are not visible: `reviews: []` (200, `ok: true`).
+
+### `GET /{p}/review?r=A` (F13, N057)
+
+The author may read one review by its ordinal: `review.ordinal`, the scores and texts as above, without `review.ComPC` and `review.reviewer_email`. An ordinal that names no complete review (`r=B` when only `A` exists, `r=Z`) → 404. While the paper's reviews are not visible to her, `r=A` → **403**, even when review `A` exists.
+
+### Searches
+
+Once a paper's reviews are visible to its author, her score searches (N026) look at those complete reviews: `GET /search?q=ovemer:3&t=a` finds the paper when a visible review has `OveMer` 3.
+
+## Changes to earlier features
+
+- **Reviews (F13):** "authors cannot read reviews" becomes the default `no` of `review_visibility_author`. With `yes` or a matching condition, authors read the complete reviews as described above.
+- **Review ordinals (N057):** review objects carry the ordinal as `ordinal` (`reviews[].ordinal`, `review.ordinal`).
+- **Review search (N026):** authors' score searches use the reviews visible to them, instead of no reviews.
+- **Settings (F01, N001):** two new settings.
+
+## Who may use it
+
+- **The settings:** chairs only (F01).
+- **Reading:** an author (any user listed as an author of the paper) reads only the reviews of her own papers, as above. Chairs and PC members are not affected.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| an author reads `GET /reviews?p=P` for a paper she is not an author of (and cannot otherwise see) | 404 | false, no `reviews` | none |
+| an author reads `GET /{p}/review?r=X` with an ordinal that names no complete review | 404 | false | none |
+| an author reads `GET /{p}/review?r=A` while the paper's reviews are not visible to her | 403 | false | none |
+| unknown `review_visibility_author` value (`"sometimes"`) | 200 | false, `valid: false` | `review_visibility_author` |
+| `review_visibility_author_condition` is not a valid search (`"dec:bogus OR"`) | 200 | **true** (saved), warnings | `review_visibility_author_condition`, `review_visibility_author` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 is submitted by Eddie Kohler; reviewing is open; Estrin (primary) submitted `{"OveMer": 3, "RevExp": 2, "PapSum": "Summary text", "ComAut": "For authors", "ComPC": "For PC only", "submitted": true}`; Varghese (secondary) saved a draft.
+
+```
+POST /api/settings   {"review_visibility_author": "yes"}        (as Jane Chair, chair)
+GET /api/reviews?p=1        (as Eddie Kohler, no role)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "status": "complete", "OveMer": 3, "RevExp": 2,
+       "PapSum": "Summary text\n", "ComAut": "For authors\n", ...}]}        (no ComPC, no reviewer_email)
+GET /api/1/review?r=A        (as Eddie Kohler)
+→ 200 {"ok": true, "review": {"ordinal": "A", "OveMer": 3, "ComAut": "For authors\n", ...}}
+GET /api/search?q=ovemer:3&t=a        (as Eddie Kohler)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+By condition: papers 1 (`Accepted`) and 2 (`Rejected`) by Eddie Kohler each have one complete review; decisions are hidden from authors.
+
+```
+POST /api/settings   {"review_visibility_author": "condition", "review_visibility_author_condition": "dec:yes"}        (as Jane Chair)
+GET /api/reviews?p=2        (as Eddie Kohler)
+→ 200 {"ok": true, "reviews": []}
+GET /api/reviews?p=1        (as Eddie Kohler)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "OveMer": 3, ...}]}
+```
+
+Someone else's paper (paper 2 by Randy H. Katz, one complete review, setting `yes`):
+
+```
+GET /api/reviews?p=2        (as Eddie Kohler)
+→ 404 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/reviews?p=2        (as Randy H. Katz, no role)
+→ 200 {"ok": true, "reviews": [{"ordinal": "A", "OveMer": 3, ...}]}
+```

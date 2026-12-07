@@ -1,0 +1,172 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N019 · Author certification fields (local, S)
+
+## Goal
+
+Some conferences ask every author to personally confirm a statement, for example that the work is original, and may limit how many papers one author may certify. The chair adds a certification field; each author certifies for themselves; the paper shows who has certified and whether all authors have.
+
+## Interface
+
+**Submission fields are named by their name.** A custom submission field (an `sf` entry with a numeric `id`) appears in paper objects under its **name**, exactly as written (`"Certification"`), is set on `POST /paper` by sending that name as a key, and messages about it carry that name as `field`.
+
+### `POST /settings`
+
+New `sf` field type `author_certification`, with one extra property:
+
+| Property | Meaning |
+|---|---|
+| `max_submissions` | integer: the most papers each author may certify. Withdrawn papers do not count |
+
+Such a field's `visibility` defaults to `"nonblind"`: PC members do not see it on a blind paper.
+
+Example: `{"sf": [{"id": 1, "name": "Certification", "type": "author_certification", "max_submissions": 1}]}`.
+
+### `POST /paper`
+
+**Body: JSON.** The value of the field (e.g. key `Certification`) is an **array of emails**.
+
+- **Each author can certify only themselves.** If the caller is an author of the paper and their own email is in the array, the caller's certification is recorded (with the time). Every other email in the array is ignored, whether it belongs to a co-author or to someone who is not an author; an array without the caller's own email changes nothing (`ok: true`, `change_list: []`).
+- **Chairs** may certify for any of the paper's authors: the listed authors' certifications are recorded, and their entries also carry `"admin": true`.
+- An author who has already certified stays certified; sending `[]` does not remove a certification (`change_list: []`).
+- A value that is not an array (e.g. `true`) is refused (see Errors).
+- **`max_submissions`:** if recording the caller's certification would make them certify more non-withdrawn papers than `max_submissions`, it is not saved: `ok: true`, a status-2 message, `change_list: []`.
+- **Withdrawing** a paper (`"withdrawn": true`) removes the certifications on it and frees each author's place under `max_submissions`; the withdrawn paper then shows `false` for the field.
+
+### `GET /{p}/paper`
+
+The field appears under its name:
+
+| Response field | Meaning |
+|---|---|
+| `paper.Certification` | `false` when nobody has certified; otherwise an object as below |
+| `paper.Certification.complete` | `true` when every author of the paper has certified, else `false` |
+| `paper.Certification.entries` | array of `{email, at}`, one per certified author, in the order of the paper's author list (not the order of certifying) |
+| `paper.Certification.entries[].email` | the author's email |
+| `paper.Certification.entries[].at` | when they certified (format not checked) |
+
+A paper on which nobody has certified (for example a new paper) shows `false`. The field is **omitted** for a PC member (who is not an author) when the paper is blind; chairs and the paper's authors see it, and PC members see it when `author_visibility` (N008) is `"open"`.
+
+## Changes to earlier features
+
+- **Papers (F03):** paper objects carry the certification field.
+- **Withdrawal (N003):** withdrawing a paper now also clears its certifications, freeing the authors' certification places.
+
+## Who may use it
+
+| Operation | Who |
+|---|---|
+| defining the field (`POST /settings`) | chairs |
+| certifying (`POST /paper`) | each author of the paper, for themselves only, while they may edit the paper; chairs, for any author |
+| reading the field | the paper's authors and chairs; PC members only on non-blind papers |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| value is not an array of emails (e.g. `true`) | 200 | `false`, `valid: false`, `change_list: []` | `Certification` (the field's name) |
+| certifying more papers than `max_submissions` | 200 | **`true`**, `change_list: []`; not saved | status-2 message |
+| emails of other people in the array | 200 | `true` | ignored |
+
+## Examples
+
+In each example the chair has set `{"submission_open": true, "submission_done": "2030-01-01 00:00", "sf": [{"id": "submission", "required": "no"}]}` and the certification field above (`max_submissions` 1).
+
+Two authors on paper 1; Eddie Kohler tries to certify both, Randy Katz then certifies himself:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler, no roles)
+     {"Certification": ["kohler@seas.harvard.edu", "randy@cs.berkeley.edu"]}
+GET /api/1/paper         (as Jane Chair, chair)
+→ 200 {"ok": true, "paper": {"Certification": {"complete": false,
+       "entries": [{"email": "kohler@seas.harvard.edu", ...}]}, ...}}
+POST /api/paper?p=1      (as Randy H. Katz, no roles)      {"Certification": ["randy@cs.berkeley.edu"]}
+GET /api/1/paper         (as Jane Chair)
+→ 200 {"ok": true, "paper": {"Certification": {"complete": true,
+       "entries": [{"email": "kohler@seas.harvard.edu", ...}, {"email": "randy@cs.berkeley.edu", ...}]}, ...}}
+```
+
+Over the limit, then freed by withdrawing (Eddie Kohler's papers 1 and 2):
+
+```
+POST /api/paper?p=1      (as Eddie Kohler)     {"Certification": ["kohler@seas.harvard.edu"]}
+POST /api/paper?p=2      (as Eddie Kohler)     {"Certification": ["kohler@seas.harvard.edu"]}
+GET /api/2/paper         (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"Certification": false, ...}}
+POST /api/paper?p=1      (as Eddie Kohler)     {"withdrawn": true}
+POST /api/paper?p=2      (as Eddie Kohler)     {"Certification": ["kohler@seas.harvard.edu"]}
+GET /api/2/paper         (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"Certification": {"complete": true,
+       "entries": [{"email": "kohler@seas.harvard.edu", ...}]}, ...}}
+```
+
+A non-list value:
+
+```
+POST /api/paper?p=1      (as Eddie Kohler)     {"Certification": true}
+→ 200 {"ok": false, "valid": false, "change_list": [], "message_list": [{"field": "Certification", ...}]}
+```

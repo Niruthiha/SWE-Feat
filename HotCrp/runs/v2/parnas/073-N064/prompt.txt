@@ -1,0 +1,179 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N064 · Metareviews (cross-cutting, M)
+
+## Goal
+
+A metareviewer is a PC member who sums up a paper's reviews. She needs to read the other reviews before writing her own. Chairs assign metareviews, remove untouched ones, and decide whether the rest of the PC may learn who the metareviewer is.
+
+## Interface
+
+### `POST /assign` (F11) — actions `metareview` and `clearmetareview`
+
+Rows: `{"pid": P, "action": "metareview" | "clearmetareview", "email": E}`.
+
+| `action` | Effect | `assignments[].action` |
+|---|---|---|
+| `metareview` | gives PC member `email` a metareview of the paper: a review with `rtype` 5, `status` `"empty"` | `metareview` |
+| `clearmetareview` | removes `email`'s metareview of the paper, if she has not completed it | `clearreview` |
+
+`assignments[].email` names the reviewer. (N045's `review` with `review_type: "meta"` also gives a metareview.)
+
+- A user **without a PC role** cannot be a metareviewer: 403, no `field`; nothing changes.
+- `clearmetareview` on a **complete** metareview: 403, no `field`; the review stays. On a metareview saved as a draft it answers `ok: true` with a `clearreview` row, and the draft stays as a PC review (`rtype` 2). On a member who has no metareview of the paper it changes nothing (`assignment_count: 0`).
+
+### Writing a metareview (`POST /review`, F13)
+
+The metareviewer writes with the usual `POST /review?p=P`. A submitted metareview is `"complete"` with `review.rtype` 5, and gets a display ordinal like any review (N057).
+
+### What a metareviewer sees (`GET /reviews`, `GET /{p}/review`)
+
+A metareviewer of paper P sees **every** review of P, including other people's unwritten (`"empty"`) assignments, **before** writing her own. A PC member who is not the metareviewer still follows N052, and a non-chair PC member does not see other people's unwritten reviews.
+
+Other PC members see a metareview under N052's rules like any other review.
+
+### Setting `review_identity_visibility_meta` (`GET /settings`, `POST /settings`)
+
+`settings.review_identity_visibility_meta` / `review_identity_visibility_meta` decides when a PC member (not a chair, not the metareviewer herself) sees **who** wrote a metareview she can read. Observed with `review_visibility_pc: "always"` (N052):
+
+| Value | A PC member with no review of the paper | A PC member with an unfinished assignment on the paper | A PC member whose own review of the paper is complete |
+|---|---|---|---|
+| `never` | hidden | hidden | hidden |
+| `after_review` | hidden | hidden | shown |
+| `if_assigned` | hidden | shown | shown |
+| `always` | shown | shown | shown |
+| `default` (**default**) | shown | shown | shown |
+
+A hidden identity means: the metareview is returned with its content (`OveMer`, …) but **without `reviewer_email`** (absent, not `null`), as in N053.
+
+Any other value is invalid (N001: HTTP 200, `ok: false`, `valid: false`, field `review_identity_visibility_meta`, nothing saved).
+
+### Search (`GET /search`, F07) — keyword `meta:`
+
+`meta:` counts a paper's metareviews, with N025's forms:
+
+| Search | Matches papers with |
+|---|---|
+| `meta:any`, `meta:>0`, `has:meta` | at least one metareview (written or not) |
+| `meta:NAME` | a metareview by a user whose name or email contains NAME |
+
+## Changes to earlier features
+
+- **Reviews (F13):** metareviews (`rtype` 5) can be assigned; their reviewers read every review of the paper before writing.
+- **Review visibility (N052):** the metareviewer of a paper sees all its reviews regardless of `review_visibility_pc`.
+- **Identity visibility (N053):** identities of metareviewers follow `review_identity_visibility_meta`.
+- **Assignments (F11, N045):** new actions `metareview` and `clearmetareview`.
+- **Search (F07, N025):** new keyword `meta:`.
+- **Settings (F01, N001):** new setting.
+
+## Who may use it
+
+- **Assigning and clearing:** chairs (F11).
+- **Being a metareviewer:** PC members only.
+- **The setting:** chairs only (F01).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `metareview` for a user without a PC role | 403 | false | none |
+| `clearmetareview` after the metareviewer has completed her review | 403 | false | none |
+| unknown `review_identity_visibility_meta` value | 200 | false, `valid: false` | `review_identity_visibility_meta` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; reviewing is open; Estrin and Varghese are primary reviewers of paper 1; Estrin submitted `OveMer` 4.
+
+```
+POST /api/assign   [{"pid": 1, "action": "metareview", "email": "christophe.diot@sophia.inria.fr"}]   (as Jane Chair, chair)
+GET /api/reviews?p=1        (as Christophe Diot, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "complete", "OveMer": 4, ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "rtype": 4, "status": "empty", "OveMer": null, ...},
+        {"reviewer_email": "christophe.diot@sophia.inria.fr", "rtype": 5, "status": "empty", "OveMer": null, ...}]}
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}        (as Christophe Diot)
+→ 200 {"ok": true, "review": {"rtype": 5, "status": "complete", ...}, ...}
+GET /api/search?q=meta:any        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+Clearing, and refusals:
+
+```
+POST /api/assign   [{"pid": 2, "action": "metareview", "email": "jon@cs.ucl.ac.uk"}]   (as Jane Chair)
+POST /api/assign   [{"pid": 2, "action": "clearmetareview", "email": "jon@cs.ucl.ac.uk"}]   (as Jane Chair)
+→ 200 {"ok": true, "assignments": [{"action": "clearreview", "email": "jon@cs.ucl.ac.uk", ...}], ...}
+POST /api/assign   [{"pid": 1, "action": "metareview", "email": "van@ee.lbl.gov"}]   (as Jane Chair)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Hidden identity (`review_visibility_pc: "always"`, `review_identity_visibility_meta: "never"`, Diot's metareview complete with `OveMer` 3):
+
+```
+GET /api/reviews?p=1        (as Jon Crowcroft, pc)
+→ 200 {"ok": true, "reviews": [{"OveMer": 3, ...}]}
+```

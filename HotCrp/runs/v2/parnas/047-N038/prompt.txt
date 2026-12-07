@@ -1,0 +1,166 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N038 · Allotment voting (cross-cutting, M)
+
+## Goal
+
+PC members can vote for the papers they most want to discuss. Each member has an allotment of votes (say 10) for a voting tag (say `vote`) and spreads them over papers with their private tag `~vote`. The shared tag `vote` then shows each paper's total, which nobody can set directly.
+
+## Interface
+
+### `POST /settings`
+
+New setting **`tag_vote_allotment`**: a space-separated list of voting tags, each written `name#N` where `N` is each member's allotment, e.g. `"vote#10"`. A name without `#N` gets allotment 1. The setting reads back in that normalized form, sorted by name ignoring letter case: `"vote#10 v2"` reads back `"v2#1 vote#10"`, `"zed#3 alpha#2 Mid"` reads back `"alpha#2 Mid#1 zed#3"`. (In such an answer `change_list` may name `tag_vote_allotment` more than once.) Default `""`.
+
+### Voting (`POST /{p}/tags`, F08)
+
+For a voting tag `vote`:
+
+| Input (as a PC member or chair) | Effect |
+|---|---|
+| `add_tags=~vote#N`, N > 0 | the caller gives N votes to paper `p` (replacing their earlier votes on `p`) |
+| `~vote` or `~vote#0` | value 0 means **no vote**: the caller has no vote on `p` |
+| `~vote#-1` (negative), or `remove_tags=~vote` | withdraws the caller's vote on `p` |
+| `add_tags=vote#4` (the shared tag) | **silently ignored**, also for a chair: `ok: true`, the total is unchanged |
+
+- **Allotment:** a member's votes over all papers may not exceed the allotment. A change that would exceed it is refused: 200, `ok: false`, two messages without `field` (status 2 and status −5), **no `tags` field**, and nothing changes.
+- **Totals:** the shared tag `vote` on a paper has as its value the **sum of all members' votes** on the paper (`vote#5` for votes 3 + 2). A paper with no votes does not carry it. Totals update at once.
+
+### What callers see
+
+- **`GET /{p}/tags`, `paper.tags`:** a PC member sees their own vote (`4~vote#3`, F08's private-tag form) and the total (`vote#5`). Others' votes are never shown: a **chair does not see members' votes**, only the total.
+- **Remaining-votes message:** an information message with **`status` −4** tells how many votes the caller has left on a voting tag ("7 votes remaining"). The answer stays `ok: true`.
+  - `GET /{p}/tags` and `GET /{p}/tagmessages`: one such message **per voting tag** on which the caller still has votes left. Every PC member and chair gets them, also one who has not voted ("10 votes remaining").
+  - `POST /{p}/tags`: one such message per voting tag **that the request changed** and on which votes are left; none when the request changed no voting tag (`add_tags=foo` → `message_list: []`).
+  - **When the caller's allotment of a tag is fully used, there is no message for it** (`message_list: []` with a single voting tag).
+- **`GET /alltags`:** a PC member who voted gets `"~vote"` and `"vote"`; a member or chair who has not voted gets `"vote"`. Both get `readonly_tagmap: {"vote": true}` (N031's field): the shared voting tag is read-only for everyone, chairs included (an attempt to set it is ignored, not refused, as above).
+
+### `GET /search`
+
+| Search | Order |
+|---|---|
+| `order:vote` | papers with votes, by **increasing** total |
+| `rorder:vote` | by **decreasing** total |
+| `#vote` | by **decreasing** total (unlike ordinary tags, N023) |
+| `#~vote` | papers on which the caller has voted |
+
+Equal totals are listed by increasing paper number.
+
+## Changes to earlier features
+
+- **Tags (F08):** for a voting tag, the shared tag is computed from the private ones and cannot be set; private values carry votes. `GET /{p}/tagmessages` and tag answers now carry status −4 messages.
+- **Tag order (F08):** F08 said `tags` lists are sorted by name ignoring letter case. In fact the caller's **private tags come first**, then the ordinary tags, each group sorted ignoring letter case: `/alltags` → `["~Aaa", "~zzz", "aaa", "bbb", "Zed"]`, `["~vote", "vote"]`; `GET /{p}/tags` → `["4~Aaa#0", "4~zzz#0", "aaa#0", "bbb#0", "Zed#0"]`. (Chair-only `~~` tags also come first, N031.)
+- **Tag search (N023):** `#NAME` alone lists a voting tag by decreasing value.
+- **Read-only tags (N031):** voting tags appear in `readonly_tagmap`, also for chairs.
+
+## Who may use it
+
+- **Chairs** set `tag_vote_allotment`.
+- **PC members and chairs** vote with their own `~vote`, within the allotment, on papers whose tags they may change (F08, N032).
+- Nobody sets the shared total.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| vote beyond the allotment | 200 | false, no `tags`; nothing changes | two messages (status 2 and −5), no `field` |
+| setting the shared total (`vote#4`) | 200 | true; ignored | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+The chair has set `{"tag_vote_allotment": "vote#10"}`. Deborah Estrin (user 4) adds `~vote#3` and George Varghese `~vote#2` on paper 1:
+
+```
+GET /api/1/tags          (as Christophe Diot, pc)
+→ 200 {"ok": true, "tags": ["vote#5"], ...}
+GET /api/1/tags          (as Deborah Estrin, pc)
+→ 200 {"ok": true, "tags": ["4~vote#3", "vote#5"], ...}
+POST /api/1/tags   form: remove_tags=~vote        (as Deborah Estrin)
+GET /api/1/tags          (as Christophe Diot)
+→ 200 {"ok": true, "tags": ["vote#2"], ...}
+```
+
+Only Deborah Estrin has voted (`~vote#3` on paper 1):
+
+```
+POST /api/2/tags   form: add_tags=~vote#8        (as Deborah Estrin)
+→ 200 {"ok": false, "message_list": [{"status": 2, ...}, {"status": -5, ...}]}
+POST /api/1/tags   form: add_tags=vote#4        (as Deborah Estrin)
+→ 200 {"ok": true, "tags": ["4~vote#3", "vote#3"], ...}
+GET /api/1/tagmessages          (as Deborah Estrin)
+→ 200 {"ok": true, "pid": 1, "message_list": [{"status": -4, "message": "..."}]}
+GET /api/alltags          (as Deborah Estrin)
+→ 200 {"ok": true, "tags": ["~vote", "vote"], "readonly_tagmap": {"vote": true}, ...}
+```
+
+Votes 2 and 5 by Deborah Estrin on papers 1 and 2, and 1 by George Varghese on paper 3:
+
+```
+GET /api/search?q=rorder:vote          (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [2, 1, 3], ...}
+```

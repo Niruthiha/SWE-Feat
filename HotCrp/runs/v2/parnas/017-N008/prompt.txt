@@ -1,0 +1,179 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N008 · Submission anonymity (cross-cutting, L)
+
+## Goal
+
+Conferences differ in whether reviewers should know who wrote a paper. Until now submissions were always blind to the PC. This feature lets the chair choose the anonymity policy: fully open, blind, blind but authors may opt out, or blind until the PC member has submitted their own review. Everywhere authors could be revealed (reading a paper, author search, conflict lists) the same rule decides what a PC member sees.
+
+## Interface
+
+### `POST /settings` / `GET /settings`
+
+New setting:
+
+| Settings key | Values | Meaning |
+|---|---|---|
+| `author_visibility` | `"open"`, `"optional"`, `"blind"`, `"blind_until_review"` | submission anonymity. Initially `"blind"` |
+
+- `"open"`: PC members see the authors of every paper they may view.
+- `"optional"`: papers are blind unless the paper's authors set `nonblind: true` on it.
+- `"blind"`: PC members never see authors (the behaviour before this feature).
+- `"blind_until_review"`: a PC member sees a paper's authors once **that PC member has submitted** a review of the paper (status `complete`). A draft review is not enough; other members' reviews do not count.
+
+`GET /settings` reports it as `settings.author_visibility`. Any other value (for example `"sometimes"`) is refused and nothing is saved.
+
+### `POST /paper`
+
+New key of the paper object:
+
+| Request key | Meaning |
+|---|---|
+| `nonblind` | boolean. `true`: the authors give up anonymity for this paper. Used when `author_visibility` is `"optional"` |
+
+Under `"optional"`, sending it changes `change_list` to include `nonblind` when the value changes. Under the other modes the key is ignored: the edit succeeds with a warning on field `options`, and `nonblind` is not in `change_list`.
+
+### `GET /{p}/paper`
+
+New response field, and a new rule for `paper.authors`:
+
+| Response field | Meaning |
+|---|---|
+| `paper.nonblind` | `true` or `false` (default `false`). Present when `author_visibility` is `"optional"`, for everyone who may view the paper (its authors, chairs, PC members). **Omitted** under the other modes |
+| `paper.authors` | as before, plus: shown to a PC member when that member **may see the paper's authors** (rule below) |
+
+**"May see the paper's authors"** for a PC member who is neither an author nor a chair:
+
+| `author_visibility` | PC member sees authors when |
+|---|---|
+| `open` | always |
+| `optional` | the paper has `nonblind: true` |
+| `blind` | never |
+| `blind_until_review` | the member has submitted a review of this paper |
+
+Authors of the paper and chairs always see authors, as before. `GET /papers` follows the same rule for each listed paper.
+
+## Changes to earlier features
+
+- **Papers (`GET /{p}/paper`, `GET /papers`):** previously `authors` was omitted for everyone except the paper's authors and chairs. Now it is also shown to PC members who may see the paper's authors (table above). `paper.contacts` follows the same rule: a PC member who may see the authors also sees the contacts; otherwise it stays omitted.
+- **Search (`GET /search`):** the author keyword `au:` (`au:TEXT`) and plain words matching an author's name now match for a PC member exactly when that member may see the paper's authors. Under `"open"`, `au:kohler` finds Eddie Kohler's submitted papers for a PC member; under `"optional"`, only the papers with `nonblind: true`; under `"blind_until_review"`, only papers the member has submitted a review for.
+- **Conflicts (`paper.pc_conflicts`):** previously omitted for PC members who are not authors. Now a PC member who may see the paper's authors also sees `paper.pc_conflicts` (for example `{"varghese@ccrc.wustl.edu": true}`). This was observed under `open`, under `optional` with `nonblind: true`, and under `blind_until_review` after the member's own review. (`GET /settings` also reports a setting `conflict_visibility`, initially `"if_authors_visible"`; only that value is covered here.)
+
+## Who may use it
+
+- `author_visibility`: chairs, through `POST /settings`.
+- `nonblind`: whoever may edit the paper (its authors and contacts, and chairs).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `POST /settings` with an unknown `author_visibility` value, e.g. `"sometimes"` | 200 | false (`valid: false`, `change_list: []`) | `author_visibility` |
+
+## Examples
+
+In each example submissions are open and Eddie Kohler has submitted paper 1.
+
+With `author_visibility` `"open"`, a PC member reads the paper and searches by author (Randy Katz's paper 2 is not found):
+
+```
+GET /api/1/paper                (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"authors": [{"email": "kohler@seas.harvard.edu", ...}], ...}, ...}
+
+GET /api/search?q=au:kohler     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+With `"optional"`, before and after the author opts out:
+
+```
+GET /api/1/paper                (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"nonblind": false, ...}, ...}        (no "authors")
+
+POST /api/paper?p=1             (as Eddie Kohler, no roles)
+     {"nonblind": true}
+GET /api/1/paper                (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"nonblind": true, "authors": [{"email": "kohler@seas.harvard.edu", ...}], ...}, ...}
+```
+
+With `"blind_until_review"`, reviews open and self-assignment on: Deborah Estrin submitted a review, George Varghese saved only a draft:
+
+```
+GET /api/1/paper                (as George Varghese, pc)
+→ 200 {"ok": true, "paper": {...}, ...}                           (no "authors")
+GET /api/1/paper                (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {"authors": [{"email": "kohler@seas.harvard.edu", ...}], ...}, ...}
+```
+
+An unknown mode:
+
+```
+POST /api/settings              (as Jane Chair, chair)
+     {"author_visibility": "sometimes"}
+→ 200 {"ok": false, "valid": false, "change_list": [],
+       "message_list": [{"field": "author_visibility", ...}], ...}
+```

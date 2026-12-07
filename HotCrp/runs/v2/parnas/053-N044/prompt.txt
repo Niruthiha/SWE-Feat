@@ -1,0 +1,189 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N044 · Bulk preferences (local, M)
+
+## Goal
+
+Entering review preferences (N041) one paper at a time is slow. Members and chairs can set preferences in bulk: as assignment rows, for every paper of a search, or from an uploaded preference file. They can also download preferences as CSV files.
+
+## Interface
+
+### `POST /assign` (F11) — new action `pref`
+
+| Row field | Meaning |
+|---|---|
+| `pid` | paper number, or `"all"` for every paper |
+| `action` | `pref` |
+| `email` | the PC member whose preference is set |
+| `preference` | the preference: a number (`5`) or text with a letter (`"7X"`). **An empty value (`""`) clears it** |
+| `expertise` | optional letter `X`, `Y` or `Z` |
+
+Each row is reported in `assignments` (all-or-nothing rule of F11) as:
+
+| Field | Meaning |
+|---|---|
+| `assignments[].pid` | the paper |
+| `assignments[].action` | **`"preference"`** (not `pref`) |
+| `assignments[].email` | the member |
+| `assignments[].preference` | the new preference as a **string**: `"5"`, `"4Y"` (number then letter); `"none"` when cleared |
+
+Each row also has the member's `name` ("Deborah Estrin"); `assignment_header` is `["pid", "action", "email", "name", "preference"]` for `pref` rows alone. With `pid: "all"` the order of the rows is not specified.
+
+A preference set this way is read with `GET /{p}/revpref` like any other.
+
+### `POST /searchaction` — new actions `setpref`, `uploadpref`
+
+Parameters as form fields (N029: `action`, `q`, `t`). Both answer like `POST /assign`: `valid: true` and one `assignments` row per preference set, in increasing paper order, with the fields above.
+
+| Action | Parameters | Effect |
+|---|---|---|
+| `setpref` | `preference` (required), optional `expertise`, optional `reviewer` | sets the preference on every paper of the search `q`. Without `reviewer`, the caller's own; with `reviewer` (an email; chairs), that member's |
+| `uploadpref` | `preffile`, optional `reviewer` (chairs) | reads `preffile`: text lines `paper,preference` (for example `1,10X\n2,-3\n`); a header line `paper,preference` is accepted too. Sets the caller's (or `reviewer`'s) preference on each listed paper |
+
+### `GET /searchaction` — new downloads `get/revpref`, `get/allrevpref`
+
+Both are **GET only** (`POST /searchaction` with them → 405) and answer **CSV text**, not JSON, written as in N030 (header row, `\n` line ends, no `ok`). Rows follow the papers of the search `q` in increasing paper order.
+
+| Action | Header | Rows |
+|---|---|---|
+| `get/revpref` | `paper,title,preference` | **one row per paper of the search**, with the caller's preference in text form (`3`, `4X`), **`0` when none**. A chair may add `reviewer` (an email) to download that member's preferences; the header is then `paper,title,email,preference` and each row carries the member's email in third place. A PC member naming another `reviewer` gets that header alone, with no rows |
+| `get/allrevpref` | `paper,title,given_name,family_name,email,conflict,preference,expertise` | one row per PC member **who has a preference** on the paper, members in `GET /pc` order (F02). `conflict` is `conflict` when the member is conflicted with the paper (declared by the authors or set by a chair), empty otherwise. The number and the letter are in **separate columns**: `-1,Y`; `expertise` is empty when there is no letter |
+
+## Changes to earlier features
+
+- **Assignments (F11):** F11 said only chairs may call `POST /assign`. **A PC member may send `pref` rows for their own preferences** (answer `valid: true`); a row naming another member is refused (403). Chairs may set any PC member's preference.
+- **Search actions (N029, N030):** new actions above. A PC member's `setpref` sets their own preferences.
+- **Preference range and locking (N042)** apply to all three ways of setting preferences. An out-of-range value in a `pref` row, `setpref` or `uploadpref` refuses the request (200, `ok: false`, `valid: false`, no `field`). While `preference_editable` is `false`, a PC member's own `pref` rows and `setpref` answer 403; chairs are not affected.
+
+## Who may use it
+
+| Operation | Chair | PC member | No PC role |
+|---|---|---|---|
+| `pref` rows, `setpref`, `uploadpref` | any PC member's | own only | no: 403 for `pref` rows, 404 for `setpref`/`uploadpref` |
+| `reviewer` naming another member | yes | no: `setpref` 403; `uploadpref` sets nothing (Errors) | — |
+| `get/revpref` | yes (with `reviewer`: any member) | own | no: 405 |
+| `get/allrevpref` | yes | no: 405 | no: 405 |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `pref` row sent by a user without a PC role, or naming one in `email` | 403 | false, `valid: false` | none |
+| `setpref`/`uploadpref` by a user without a PC role | 404 | false | none |
+| invalid preference value in a `pref` row or `setpref` | 200 | false, `valid: false` | none |
+| invalid line in `preffile` (`1,abc`) | 403 | false, `valid: false` | none |
+| PC member's `pref` row for another member | 403 | false, `valid: false` | none |
+| PC member's `setpref` naming another `reviewer` | 403 | false | none |
+| `get/revpref` or `get/allrevpref` sent with POST, `get/allrevpref` by a PC member, `get/revpref` by a user without a PC role | 405 | false | — |
+
+Refused requests change nothing and carry no `assignments`. A PC member's `uploadpref` naming another `reviewer` is not refused but sets nothing: 200, `valid: true`, `assignment_count: 0`, `assignments: []`.
+
+## Examples
+
+Papers 1 "Alpha paper", 2 "Beta paper", 3 "Gamma paper" are submitted.
+
+```
+POST /api/assign   [{"pid": 1, "action": "pref", "email": "estrin@usc.edu", "preference": 5},
+                    {"pid": 2, "action": "pref", "email": "varghese@ccrc.wustl.edu", "preference": 4, "expertise": "Y"}]        (as Jane Chair, chair)
+→ 200 {"ok": true, "valid": true, "assignments": [
+        {"pid": 1, "action": "preference", "email": "estrin@usc.edu", "preference": "5", ...},
+        {"pid": 2, "action": "preference", "email": "varghese@ccrc.wustl.edu", "preference": "4Y", ...}], ...}
+POST /api/assign   [{"pid": 1, "action": "pref", "email": "varghese@ccrc.wustl.edu", "preference": 6}]        (as Deborah Estrin, pc)
+→ 403 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Search actions (as Deborah Estrin):
+
+```
+POST /api/searchaction   form: action=setpref&q=1 2&preference=3
+→ 200 {"ok": true, "valid": true, "assignments": [
+        {"pid": 1, "action": "preference", "email": "estrin@usc.edu", "preference": "3", ...}, {"pid": 2, ...}], ...}
+POST /api/searchaction   form: action=uploadpref&q=&preffile=1,10X\n2,-3\n
+→ 200 {"ok": true, "valid": true, "assignments": [{"pid": 1, "preference": "10X", ...}, {"pid": 2, "preference": "-3", ...}], ...}
+```
+
+The `preffile` text of the last request, line by line:
+
+```
+1,10X
+2,-3
+```
+
+Downloads. Estrin set 3 on paper 1 and 4X on paper 3; Varghese 9 on paper 1; Diot −1Y on paper 2:
+
+```
+GET /api/searchaction?action=get/revpref&q=1-3        (as Deborah Estrin)
+→ 200 paper,title,preference
+      1,Alpha paper,3
+      2,Beta paper,0
+      3,Gamma paper,4X
+GET /api/searchaction?action=get/allrevpref&q=1-3        (as Jane Chair)
+→ 200 paper,title,given_name,family_name,email,conflict,preference,expertise
+      1,Alpha paper,Deborah,Estrin,estrin@usc.edu,,3,
+      1,Alpha paper,George,Varghese,varghese@ccrc.wustl.edu,,9,
+      2,Beta paper,Christophe,Diot,christophe.diot@sophia.inria.fr,,-1,Y
+```

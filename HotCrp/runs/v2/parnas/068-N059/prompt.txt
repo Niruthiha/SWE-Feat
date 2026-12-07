@@ -1,0 +1,199 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Organize the code around design decisions that are difficult to make or likely to change. Keep the details of each such decision inside a module so its callers can use it without depending on those details. Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N059 · External review requests (cross-cutting, L)
+
+## Goal
+
+Chairs and the PC members reviewing a paper can ask outside experts to review it. A request names a person by email; if the person has no account yet, one is created. The requested person gets a review of the paper and may read it.
+
+## Interface
+
+### `POST /{p}/requestreview`
+
+Asks a person to review paper `p`. **Form-fields** body:
+
+| Field | Meaning |
+|---|---|
+| `email` | required: the person to ask (left out → 400, field `email`) |
+| `given_name`, `family_name`, `affiliation` | optional: used when `email` belongs to no account. The account is created with these names and this affiliation |
+| `reason` | optional: an explanation for the person. It is not returned in the answer |
+| `round` | optional: the round (N049) to put the review in. It overrides `review_default_external_round` |
+| `override` | `1`: a chair bypasses some refusals: a declined request (N060), a potential conflict (N061). Not an author's conflict |
+
+**Answer:** `ok: true` and `action`, which says what happened:
+
+| `action` | Meaning |
+|---|---|
+| `"request"` | the review exists at once (below) |
+| `"propose"` | the request waits for a chair (see N061); no review exists |
+
+The answer carries **no review number**. Other fields may follow and are not specified.
+
+**The review created by a request:**
+- a person without a PC role, including a newly created account, gets an **external** review (`rtype` 1) with `status` `"empty"`;
+- a PC member who is requested gets a **PC review** (`rtype` 2);
+- an external review is placed in the round named by `review_default_external_round` (below), unless `round` is given. A PC review is placed in the default round (N049);
+
+**Access:** the requested person may read the paper (`GET /{p}/paper` answers it, `paper.pid`, `paper.title`). It is in that person's default search.
+
+**Learning the review number.** A chair's `POST /review?p=P&u=<email>&create_users=0` with the JSON body `{}` answers the existing review of that person (`review.rid` is its number) and changes nothing; its `status` stays as it was.
+
+### Setting `review_default_external_round` (`GET /settings`, `POST /settings`)
+
+`settings.review_default_external_round` / `review_default_external_round`: the name of the round that new external reviews are placed in. It must name a round in N049's `review` list; otherwise the request is invalid (N001: HTTP 200, `ok: false`, `valid: false`, field `review_default_external_round`). Not set (`""`): external reviews go to the default round like other reviews.
+
+Example: with rounds `R1`, `R2` and `"R2"` here, a requested review has `round` `"R2"`; PC reviews keep no `round` field.
+
+### `POST /assign` (F11) — new action `externalreview`
+
+Rows: `{"pid": P, "action": "externalreview", "email": E}` (chairs, as F11).
+
+| Reviewer | Result | `assignments[].action` |
+|---|---|---|
+| a user without a PC role | external review (`rtype` 1) | `externalreview` |
+| a PC member | PC review (`rtype` 2) | `pcreview` |
+| an author of the paper | refused: 403, no `field` | — |
+
+`assignments[].email` names the reviewer.
+
+### Search (`GET /search`, F07) — keyword `ext:` and scope `req`
+
+`ext:` counts a paper's **external** reviews (`rtype` 1), with the forms of N025's review keywords:
+
+| Search | Matches papers with |
+|---|---|
+| `ext:any`, `ext:>0`, `has:ext` | at least one external review |
+| `ext:1` | exactly one external review |
+| `ext:none` | no external review |
+| `ext:NAME` (`ext:van`) | an external review by a user whose name or email contains NAME |
+
+`re:NAME` (N025) also finds requested reviewers (`re:van`).
+
+**Scope `t=req`:** the papers on which **the caller** requested an external review. A paper where she is only assigned is not included; nor is one where her only request gave a PC member a review, or is a pending proposal (N061). A chair's `t=req` lists only her own requests.
+
+## Changes to earlier features
+
+- **Reviews (F13), reminder:** as F13 states, a `POST /review` **JSON** body **without** `submitted` is submitted as with `submitted: true` (`complete` when every required field is set); only `submitted: false` keeps it a draft. **This holds for JSON bodies only:** a new review written with form fields is saved as a draft (N050), and an offline form (`text/plain`, N058) keeps N058's rule (without the readiness section, a new review is saved as a draft).
+
+- **Reviews (F13):** external reviews (`rtype` 1) now exist.
+- **Paper access (F03):** a requested reviewer may read the paper.
+- **Order of `GET /reviews` (F13, N045, N057):** external reviews (`rtype` 1) that have **no display ordinal** (never complete: `empty`, `acknowledged`, `draft`, `delivered`, `approved`) are placed by their requester. Within a paper:
+  1. all other reviews (every non-external review, and external reviews that have an ordinal) are ordered as N057 states: those with an ordinal in ordinal order, then the rest in creation order;
+  2. one requested with `requestreview` by a user who has a review of the paper comes **directly after that review**, wherever it stands (also after a complete one); several follow in request order;
+  3. those whose requester has no review of the paper (a chair who does not review it, also via `externalreview`) come **last**, in creation order.
+
+  A requested PC member gets a PC review (`rtype` 2), which follows rule 1. Examples: Estrin (primary, assigned first), Varghese (primary), then Estrin requests Van Jacobson → Estrin, Jacobson, Varghese. Varghese requests Jacobson, then Estrin requests Katz → Estrin, Katz, Varghese, Jacobson. Estrin complete (`A`), Varghese complete later (`B`), Jacobson (requested by Estrin) `empty` → Estrin, Jacobson, Varghese.
+- **Assignments (F11):** new action `externalreview`.
+- **Search (F07, N025):** new keyword `ext:` and scope `req`.
+- **Settings (F01, N049):** new setting `review_default_external_round`.
+
+## Who may use it
+
+- **Chairs:** may request reviews on any paper.
+- **PC members:** only on papers where they have a review assignment (primary, secondary or optional PC review). Elsewhere → 403, no `field`. Under N061's settings a member's request may become a proposal or be refused.
+- **Users without a PC role** (including the paper's authors and external reviewers): refused, no `field`: 403 when the caller may read the paper (an author of it, its external reviewer), 404 when she may not.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| PC member without a review assignment on the paper | 403 | false | none |
+| caller without a PC role who may read the paper | 403 | false | none |
+| caller without a PC role who may not read the paper | 404 | false | none |
+| `email` left out, or not a valid email address | 400 | false | `email` |
+| `email` sent empty by a PC member | 403 | false | none |
+| the person already reviews the paper | 400 | false | `email` |
+| the person is an author of the paper, asked by a PC member | 400 | false | `email`, `email` |
+| the person is an author of the paper, asked by a chair (also with `override=1`) | 400 | false | `email` |
+| `externalreview` row for an author of the paper | 403 | false | none |
+| `review_default_external_round` naming no defined round | 200 | false, `valid: false` | `review_default_external_round` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; reviewing is open; Estrin and Varghese are primary reviewers of paper 1.
+
+```
+POST /api/1/requestreview   FORM email=van@ee.lbl.gov        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "action": "request", ...}
+GET /api/reviews?p=1        (as Jane Chair, chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "rtype": 4, "status": "empty", ...},
+        {"reviewer_email": "van@ee.lbl.gov", "rtype": 1, "status": "empty", ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "rtype": 4, "status": "empty", ...}]}
+GET /api/1/paper        (as Van Jacobson, no role)
+→ 200 {"ok": true, "paper": {"pid": 1, "title": "Alpha paper", ...}}
+POST /api/1/requestreview   FORM email=van@ee.lbl.gov        (as Christophe Diot, pc, not assigned)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+A chair asks a person without an account:
+
+```
+POST /api/1/requestreview   FORM email=newcomer@example.org&given_name=Nova&family_name=Comer&affiliation=Example Lab   (as Jane Chair)
+GET /api/reviews?p=1        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "newcomer@example.org", "rtype": 1, "status": "empty", ...}]}
+```
