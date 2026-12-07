@@ -9,6 +9,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 K, CONDS = sys.argv[1], sys.argv[2:]
 R = {c: json.load(open(HERE / 'v2' / 'metrics' / f"{c.replace('/', '_')}_k{K}.json")) for c in CONDS}
+for c in CONDS:
+    q = HERE / 'v2' / 'metrics' / f"{c.replace('/', '_')}_k{K}_concerns.json"
+    if q.exists():
+        R[c].update(json.load(open(q)))
 
 ROWS = [
     ('Size', None, None),
@@ -19,8 +23,8 @@ ROWS = [
     ('Cyclomatic complexity per function (mean / p90 / max)', 'complexity', ('cyclomatic', 'mean', 'p90', 'max')),
     ('Share of functions with complexity > 10', 'complexity', 'share_over_10'),
     ('Module coupling (Martin)', None, None),
-    ('Afferent coupling Ca (mean / max)', 'module_coupling', ('Ca', 'mean', 'max')),
-    ('Efferent coupling Ce (mean / max)', 'module_coupling', ('Ce', 'mean', 'max')),
+    ('Fan-in = afferent coupling Ca (mean / max)', 'module_coupling', ('Ca', 'mean', 'max')),
+    ('Fan-out = efferent coupling Ce (mean / median / max)', 'module_coupling', ('Ce', 'mean', 'median', 'max')),
     ('Instability I (mean)', 'module_coupling', ('instability', 'mean')),
     ('Abstract classes', 'module_coupling', 'abstract_classes'),
     ('Distance from main sequence D (mean)', 'module_coupling', ('distance_main_sequence', 'mean')),
@@ -39,6 +43,17 @@ ROWS = [
     ('LCOM4 per class (mean; share > 1)', 'cohesion', ('', ('LCOM4', 'mean'), 'share_LCOM4_over_1')),
     ('TCC per class (mean)', 'cohesion', ('TCC', 'mean')),
     ('Module LCOM4 (mean / max)', 'cohesion', ('module_LCOM4', 'mean', 'max')),
+    ('Information hiding (interface size)', None, None),
+    ('Used share: definitions other modules use (mean)', 'interface', ('used_share', 'mean')),
+    ('Declared public share: names without _ (mean)', 'interface', ('declared_public_share', 'mean')),
+    ('Interface width: definitions used elsewhere (mean / max)', 'interface', ('interface_width', 'mean', 'max')),
+    ('Concerns (Eaddy et al. 2008; concern = feature)', None, None),
+    ('Scattering DOSC, files (mean)', 'file_level', 'DOSC_mean'),
+    ('Tangling DOTC, files (mean, line-weighted)', 'file_level', 'DOTC_weighted_mean'),
+    ('Scattering DOSC, functions/classes (mean)', 'definition_level', 'DOSC_mean'),
+    ('Tangling DOTC, functions/classes (mean, line-weighted)', 'definition_level', 'DOTC_weighted_mean'),
+    ('Files per feature / features per file (median)', 'file_level', ('', 'components_per_feature_median', 'features_per_component_median')),
+    ('Functions/classes per feature / features per function (median)', 'definition_level', ('', 'components_per_feature_median', 'features_per_component_median')),
 ]
 
 
@@ -49,6 +64,8 @@ def fmt(x):
 
 
 def cell(r, sec, spec):
+    if sec not in r:
+        return '–'
     s = r[sec]
     if isinstance(spec, str):
         return fmt(s.get(spec))
