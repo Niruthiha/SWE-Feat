@@ -14,7 +14,7 @@ Both designs built the same features in the same order with the same specs (v2),
 | code lines after the last feature | 15443 | 20666 | +34% |
 | code tokens after the last feature | 146900 | 201376 | +37% |
 | Python files after the last feature | 1 | 218 | |
-| share of the existing code read per feature (median) | 0.15 | 0.10 | |
+| share of the existing code read per feature (median) | 0.15 | 0.13 | |
 
 ## 2. Failures by cause
 
@@ -36,12 +36,12 @@ Code passed 100k tokens at feature 66 (default) and 49 (modular); 150k at – (f
 
 | features | design | cost per feature ($) | tool calls per feature | compactions per feature | share of code read (median) | lines read (median) |
 |---|---|---|---|---|---|---|
-| before 100k (< 66) | default | 0.67 | 15.5 | 0.18 | 0.222 | 873 |
-| after 100k (≥ 66) | default | 1.03 | 28.6 | 0.57 | 0.096 | 1221 |
-| before 100k (< 49) | modular | 0.81 | 18.5 | 0.31 | 0.159 | 1123 |
-| after 100k (≥ 49) | modular | 1.28 | 33.9 | 0.85 | 0.077 | 1208 |
-| 66–100: both above 100k | default | 1.03 | 28.6 | 0.57 | 0.096 | 1221 |
-| 66–100: both above 100k | modular | 1.37 | 37.0 | 1.00 | 0.068 | 1249 |
+| before 100k (< 66) | default | 0.67 | 15.5 | 0.18 | 0.223 | 887 |
+| after 100k (≥ 66) | default | 1.03 | 28.6 | 0.57 | 0.096 | 1265 |
+| before 100k (< 49) | modular | 0.81 | 18.5 | 0.31 | 0.268 | 1205 |
+| after 100k (≥ 49) | modular | 1.28 | 33.9 | 0.85 | 0.098 | 1428 |
+| 66–100: both above 100k | default | 1.03 | 28.6 | 0.57 | 0.096 | 1265 |
+| 66–100: both above 100k | modular | 1.37 | 37.0 | 1.00 | 0.090 | 1536 |
 
 Features 66–100 are the same features with both code bases above 100k tokens. Later features are also larger, so a before/after split mixes code size with feature difficulty; the same-features rows do not.
 

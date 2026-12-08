@@ -14,7 +14,7 @@ step k-1), the share the agent displayed through its tools: Read (offset/limit),
 `head`, `tail` on a file, and the line numbers printed by `grep -n`. A lower bound in one sense (output piped
 through other filters is not parsed) and approximate in another (line numbers drift once the agent edits a file).
 """
-import csv, io, json, re, shlex, sys, tarfile
+import csv, io, json, posixpath, re, shlex, sys, tarfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,79 +57,95 @@ def norm(path):
     return p
 
 
+ROOT='/work'
+def resolve(tok, cwd):
+    tok=tok.strip().strip('"\'')
+    p=tok if tok.startswith('/') else posixpath.normpath(posixpath.join(cwd, tok))
+    return p[len(ROOT)+1:] if p.startswith(ROOT+'/') else None
 def lines_read(transcript, files):
-    """{file: set(line numbers)} the agent displayed, for files in `files` (main agent and subagents)."""
-    seen = {f: set() for f in files}
-    uses = {}
-    def add(f, a, b):
-        f = norm(f)
-        if f in seen:
-            n = files[f]
-            seen[f].update(range(max(1, a), min(n, b) + 1))
-    for line in open(transcript, errors='replace'):
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        m = e.get('message') if isinstance(e.get('message'), dict) else None
-        if not m or not isinstance(m.get('content'), list):
-            continue
-        for b in m['content']:
-            if not isinstance(b, dict):
+    """{file: set(line numbers)} the agent displayed, for files in `files`. Tracks `cd` within and across Bash calls
+    (paths are resolved against /work), output piped into head / sed -n, Read, and grep -n hits in tool results.
+    Changed 2026-12-08: the earlier version ignored `cd`, so `cd /work/hotcrp; cat x.py` was not counted."""
+    seen={f:set() for f in files}; uses={}; cwd=[ROOT]; phase=[0]; byphase={}; total=[0]
+    def add(rel,a,b):
+        if rel in seen:
+            n=files[rel]; r=range(max(1,a),min(n,b)+1); seen[rel].update(r); total[0]+=len(r)
+            if len(r): byphase.setdefault(rel,set()).add(phase[0])
+    def bash(cmd):
+        grep_ctx=[]
+        for seg in re.split(r'&&|\|\||;|\n', cmd):
+            parts=seg.split('|'); first=parts[0].strip()
+            try: w=shlex.split(first)
+            except ValueError: continue
+            if not w: continue
+            if w[0]=='cd':
+                if len(w)>1:
+                    d=w[1] if w[1].startswith('/') else posixpath.normpath(posixpath.join(cwd[0],w[1]))
+                    cwd[0]=d
                 continue
-            if b.get('type') == 'tool_use':
-                uses[b['id']] = (b['name'], b.get('input') or {})
-                if b['name'] == 'Read':
-                    i = b['input']; off = int(i.get('offset') or 1); lim = int(i.get('limit') or 2000)
-                    add(i.get('file_path', ''), off, off + lim - 1)
-                if b['name'] == 'Bash':
-                    parse_bash(b['input'].get('command', ''), add, files)
-            elif b.get('type') == 'tool_result' and uses.get(b.get('tool_use_id'), ('',))[0] == 'Bash':
-                cmd = uses[b['tool_use_id']][1].get('command', '')
-                if 'grep' in cmd and '-n' in cmd:
-                    txt = b['content'] if isinstance(b['content'], str) else ''.join(
-                        c.get('text', '') for c in b['content'] if isinstance(c, dict))
-                    targets = [norm(t) for t in re.findall(r'[\w./-]+\.(?:py|sh|sql|js|ts|html|css)', cmd)]
-                    single = [t for t in targets if t in files]
-                    for l in txt.splitlines():
-                        mm = re.match(r'^([\w./-]+):(\d+)[:-]', l)
-                        if mm and norm(mm.group(1)) in files:
-                            add(mm.group(1), int(mm.group(2)), int(mm.group(2)))
-                        else:
-                            mm = re.match(r'^(\d+)[:-]', l)
-                            if mm and len(single) == 1:
-                                add(single[0], int(mm.group(1)), int(mm.group(1)))
-    return seen
-
-
-def parse_bash(cmd, add, files):
-    for seg in re.split(r'&&|\|\||;|\n', cmd):
-        first = seg.split('|')[0].strip()
-        try:
-            w = shlex.split(first)
-        except ValueError:
-            continue
-        if not w:
-            continue
-        fs = [x for x in w[1:] if norm(x) in files]
-        if w[0] == 'cat':
-            for f in fs:
-                add(f, 1, files[norm(f)])
-        elif w[0] == 'sed' and '-n' in w:
-            for prog in w[1:]:
-                for a, b2 in re.findall(r'(\d+),(\d+)p', prog):
+            # limits from later pipeline stages
+            lim=None; rng=None
+            for p in parts[1:]:
+                p=p.strip()
+                m=re.match(r'head\s+(?:-n\s*)?-?(\d+)',p)
+                if m: lim=int(m.group(1))
+                m=re.search(r"sed\s+-n\s+'?(\d+),(\d+)p",p)
+                if m: rng=(int(m.group(1)),int(m.group(2)))
+            fs=[r for r in (resolve(x,cwd[0]) for x in w[1:] if not x.startswith('-')) if r in seen]
+            if w[0] in ('cat','nl'):
+                if rng:
+                    for f in fs[:1]: add(f,*rng)
+                elif lim is not None:
+                    left=lim
                     for f in fs:
-                        add(f, int(a), int(b2))
-        elif w[0] in ('head', 'tail'):
-            n = 10
-            for i, x in enumerate(w):
-                if x == '-n' and i + 1 < len(w) and w[i + 1].lstrip('+').isdigit():
-                    n = int(w[i + 1].lstrip('+'))
-                elif re.fullmatch(r'-\d+', x):
-                    n = int(x[1:])
-            for f in fs:
-                tot = files[norm(f)]
-                add(f, 1, n) if w[0] == 'head' else add(f, tot - n + 1, tot)
+                        take=min(left,files[f]); add(f,1,take); left-=take
+                        if left<=0: break
+                else:
+                    for f in fs: add(f,1,files[f])
+            elif w[0]=='sed' and '-n' in w:
+                for prog in w[1:]:
+                    for a,b in re.findall(r'(\d+),(\d+)p',prog):
+                        for f in fs: add(f,int(a),int(b))
+                    for a in re.findall(r'(?:^|;)(\d+),\$p',prog):
+                        for f in fs: add(f,int(a),files[f])
+            elif w[0] in ('head','tail'):
+                n=10
+                for i,x in enumerate(w):
+                    if x=='-n' and i+1<len(w) and w[i+1].lstrip('+').isdigit(): n=int(w[i+1].lstrip('+'))
+                    elif re.fullmatch(r'-n?\d+',x): n=int(re.sub(r'\D','',x))
+                for f in fs: add(f,1,n) if w[0]=='head' else add(f,files[f]-n+1,files[f])
+            elif w[0] in ('grep','rg'):
+                grep_ctx.append((cwd[0], fs))
+        return grep_ctx
+    for line in open(transcript, errors='replace'):
+        try: e=json.loads(line)
+        except ValueError: continue
+        if e.get("type")=="system" and e.get("subtype")=="compact_boundary": phase[0]+=1; continue
+        m=e.get('message') if isinstance(e.get('message'),dict) else None
+        if not m or not isinstance(m.get('content'),list): continue
+        for b in m['content']:
+            if not isinstance(b,dict): continue
+            if b.get('type')=='tool_use':
+                i=b.get('input') or {}
+                if b['name']=='Read':
+                    off=int(i.get('offset') or 1); lim=int(i.get('limit') or 2000)
+                    add(resolve(i.get('file_path',''),cwd[0]),off,off+lim-1)
+                    uses[b['id']]=('Read',None)
+                elif b['name']=='Bash':
+                    uses[b['id']]=('Bash',bash(i.get('command','')))
+            elif b.get('type')=='tool_result':
+                u=uses.get(b.get('tool_use_id'))
+                if not u or u[0]!='Bash' or not u[1]: continue
+                txt=b['content'] if isinstance(b['content'],str) else ''.join(c.get('text','') for c in b['content'] if isinstance(c,dict))
+                gcwd,gfs=u[1][-1]
+                for l in txt.splitlines():
+                    mm=re.match(r'^([\w./-]+\.\w+)[:-](\d+)[:-]',l)
+                    if mm:
+                        r=resolve(mm.group(1),gcwd)
+                        if r in seen: add(r,int(mm.group(2)),int(mm.group(2))); continue
+                    mm=re.match(r'^(\d+)[:-]',l)
+                    if mm and len(gfs)==1: add(gfs[0],int(mm.group(1)),int(mm.group(1)))
+    return seen
 
 
 def transcript_counts(path):
@@ -150,6 +166,10 @@ def transcript_counts(path):
 
 
 rows, prev_tar = [], None
+# a *_plain run continues from its base design's step-100 code
+if COND.endswith('_plain'):
+    _base = sorted((HERE / COND.replace('_plain', '')).glob('100-*'))
+    prev_tar = _base[0] / 'code_snapshot.tar' if _base else None
 for k, F, p in steps():
     cost, calls, comp = transcript_counts(p / 'transcript.jsonl')
     g = [x for x in json.load(open(p / 'grade.json')) if x['test'] not in DROPPED]
