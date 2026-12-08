@@ -66,7 +66,11 @@ phase has 10 features per design: a pilot-sized sample, not a test.
 | Earlier tests passing after feature 110 | 907/908 | 904/908 | 890/908 | 904/908 |
 
 Earlier-test counts include failures carried over from the build phase (after feature 100: 833, 830, 817 and
-830 of 834). The information-hiding failures have not yet been reviewed against the specs.
+830 of 834). Each failure was checked against the specs (`CAUSES.csv` in each run folder). Information hiding:
+all 18 are agent faults. 15 are clear: a missing `pid` on refused edits, `""` instead of `null` after N078
+states the rule, a conflicted-lead refusal with a field, and a wrong tracker offset. The other 3 are the
+borderline two-message refusal also seen in modular (N002, and N020 which refers to it). Modular + reuse: the same 4 as modular (2 agent, borderline;
+2 spec, where N066's rules contradict its example).
 Build cost, features 0–100: default $80.08, modular $106.23, information hiding $106.77, modular + reuse $95.64
 (not counting one step lost to an expired sign-in and rerun).
 
