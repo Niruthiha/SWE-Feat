@@ -36,7 +36,7 @@ not counted), and displaying a line does not mean the agent used it.
 - **It never tried to load the code.** In every one of the 40 steps it read a small slice: a median of about 6% of
   the existing lines in every design, at most 16%.
 - **The same routine every time.** The first call of all 40 steps lists the files (`ls`, `find`), and in 15 steps it
-  also looked for notes (`cat *.md`). No design had any notes or README in the code, so this found nothing. Then it
+  also looked for notes (`cat *.md`). It found none: the run harness deletes notes files (and git history) before every step, by design. Then it
   searched with `grep` and read the ranges it found with `sed -n` or `cat`. It wrote code after about 7–9 tool calls.
   No step used a subagent, although subagents were available.
 - **It read before it changed.** Every existing file it changed (104 of 104) had been displayed earlier in the step.
