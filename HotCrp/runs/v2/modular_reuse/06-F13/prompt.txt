@@ -1,0 +1,219 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# F13 · Write and read reviews (local)
+
+## Goal
+
+Program committee members write reviews of submitted papers. A review can be saved as a draft and finished later. It counts as complete only when the reviewer submits it with all required fields filled in. Chairs can read every review. A PC member sees other people's reviews of a paper only after submitting their own, so that their opinion is formed independently. Authors cannot read reviews.
+
+## The review form
+
+Every review has these fields, keyed by fixed names:
+
+| Key | Kind | Required to complete | Values |
+|---|---|---|---|
+| `OveMer` | score: overall merit | yes | integer 1–5 (1 lowest, 5 highest) |
+| `RevExp` | score: reviewer expertise | yes | integer 1–4 (1 lowest, 4 highest) |
+| `PapSum` | text: paper summary | no | string |
+| `ComAut` | text: comments for the authors | no | string |
+| `ComPC` | text: comments for the PC only | no | string |
+
+**Reporting values.**
+- **Unset score:** reported as `null`.
+- **Text:** stored and reported ending in exactly one newline. `"Solid work."` is reported as `"Solid work.\n"`.
+
+**Review status (`status`).**
+- `draft`: saved but not complete. A review stays `draft` if it is saved with `submitted: false`, or submitted while a required field is unset.
+- `complete`: submitted with every required field set.
+
+The other status values (`empty`, `acknowledged`, `delivered`, `approved`) come from later features.
+
+**Review type (`rtype`).** An integer:
+
+| Value | Type |
+|---|---|
+| 1 | external |
+| 2 | PC |
+| 3 | secondary |
+| 4 | primary |
+| 5 | metareview |
+
+A review a PC member starts on their own is type 2.
+
+## Interface
+
+**Review object.** Answers carry reviews as objects with these fields:
+
+| Field | Meaning |
+|---|---|
+| `rid` | the review's number, unique in the system |
+| `pid` | the paper number |
+| `rtype` | review type |
+| `status` | review status |
+| `reviewer_email` | the reviewer's email |
+| `OveMer`, `RevExp`, `PapSum`, `ComAut`, `ComPC` | field values, as described above |
+
+### `POST /review`
+
+Creates or changes the caller's own review of a paper. Query parameter `p` is the paper number. Body: **JSON**, an object with any of:
+
+| Request key | Meaning |
+|---|---|
+| `OveMer`, `RevExp`, `PapSum`, `ComAut`, `ComPC` | new field values. Keys left out keep their current values |
+| `submitted` | `true` submits the review; `false` saves it as a draft. **Absent:** the review is submitted as with `true` (it becomes `complete` if every required field is then set, otherwise it stays `draft`); a `complete` review edited without `submitted` stays `complete` |
+
+If the caller has no review of the paper yet, one is created.
+
+| Response field | Meaning |
+|---|---|
+| `rid` | the review's number |
+| `review` | the review object after the change: `review.pid`, `review.rtype`, `review.status`, `review.reviewer_email`, `review.OveMer`, `review.RevExp`, `review.PapSum`, `review.ComAut`, `review.ComPC` |
+
+Submitting with a required field unset is **not** an error. The answer is 200, `ok: true`, and the review stays `draft`. A warning in `message_list` may say which field is missing.
+
+### `GET /{p}/review`
+
+Returns one review of paper `p`. Query parameter `r` is the review number. The response field `review` is a review object. The answer is 404 if there is no such review, and 403 if the caller may not see it.
+
+### `GET /reviews`
+
+Returns the reviews of paper `p` that the caller may see. Query parameter `p` is the paper number.
+
+| Response field | Meaning |
+|---|---|
+| `reviews` | array of review objects, in the order the reviews were created. Fields per entry: `reviews[].pid`, `reviews[].status`, `reviews[].OveMer`, `reviews[].RevExp`, `reviews[].reviewer_email`, and the other review-object fields. Empty if the caller may see none |
+
+### `POST /reviews`, `DELETE /{p}/review`
+
+`POST /reviews` changes many reviews at once. `DELETE /{p}/review` deletes a review; only chairs may use it. Neither is part of this specification.
+
+## Changes to earlier features
+
+**Settings (F01).** `GET /settings` and `POST /settings` gain two boolean settings:
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `settings.review_open` / `review_open` | reviewing is open: reviews may be written | `false` |
+| `settings.review_self_assign` / `review_self_assign` | PC members may start a review of any submitted paper they can see, without being assigned | `true` |
+
+## Who may use it
+
+**Writing (`POST /review`):** a PC member may write a review of a **submitted** paper when:
+- `review_open` is true, and
+- they already have a review of that paper, or `review_self_assign` is true.
+**Reading (`GET /reviews`, `GET /{p}/review`):**
+- **Chair:** sees every review.
+- **PC member:**
+  - always sees their own review;
+  - sees other reviews of the paper only once their own review of it is `complete`. Before that, other reviews are left out of `reviews`.
+- **Author (not PC):** sees no reviews. `reviews` is empty; the answer is still 200, `ok: true`.
+
+## Errors
+
+| Situation | Answer |
+|---|---|
+| no or unknown token | 401, `ok: false` |
+| paper does not exist, or the caller may not see it | 404, `ok: false` |
+| PC member writes a review they may not write (for example, no existing review and `review_self_assign` is false) | 400, `ok: false`, no `field` |
+| non-chair uses `DELETE /{p}/review` | 403, `ok: false` |
+
+## Examples
+
+In each example, paper 1 is submitted, and the chair has set `{"review_open": true, "review_self_assign": true}`.
+
+PC member Deborah Estrin saves a draft:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": false}
+     Authorization: Bearer <Deborah Estrin's token>   (pc)
+→ 200 {"ok": true, "review": {"pid": 1, "rtype": 2, "status": "draft", "OveMer": 3, "RevExp": 2,
+       "reviewer_email": "estrin@usc.edu", ...}, ...}
+```
+
+She submits without `RevExp`. The review stays a draft:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 2, "submitted": true}        Authorization: Bearer <Deborah Estrin's token>
+→ 200 {"ok": true, "review": {"status": "draft", "OveMer": 2, "RevExp": null, ...}, ...}
+```
+
+Deborah Estrin and George Varghese have both submitted complete reviews. PC member Christophe Diot has no review of his own. The chair and George Varghese see both reviews; Christophe Diot sees none:
+
+```
+GET /api/reviews?p=1        Authorization: Bearer <George Varghese's token>   (pc)
+→ 200 {"ok": true, "reviews": [{"pid": 1, "status": "complete", "OveMer": 4, "RevExp": 3, "reviewer_email": "estrin@usc.edu", ...},
+                               {"pid": 1, "status": "complete", "OveMer": 2, "RevExp": 2, "reviewer_email": "varghese@ccrc.wustl.edu", ...}]}
+GET /api/reviews?p=1        Authorization: Bearer <Christophe Diot's token>   (pc)
+→ 200 {"ok": true, "reviews": [], ...}
+```
+
+With `review_self_assign` set to false, a PC member with no review of the paper tries to write one:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}        Authorization: Bearer <Deborah Estrin's token>
+→ 400 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

@@ -1,0 +1,151 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N025 · Review assignment search (local, M)
+
+## Goal
+
+Chairs and PC members find papers by who reviews them and how far the reviews have got: "papers George Varghese is primary on", "papers with exactly two reviewers", "papers with a review still outstanding", "papers I review".
+
+## Interface
+
+### `GET /search`
+
+New keywords in `q`. Each can be combined and negated with N021's operators. A review counts whatever its type (primary, secondary, self-assigned), with the statuses of F11/F13: `empty` (assigned, nothing written), `draft`, `complete`.
+
+| Keyword | Reviews it looks at |
+|---|---|
+| `re:` | every review: assigned (even `empty`) and written (`draft` or `complete`) |
+| `cre:` | `complete` reviews |
+| `ire:` | incomplete reviews: `empty` **or** `draft` |
+| `pre:` | reviews in progress: **`draft` only**. An assigned review that is still `empty` is not in progress |
+| `pri:` | primary reviews (any status) |
+| `sec:` | secondary reviews (any status) |
+
+**Values.**
+
+| Form | Matches papers where |
+|---|---|
+| `KEYWORD:NAME` | one of those reviews is by a user whose name or email contains the text: `re:varghese`, `cre:varghese`, `pri:varghese`, `sec:estrin` |
+| `KEYWORD:N` | **exactly** N such reviews: `re:2` = exactly two reviews; `sec:1` = exactly one secondary review |
+| `KEYWORD:>N`, `>=N`, `<N` | more than / at least / fewer than N such reviews: `re:>1`, `cre:>=1`, `ire:>0`, `pre:>0`, `pri:>=1`, `re:<2` (includes papers with none) |
+| `re:0`, `re:none` | no review at all. `KEYWORD:none` works the same for the other keywords (`cre:none`, `ire:none`, `pri:none`) |
+| `re:any` | at least one review (likewise `cre:any`, `pri:any`) |
+| `re:me` | the caller has a review of the paper, of any status (assigned `empty`, `draft` or `complete`) |
+
+A bare number is always an exact count, never "at least", for every keyword (`pri:1` leaves out a paper with two primary reviews; `ire:2` leaves out a paper with three incomplete ones).
+
+### Visibility
+
+- **Chairs** find every paper in their scope by its reviews.
+- **PC members** see who reviews every paper they may see, and how many reviews it has, even papers they do not review themselves (`re:varghese` finds Varghese's papers for Christophe Diot). **Exception:** a paper the PC member is **conflicted** with (F06/F11) is treated as having **no reviews**: names and positive counts never match it (`re:varghese`, `re:1`, `re:>0`), while `re:0`, `re:none` and negated terms (`-re:varghese`) do.
+- **Other users** (authors searching their own papers): every paper is treated as having no reviews. Names and positive counts match nothing (`re:varghese`, `re:>0`, `cre:>=1`); `re:0` and `re:none` match all their papers.
+
+## Changes to earlier features
+
+- **Search (F07):** papers can now be found by their reviewers and review progress (keywords above). Assigned reviews (F11) count as soon as they are assigned, before anything is written.
+
+## Who may use it
+
+Any signed-in user, within their scope, under the visibility rules above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| reviewer term on papers whose reviewers the caller may not see (author; conflicted PC member) | 200 | true; those papers count as having no reviews | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1–4 are submitted and paper 5 is a draft. The chair assigned George Varghese primary reviews of papers 1 and 2, Deborah Estrin a secondary review of paper 1 and a primary review of paper 3. Varghese and Estrin submitted complete reviews of paper 1; Estrin saved a draft for paper 3; Christophe Diot wrote a complete self-assigned review of paper 4. Varghese's review of paper 2 is still `empty`.
+
+```
+GET /api/search?q=pri:varghese        (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+
+GET /api/search?q=re:2        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+
+GET /api/search?q=ire:>0        (as Jane Chair)
+→ 200 {"ok": true, "ids": [2, 3], ...}
+
+GET /api/search?q=pre:>0        (as Jane Chair)
+→ 200 {"ok": true, "ids": [3], ...}
+
+GET /api/search?q=re:me        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [1, 3], ...}
+```
+
+After the chair records a conflict between Christophe Diot and paper 2:
+
+```
+GET /api/search?q=pri:varghese        (as Christophe Diot, pc)
+→ 200 {"ok": true, "ids": [1], ...}
+
+GET /api/search?q=re:varghese&t=a        (as Eddie Kohler, no role, author of papers 1–4)
+→ 200 {"ok": true, "ids": [], ...}
+```

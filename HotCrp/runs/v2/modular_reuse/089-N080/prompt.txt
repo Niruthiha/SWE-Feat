@@ -1,0 +1,199 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N080 · Final versions (cross-cutting, L)
+
+## Goal
+
+After acceptance, authors prepare a camera-ready **final version** of their paper. The chair opens final-version collection with its own deadlines. Authors of accepted papers attach the final PDF, and chairs search for papers that have one and download them.
+
+## Interface
+
+### Settings (`GET /settings`, `POST /settings`)
+
+| Setting | Request value | Reported as | Meaning |
+|---|---|---|---|
+| `final_open` | `true` / `false` | `settings.final_open`: boolean | final versions are collected. Initially off |
+| `final_soft` | date `"YYYY-MM-DD HH:MM"`, e.g. `"2030-01-01 00:00"` | `settings.final_soft`: `"YYYY-MM-DD HH:MM:SS ±hhmm"` in US Eastern time, as in N050: `"2020-01-01 00:00"` → `"2020-01-01 00:00:00 -0500"` | final version deadline. Uploads stay allowed after it until the hard deadline |
+| `final_done` | date, e.g. `"2020-01-02 00:00"` | `settings.final_done`, as `final_soft` | hard deadline |
+| `final_grace` | a duration, e.g. `"100000 days"`, `"2 days"` (as `submission_grace`, N002) | `settings.final_grace`: a number of seconds (`"2 days"` → `172800`) | grace period added to the hard deadline |
+
+- An invalid date or duration is refused as in N001 (HTTP 200, `ok: false`, `valid: false`), with the setting's name as field (`final_soft`, `final_done`, `final_grace`). An unset `final_done` is reported as `""`.
+- `final_done` earlier than `final_soft` is accepted.
+- `final_edit_message` (display text for authors) also exists; its text is not specified.
+
+**Hard deadline** = `final_done` + `final_grace`. With `final_soft` past and `final_done` still ahead, uploads are allowed. With both past, uploads are allowed only while the grace period lasts. Without `final_done` there is no hard deadline: uploads were accepted with a past `final_soft` and no `final_done`, and with no dates set at all.
+
+### `POST /paper`: request key `final`
+
+`final` (body **JSON**) is the paper's final version. It is a document object like N011's `submission`: `{"content": ..., "mimetype": "application/pdf"}`.
+
+An upload by the paper's author (or contact) is **accepted** when all of these hold:
+1. `final_open` is `true`;
+2. the paper has an accept-class decision (N073) **visible to her** (N075);
+3. the hard deadline has not passed.
+
+Accepted: `ok: true`, `change_list: ["final"]`, and the paper object gains `paper.final`:
+
+| Response field | Meaning |
+|---|---|
+| `paper.final.mimetype` | `"application/pdf"` |
+| `paper.final.hash` | `"sha2-"` + lower-case hex SHA-256 of the content |
+| `paper.final.size` | size in bytes |
+| `paper.final.timestamp` | Unix seconds; not checked |
+
+`paper.final` is **absent** while there is no final version.
+
+**Ignored, not refused:** if condition 1 or 2 fails (`final_open` off, a reject-class or no decision, or a decision still hidden from the author), the upload is ignored: HTTP 200, `ok: true`, `change_list: []`, a warning in `message_list` with field `options`, and no final version is stored.
+
+**Refused:** if 1 and 2 hold but the hard deadline has passed, the answer is HTTP 200, `ok: false`, `valid: false`, `change_list: ["final"]`, with an error on field `status:submitted`. Nothing is stored.
+
+**Chairs** may upload a final version after the hard deadline. Without `final_open`, a chair's upload is ignored too.
+
+### `GET /document`, `GET /documentlist`
+
+- `GET /document?p=N&dt=final` (also `dt=-1`) answers the final version's raw content (N011: not JSON, no `ok`).
+- `GET /documentlist?p=N` lists the final version with `document_history[].dt` `"final"`, its `hash` and `active: true`.
+- Reading follows N011's rules for documents: authors and chairs always; a PC member not before the submission deadline (`GET /document` → 403); after it (observed with `submission_done` past) she reads it and her `has:final` finds the paper.
+
+### Search keyword `has:final` (`GET /search`)
+
+`has:final` matches papers that have a final version; `-has:final` the others. Only papers whose documents the searcher may read count: a PC member's `has:final` finds nothing before the submission deadline.
+
+### Search action `get/final` (`GET /searchaction`)
+
+`GET /searchaction?action=get/final&q=…` downloads final versions.
+- **One paper** in the search: the answer is that paper's final version itself (raw content, no `ok`), as from `GET /document`.
+- **Several papers**: an archive of their final versions. Its content is not specified.
+- One paper with no final version: if final versions are not collected for it (`final_open` off, or a rejected paper) → HTTP 400, `ok: false`, an error without `field`. If it is accepted, `final_open` is on and nothing was uploaded → HTTP 200, `ok: true`, messages without `field`, and nothing to download.
+- The paper's authors may download their own papers' final versions this way too. For PC members it is not specified.
+
+## Changes to earlier features
+
+- **Papers (F03, N011):** new paper key `final` and response field `paper.final`. **Unlike other refused edits**, a final version that is not allowed is ignored with a warning (`ok: true`). Only a late upload is refused.
+- **Deadlines (N002):** final-version uploads follow `final_soft`/`final_done`/`final_grace`, not the submission deadlines. The refusal uses the same field `status:submitted`.
+- **Documents (N011):** `dt` accepts `final` (and `-1`). `document_history[].dt` can be `"final"`.
+- **Search (F02, N015):** new form `has:final` of the `has:` keyword.
+- **Search actions (N029, N030):** new action `get/final`.
+- **Settings (F01, N001):** new settings `final_open`, `final_soft`, `final_done`, `final_grace`, `final_edit_message`.
+
+## Who may use it
+
+- **Settings:** chairs only.
+- **`final`:** the paper's authors and contacts under the rules above. Chairs, also after the hard deadline.
+- **Reading and `has:final`:** as N011's documents. **`get/final`:** chairs and the paper's authors; for PC members not specified.
+- A PC member who is not an author or contact of the paper cannot upload `final`: HTTP 200, `ok: false`, `valid: false`, an error without `field`, `change_list: []`.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| author uploads `final` after the hard deadline | 200 | false, `valid: false`, `change_list: ["final"]` | `status:submitted` |
+| `final` without `final_open`, on a paper not accepted, or with the decision hidden from the author | 200 | **true**, `change_list: []` | `options` (warning) |
+| invalid `final_soft` / `final_done` date, invalid `final_grace` | 200 | false, `valid: false` | `final_soft` / `final_done` / `final_grace` |
+| `get/final` for one paper that cannot have a final version (`final_open` off, or rejected) | 400 | false | none |
+| PC member (not author or contact) uploads `final` | 200 | false, `valid: false`, `change_list: []` | none |
+| PC member reads `GET /document` before the submission deadline | 403 | false | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example submissions are open until `"2030-01-01 00:00"`, Eddie Kohler has submitted papers 1 and 2, reviewing is open, the chair has set paper 1 `Accepted` and paper 2 `Rejected`, and `decision_visibility_author` is `yes`. `PDF` stands for `{"content": "%PDF-1.4\n% final\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", "mimetype": "application/pdf"}`.
+
+Uploading, searching and downloading:
+
+```
+POST /api/settings   {"final_open": true, "final_soft": "2030-01-01 00:00"}        (as Jane Chair, chair)
+POST /api/paper?p=1   JSON {"final": PDF}        (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "change_list": ["final"], "paper": {"final": {"mimetype": "application/pdf",
+       "hash": "sha2-67161134268b97c6ec2069d03c7ca7c5b71dae7ab07f9dd8329ae30a465e5d90", "size": 53, ...}, ...}, ...}
+POST /api/paper?p=2   JSON {"final": PDF}        (as Eddie Kohler; ignored: rejected paper)
+GET /api/search?q=has:final        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/searchaction?action=get/final&q=1        (as Jane Chair)
+→ 200   %PDF-1.4 ... (the uploaded content)
+```
+
+Past the hard deadline the upload is refused. A long grace period allows it:
+
+```
+POST /api/settings   {"final_open": true, "final_soft": "2020-01-01 00:00", "final_done": "2020-01-02 00:00"}   (as Jane Chair)
+POST /api/paper?p=1   JSON {"final": PDF}        (as Eddie Kohler)
+→ 200 {"ok": false, "valid": false, "change_list": ["final"], "message_list": [{"field": "status:submitted", ...}], ...}
+
+POST /api/settings   {"final_open": true, "final_soft": "2020-01-01 00:00", "final_done": "2020-01-01 00:00", "final_grace": "100000 days"}
+POST /api/paper?p=1   JSON {"final": PDF}        (as Eddie Kohler)
+→ 200 {"ok": true, "change_list": ["final"], ...}
+```
+
+Reading the settings:
+
+```
+POST /api/settings   {"final_open": true, "final_soft": "2020-01-01 00:00", "final_done": "2030-01-01 00:00"}   (as Jane Chair)
+GET /api/settings        (as Jane Chair)
+→ 200 {"ok": true, "settings": {"final_open": true, "final_soft": "2020-01-01 00:00:00 -0500",
+       "final_done": "2030-01-01 00:00:00 -0500", ...}, ...}
+```

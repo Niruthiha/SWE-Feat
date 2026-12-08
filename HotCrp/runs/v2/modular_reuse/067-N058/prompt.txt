@@ -1,0 +1,198 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N058 · Offline review forms (local, M)
+
+## Goal
+
+Some reviewers prefer to write reviews offline in a text editor. They download a plain-text review form, fill it in, and upload it again, possibly with the reviews of several papers in one file. The system reads such a form and saves the reviews it contains, exactly as if they had been entered through the JSON operations.
+
+## Interface
+
+### The text form
+
+An offline review form is plain text made of lines. Lines starting with `==+==` or `==*==` are markers; the other lines are values. Blank lines between parts are allowed and ignored.
+
+| Line | Meaning |
+|---|---|
+| `==+== Paper #N` | starts the section for paper `N`. Everything up to the next `==+== Paper #…` line (or the end) belongs to that paper's review |
+| `==+== Begin Review #N` / `==+== End Review` | optional lines around a section; they change nothing. In particular `Begin Review #N` does not name the paper: a section needs its `==+== Paper #N` line (without one, nothing is saved and an error is reported) |
+| `==+== Review Readiness` | the readiness section. The value line `Ready` **submits** the review (like `submitted: true`) |
+| `==*== <field name>` | starts a review field, named by its name in the review form: `Overall merit` (`OveMer`), `Reviewer expertise` (`RevExp`), `Paper summary` (`PapSum`); other fields by their names in the form. The following value lines, up to the next marker, are the field's value |
+
+**Values.**
+- **Score fields:** the number of the choice alone, for example `4`.
+- **Text fields:** the lines as written. Like every text value (F13), the stored value ends in exactly one newline: `Nice work.` is reported as `"Nice work.\n"`.
+
+**What a section changes.** A section is applied to the **caller's own review** of its paper, created if missing:
+- fields present in the section get the new values; **fields not in the section keep their current values** (unset in a new review);
+- with `Ready`, the review is submitted: it becomes `complete` if every required field is set, otherwise it stays `draft` (F13);
+- **without** the readiness section, a **new** review is saved as a `draft`, and an **existing** review keeps its status (a `complete` review stays `complete`);
+- a score outside the field's choices (e.g. `7` for Overall merit) is **not stored**: the field stays unset (`null`), the answer carries an error message on that field, and is still `ok: true`. With `Ready`, the review then stays `draft` because a required field is missing.
+
+Example of a complete form for one paper:
+
+```
+==+== Begin Review #1
+==+== Paper #1
+
+==+== Review Readiness
+Ready
+
+==*== Overall merit
+4
+
+==*== Reviewer expertise
+2
+
+==*== Paper summary
+Nice work.
+
+==+== End Review
+```
+
+### `POST /review` (F13) — form body
+
+Besides JSON, the body may be an offline form: `Content-Type: text/plain`. Query parameter `p` is the paper. Only the section for paper `p` is applied; **sections for other papers are ignored**, with a warning in `message_list`. The answer is the same as for a JSON body: 200, `ok: true`, `review` (the caller's review of paper `p` after the change), `rid`.
+
+### `POST /reviews` — form body
+
+The body may be an offline form (`Content-Type: text/plain`). **Every** section is applied, each to the caller's review of the paper it names. The answer is as for a JSON array (N057: `status_list`, `reviews`, HTTP 200, `ok` false only when no section succeeded): one entry per section, in the order of the form (`status_list[].valid`, `status_list[].pid`, `reviews[].OveMer`, `reviews[].status`, …). A section that fails (for example a paper the caller may not review, or one that does not exist) has `valid: false` and no `pid`; the other sections are still applied.
+
+### `GET /{p}/review`, `GET /reviews` (F13) — reading forms
+
+`format=form` returns reviews as offline forms; `format=text` as plain text. The answer is the raw text (`text/plain`), not JSON. `GET /{p}/review?format=form` without `r` gives the form of the caller's own review of paper `p` (a blank form if she has none); `GET /{p}/review?format=text` needs `r` (without it: 400); `GET /reviews?q=…&format=form` gives forms for the selected papers. The forms carry instructions and other display text whose exact wording is not specified; they use the markers above and can be posted back.
+
+## Changes to earlier features
+
+- **Reviews (F13):** `POST /review` and `POST /reviews` accept a `text/plain` offline form as the body, in addition to JSON. `GET /{p}/review` and `GET /reviews` accept `format=form` and `format=text`.
+
+## Who may use it
+
+The same as the JSON forms (F13): each section writes the caller's own review, which the caller must be allowed to write (submitted paper, `review_open`, an existing review or `review_self_assign`).
+
+## Errors
+
+| Situation | HTTP | `ok` | Details |
+|---|---|---|---|
+| a score outside the field's choices | 200 | true | the value is not stored; error message on that field |
+| `POST /review` form with sections for other papers | 200 | true | those sections ignored; warning |
+| the caller may not write the review of paper `p` (`POST /review`) | 400 | false | as F13: no `field` |
+| the caller may not write a section's review (`POST /reviews`) | 200 | false only if no section succeeded | that entry `valid: false`, no `pid`; one message, no `field` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted; `review_open` is true.
+
+A form without the readiness section saves a draft:
+
+```
+POST /api/review?p=1   Content-Type: text/plain      (as Deborah Estrin, pc)
+==+== Paper #1
+==*== Overall merit
+2
+==*== Reviewer expertise
+3
+→ 200 {"ok": true, "review": {"reviewer_email": "estrin@usc.edu", "status": "draft", "OveMer": 2, "RevExp": 3, "PapSum": null, ...}, ...}
+```
+
+The same two-paper form to both operations (as George Varghese, pc):
+
+```
+==+== Paper #1
+==+== Review Readiness
+Ready
+==*== Overall merit
+2
+==*== Reviewer expertise
+3
+==+== Paper #2
+==+== Review Readiness
+Ready
+==*== Overall merit
+5
+==*== Reviewer expertise
+1
+```
+
+```
+POST /api/reviews   Content-Type: text/plain   (the form above)
+→ 200 {"ok": true, "status_list": [{"valid": true, "pid": 1, ...}, {"valid": true, "pid": 2, ...}],
+       "reviews": [{"OveMer": 2, "status": "complete", ...}, {"OveMer": 5, "status": "complete", ...}]}
+POST /api/review?p=2   Content-Type: text/plain   (the form above, on a fresh system)
+→ 200 {"ok": true, ...}      (only paper 2's review is created: complete, OveMer 5; paper 1 gets none)
+```
+
+Estrin's complete review of paper 1 has `OveMer` 2, `RevExp` 2, `PapSum` "First take.":
+
+```
+POST /api/review?p=1   Content-Type: text/plain
+==+== Paper #1
+==*== Overall merit
+5
+→ 200 {"ok": true, "review": {"status": "complete", "OveMer": 5, "RevExp": 2, "PapSum": "First take.\n", ...}, ...}
+```

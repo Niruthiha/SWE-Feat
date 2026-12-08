@@ -1,0 +1,183 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N037 · Tag colors (local, S)
+
+## Goal
+
+Tags can colour and style papers in lists: a paper tagged `hot` can appear with a red background. A tag named after a style (`red`) has that style automatically; the chair can give styles to other tags. Tag answers report the style classes a paper's tags imply, and a search keyword finds papers by style.
+
+## Interface
+
+### Styles
+
+**Built-in styles:** `red`, `orange`, `yellow`, `green`, `blue`, `purple`, `gray`, `white` (colours), and `bold`, `italic`, `underline`, `strikethrough`, `big`, `small`, `dim`. Two aliases: `grey` means `gray` (class `tag-gray`) and `violet` means `purple` (class `tag-purple`).
+
+**Extended styles:** `rgb-RRGGBB` (background colour `#RRGGBB`, exactly six hex digits, e.g. `rgb-ff3ac6`; `rgb-12345` is unknown), `text-rgb-RRGGBB`, `font-NAME`, `weight-WEIGHT`. Any other style name (for example `black`, `pink`, `nonsuch`) is unknown.
+
+**Which styles a tag has:**
+- a tag whose name is a built-in style name or alias has that style, **without any setting**: a tag `red` gives `tag-red`, `grey` gives `tag-gray`. This also holds for a private tag (`~red` gives its owner `tag-red`);
+- a tag listed in a `tag_style` entry (below) has that entry's style. A tag can be in several entries and then has all their styles.
+
+### `POST /settings`
+
+New setting **`tag_style`**: a list of objects.
+
+| Property | Meaning |
+|---|---|
+| `id` | the entry's identifier, a string (e.g. `"red"`) |
+| `style` | a built-in or extended style name |
+| `tags` | space-separated tag names; `*` is a wildcard (`cool*` covers `coolness`) |
+
+Example: `{"tag_style": [{"id": "red", "style": "red", "tags": "hot"}]}`.
+
+- **One entry per style:** `GET /settings` reads `tag_style` back as a list with one entry per style, whose `id` is the style name; the 15 built-in styles are always listed (`"tags": ""` when unused). Sending an entry whose `id` is its style name, or an entry without `id`, **replaces** that style's tag list; styles the request does not mention are **kept**. (An entry with another `id`, such as `"pink"` for `rgb-ff3ac6`, also gives its tags that style; how it merges with earlier tag lists of the same style is not specified.)
+- Invalid entries are refused under N001's all-or-nothing rule (200, `ok: false`, `valid: false`, nothing saved), with a `field` naming the entry's position (counted from **1** in the list sent: a bad second entry gives `tag_style/2/style`) and property:
+  - a private tag (`~priv`) in `tags` → field `tag_style/1/tags`;
+  - an unknown style (`nonsuch`) → field `tag_style/1/style`.
+- (`badge` is a separate list for tag badges, not covered here.)
+
+### `GET /{p}/tags`, `POST /{p}/tags`
+
+New response field:
+
+| Field | Meaning |
+|---|---|
+| `color_classes` | one string of space-separated class names for the styles implied by the paper's tags that the caller can see; `""` when there are none |
+
+**Class names:** style `S` gives class `tag-S` (`tag-red`, `tag-bold`, `tag-rgb-ff3ac6`). Each class appears once.
+
+**Order of the classes** (not alphabetical):
+1. go through the paper's tags in the order of `tags` (by name): with `aaa` styled red and `zzz` styled bold, `"tag-red tag-bold tagbg"`. For each tag, first the style its own name denotes (if any: tag `red` also styled bold gives `tag-red tag-bold`), then the styles given to it by `tag_style`. When a tag's styles were all set in **one** `tag_style` request, they follow the order of the entries in that request (`[italic, green]` → `tag-italic tag-green`); otherwise the order among one tag's `tag_style` classes is not specified;
+2. the class **`tagbg` comes last** whenever at least one background colour (a built-in colour or `rgb-RRGGBB`) is present, and only then (`bold` alone gives `"tag-bold"`).
+
+Examples:
+
+| Paper's tags and styles | `color_classes` |
+|---|---|
+| `hot`, styled red | `"tag-red tagbg"` |
+| `hot`, in entries red then bold (one request) | `"tag-red tag-bold tagbg"` |
+| `red` (implicit) and `shock` (styled `rgb-ff3ac6`) | `"tag-red tag-rgb-ff3ac6 tagbg"` |
+| no styled tags | `""` |
+
+PC members and chairs get the same `color_classes`.
+
+### `GET /search`
+
+New keyword **`style:NAME`**: papers carrying at least one tag (visible to the caller) that has style `NAME`, whether through its own name or through `tag_style`. Without any setting, `style:red` finds only papers tagged `red`; with `hot` styled red, it also finds papers tagged `hot`. `color:` is not a synonym (`color:red` matches nothing).
+
+## Changes to earlier features
+
+- **Tags (F08):** tag answers gain `color_classes`. A tag named `red` (or any other built-in style name) now has a visible style.
+- **Settings (F01, N001):** new setting `tag_style`, merged by `id` rather than replaced.
+- **Search (F07):** new keyword `style:`.
+
+## Who may use it
+
+- **Chairs** change `tag_style`.
+- **PC members and chairs** see `color_classes` and may use `style:`, for the tags they can see. Callers who cannot see tags (F08) get `color_classes: ""`.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| private tag in a `tag_style` entry | 200 | false, `valid: false` | `tag_style/1/tags` (position of the entry) |
+| unknown style in a `tag_style` entry | 200 | false, `valid: false` | `tag_style/1/style` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 is tagged `red`, paper 2 `hot`. The chair styles `hot` red:
+
+```
+POST /api/settings   {"tag_style": [{"id": "red", "style": "red", "tags": "hot"}]}        (as Jane Chair, chair)
+GET /api/2/tags          (as Deborah Estrin, pc)
+→ 200 {"ok": true, "tags": ["hot#0"], "color_classes": "tag-red tagbg", ...}
+GET /api/search?q=style:red          (as Jane Chair)
+→ 200 {"ok": true, "ids": [1, 2], ...}
+```
+
+Without the setting, `style:red` finds only the paper tagged `red`:
+
+```
+GET /api/search?q=style:red          (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+A wildcard, an extended style, and a refused entry:
+
+```
+POST /api/settings   {"tag_style": [{"id": "blue", "style": "blue", "tags": "cool*"}]}        (as Jane Chair)
+POST /api/3/tags   form: add_tags=coolness        (as Jane Chair)
+GET /api/3/tags          (as Jane Chair)
+→ 200 {"ok": true, "tags": ["coolness#0"], "color_classes": "tag-blue tagbg", ...}
+POST /api/settings   {"tag_style": [{"id": "pink", "style": "rgb-ff3ac6", "tags": "shock"}]}        (as Jane Chair)
+POST /api/1/tags   form: add_tags=shock        (as Jane Chair)
+GET /api/1/tags          (as Jane Chair)
+→ 200 {"ok": true, "tags": ["red#0", "shock#0"], "color_classes": "tag-red tag-rgb-ff3ac6 tagbg", ...}
+POST /api/settings   {"tag_style": [{"id": "green", "style": "green", "tags": "~priv"}]}        (as Jane Chair)
+→ 200 {"ok": false, "valid": false, "message_list": [{"field": "tag_style/1/tags", ...}], ...}
+```

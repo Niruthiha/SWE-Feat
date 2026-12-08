@@ -1,0 +1,150 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N085 · Comment timing and reviewer access (cross-cutting, S)
+
+## Goal
+
+Two chair settings shape the reviewers' part in the discussion. The first decides whether reviewers may still comment after reviewing has closed. The second decides whether reviewers read each other's comments when reviewer identities are hidden from them.
+
+## Interface
+
+### Settings (`GET /settings`, `POST /settings`)
+
+| Setting | Values | Default |
+|---|---|---|
+| `comment_allow_always` (`settings.comment_allow_always`) | `true`, `false` | `false` |
+| `comment_visibility_reviewer` (`settings.comment_visibility_reviewer`) | `if_reviewers_visible`, `yes` | `if_reviewers_visible` |
+
+Both follow N001's rules for `POST /settings`; any other value of `comment_visibility_reviewer` (`"always"`) is refused (HTTP 200, `ok: false`, `valid: false`, field `comment_visibility_reviewer`, nothing saved). `GET /settings` reports them as set (`"comment_allow_always": true`, `"comment_visibility_reviewer": "yes"`).
+
+### Commenting when reviewing is closed (`comment_allow_always`)
+
+While `review_open` (F13) is `false`:
+- **chairs** may still comment;
+- **reviewers** (PC members and external reviewers, N059), unassigned PC members included, may neither add a comment nor edit their own comments (400, no field), **unless** `comment_allow_always` is `true`. With it, PC reviewers and external reviewers who have submitted their review may add comments and edit their own again (`comment.author_email` is the writer's email). A PC member who may not see the paper's reviews (unassigned, or assigned without a completed review) may comment too, but her comment sent without `topic` is saved on the submission thread (`topic` `paper`, N084). An external reviewer who has not submitted his review gets 404;
+- **authors** with `comment_author` on (N083) are refused in the same way (400), and `comment_allow_always` lifts that for them too: the author may add and edit her comments. It does not replace `comment_author`: with `comment_author` off the author is refused whatever this setting says. Responses (N081) follow their round, not `review_open`.
+
+While `review_open` is `true`, the setting changes nothing.
+
+### Reviewers reading other reviewers' comments (`comment_visibility_reviewer`)
+
+This applies to a reviewer (PC member or external reviewer, not a chair) who **may see the paper's reviews** (N052, N063). It decides whether she reads comments written by **other** users:
+
+| Value | Effect |
+|---|---|
+| `if_reviewers_visible` (default) | she reads them only if the identities of the paper's reviewers are visible to her (N053 `review_identity_visibility_pc` for PC members, N063 `review_identity_visibility_external` for external reviewers). With the identity setting `never`, a reviewer who has completed her review reads **no** comments of others |
+| `yes` | she reads them even when reviewer identities are hidden from her; the writers' identities stay hidden: those comments have **no** `author_email` |
+
+The comment's visibility still applies: external reviewers never read `pc` comments, under either value. A reviewer who may not see the paper's reviews at all (an external reviewer before submitting, or under `review_visibility_external: "never"`) is not affected by this setting. Chairs read every comment.
+
+## Changes to earlier features
+
+- **Comments (F17):** writing depends on reviewing being open, except for chairs and under `comment_allow_always`. F17's reading rules gain the identity condition above: under the default `if_reviewers_visible`, a reviewer from whom reviewer identities are hidden reads no comments of other users. F17's `rev` visibility includes external reviewers who may see the reviews; `pc` excludes them.
+- **External reviewers (N059, N063):** they take part in the comment discussion of the papers they review, as above.
+- **Comment threads (N084):** a PC member who may not see a paper's reviews still reads no review-thread comments, whatever these settings.
+- **Settings (F01, N001):** two new settings.
+
+## Who may use it
+
+- **Settings:** chairs only (F01).
+- **Effects:** reviewers' commenting and reading, as above. Chairs are not affected.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| a reviewer or unassigned PC member comments, or edits her comment, while `review_open` is `false` and `comment_allow_always` is `false` | 400 | false, `valid: false` | none |
+| an author with `comment_author` on comments while `review_open` is `false` and `comment_allow_always` is `false` | 400 | false, `valid: false` | none |
+| an author with `comment_author` off comments (with or without `comment_allow_always`) | 400 | false, `valid: false` | none |
+| unknown `comment_visibility_reviewer` value (`"always"`) | 200 | false, `valid: false` | `comment_visibility_reviewer` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Paper 1 is submitted by Eddie Kohler; Deborah Estrin (PC, primary) completed her review and posted `"Before closing."`. The chair then set `review_open` to `false` and `comment_allow_always` to `true`:
+
+```
+POST /api/1/comment   {"text": "After closing."}        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "valid": true, "comment": {"text": "After closing.", ...}, ...}
+POST /api/1/comment?c=<cid of "Before closing.">   {"text": "Edited after closing."}        (as Deborah Estrin)
+→ 200 {"ok": true, "valid": true, "change_list": ["text"], "comment": {"text": "Edited after closing.", ...}, ...}
+POST /api/1/comment   {"text": "Author after closing."}        (as Eddie Kohler, author; reviews visible to him; comment_author off)
+→ 400 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+Identities hidden: George Varghese (PC) and Van Jacobson (external) are assigned to paper 1; Estrin posted `"Reviewers see this."` (`rev`) and `{"visibility": "pc", "text": "PC sees this."}`; the chair set `review_identity_visibility_pc` and `review_identity_visibility_external` to `never`; Jacobson and Varghese then completed their reviews.
+
+```
+POST /api/settings   {"comment_visibility_reviewer": "yes"}        (as Jane Chair, chair)
+GET /api/comments?p=1        (as Van Jacobson, external reviewer)
+→ 200 {"ok": true, "comments": [{"text": "Reviewers see this.", "visibility": "rev", ...}]}        (no author_email)
+GET /api/comments?p=1        (as George Varghese, pc)
+→ 200 {"ok": true, "comments": [{"text": "Reviewers see this.", "visibility": "rev", ...},
+       {"text": "PC sees this.", "visibility": "pc", ...}]}        (no author_email)
+```
+
+Under the default `if_reviewers_visible`, both lists would be empty.

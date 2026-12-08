@@ -1,0 +1,174 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N093 · Clickthrough terms (cross-cutting, S)
+
+## Goal
+
+A conference can ask reviewers to agree to terms, for example to keep submissions confidential, before they enter reviews. The chair writes the terms as a setting; a reviewer accepts them once with `POST /clickthrough`. Until a reviewer has accepted the current text, saving a review is refused. When the chair changes the text, everyone must accept again. There is a second text for submission terms, which is stored and reported but has no effect on any operation of this specification.
+
+## Interface
+
+### Settings `review_terms` and `submission_terms` (`GET /settings`, `POST /settings`)
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `settings.review_terms` / `review_terms` | the review terms, as HTML text. Empty means no review terms | `""` |
+| `settings.submission_terms` / `submission_terms` | the submission terms, as HTML text | `""` |
+
+Both are strings sent in the JSON body of `POST /settings`, e.g. `{"review_terms": "<p>Reviewers must keep submissions confidential.</p>"}`. `GET /settings` reports each exactly as it was set.
+
+### Terms identifier
+
+Each terms text has an identifier: the **SHA-1 digest of the exact text, written as 40 hexadecimal digits** (lower case in the examples; the same digits in upper case are accepted as the same identifier). Examples:
+
+| Terms text | `clickthrough_id` |
+|---|---|
+| `<p>Reviewers must keep submissions confidential.</p>` | `7abfed6594f512d35d06250d1382712d6c0081f7` |
+| `<p>Authors confirm the work is original.</p>` | `1dad7869c581968434f0171e0ca9c06f1c769769` |
+
+Changing even one character of the text gives a different identifier.
+
+### `POST /clickthrough`
+
+Records that the caller accepts a terms text. **Body: form fields** (a JSON body is not read; it records nothing).
+
+| Request key | Meaning |
+|---|---|
+| `clickthrough_id` | the identifier of the accepted text (above). Required |
+| `accept` | must be present, not empty and not `0` for anything to be recorded. `1` records; so does any other non-empty value (`true`, `yes`, and even `false` or `no` were recorded). Missing, empty, or `0`: nothing is recorded |
+| `clickthrough_type` | the kind of terms, e.g. `review` or `submission`. Optional; it does not change the result (the review terms' identifier sent with `clickthrough_type=submission` still counts for the review terms) |
+| `clickthrough_time` | the time of acceptance as a UNIX timestamp. Optional; it does not change the result |
+
+- **Success:** 200 `{"ok": true}` with no other field. This is the answer for **any** well-formed identifier (40 hexadecimal digits, either case) with a recording `accept`, even one that matches no configured terms, and even when no terms are set. The acceptance is recorded for the caller and that identifier.
+- **Only the identifier of the current `review_terms` text lets a reviewer save reviews.** Accepting any other well-formed identifier (e.g. forty `a`s) also answers `{"ok": true}`, but `POST /review` stays refused. Letter case is ignored: accepting the upper-case form of the current text's identifier counts.
+- **Not recorded:** an identifier that is not exactly 40 hexadecimal digits (e.g. `not-a-terms-id`, 41 digits, a leading space, an empty or missing identifier), or `accept` missing, empty or `0`. The answer is 200 `{"ok": false}`, with **no `message_list`**.
+- Acceptance is **per user and per identifier**: one reviewer's acceptance does not count for another, and an acceptance of one text does not count for a different text.
+- No operation reports whether a user has accepted; it shows only in whether `POST /review` is allowed.
+
+## Changes to earlier features
+
+- **Settings (F01):** two new settings, above.
+- **Reviews (F13 and the review features that follow it):** while `review_terms` is not empty, `POST /review` by a caller who is **not a chair** and has not accepted the identifier of the **current** `review_terms` text is refused: **400**, `ok: false`, `valid: false`, one message without `field`. Nothing is saved: the review keeps its earlier state (a review never saved stays empty, with no scores). This applies:
+  - to PC members and to external reviewers (users without a PC role who have a review of the paper);
+  - whether or not the body submits (a body with `submitted: false`, or without `submitted`, is refused the same way);
+  - to edits of a review saved before the terms changed: after `review_terms` gets a new text, the old acceptance no longer counts.
+
+  Accepting the submission terms' identifier does not count for the review terms. Once the caller has accepted the current text, `POST /review` works exactly as before (`valid: true`; a submitted complete review has `review.status: "complete"`). When `review_terms` is `""`, no acceptance is needed.
+- **Reviews (F13), correction:** F13 says a body without `submitted` saves a draft. On the reference, a body **without** `submitted` whose required fields are all set is saved as `complete`, like `submitted: true`; only `submitted: false` keeps it a draft.
+- **Submissions (F03):** unchanged. `submission_terms` does not affect `POST /paper`; submitting (`submitted: true`) works with or without an acceptance.
+
+## Who may use it
+
+- `POST /clickthrough`: any signed-in user; it records the caller's own acceptance.
+- **Chairs are never asked to accept:** a chair's review is saved without any clickthrough.
+- `review_terms` and `submission_terms` are changed with `POST /settings` (chairs, F01).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| `POST /clickthrough` with an identifier that is not 40 hex digits, or with `accept` missing, empty or `0` | 200 | false | no `message_list` |
+| `POST /review` (non-chair) while the current `review_terms` are not accepted (accepting another identifier does not help) | 400 | false (`valid: false`) | one entry, no `field` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example Eddie Kohler has submitted paper 1, reviewing is open, Deborah Estrin, George Varghese (pc) and Christian Huitema (chair) are its primary reviewers, Van Jacobson is its external reviewer, and the chair has set `{"review_terms": "<p>Reviewers must keep submissions confidential.</p>"}`.
+
+Accepting, then reviewing; another reviewer is still refused:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}      (as Deborah Estrin, pc)
+→ 400 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+
+POST /api/clickthrough   FORM clickthrough_id=7abfed6594f512d35d06250d1382712d6c0081f7&clickthrough_type=review&accept=1
+                                                                                  (as Deborah Estrin)
+→ 200 {"ok": true}
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}      (as Deborah Estrin)
+→ 200 {"ok": true, "valid": true, "review": {"status": "complete", "OveMer": 3, ...}, ...}
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}      (as George Varghese, pc)
+→ 400 {"ok": false, "valid": false, ...}
+```
+
+A chair is not asked; a bad identifier is not recorded:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 3, "RevExp": 2, "submitted": true}      (as Christian Huitema, chair)
+→ 200 {"ok": true, "valid": true, "review": {"status": "complete", "OveMer": 3, ...}, ...}
+
+POST /api/clickthrough   FORM clickthrough_id=not-a-terms-id&clickthrough_type=review&accept=1   (as Deborah Estrin)
+→ 200 {"ok": false}
+```
+
+Changing the text asks again. Estrin accepted and saved her review; then the chair set `review_terms` to `"<p>Reviewers must keep submissions confidential and destroy copies.</p>"`:
+
+```
+POST /api/review?p=1   JSON {"OveMer": 4, "RevExp": 2, "submitted": true}      (as Deborah Estrin)
+→ 400 {"ok": false, "valid": false, ...}
+```
+
+Accepting the submission terms (`clickthrough_id=1dad7869c581968434f0171e0ca9c06f1c769769`, `clickthrough_type=submission`, `accept=1`, after the chair also set `submission_terms` to `"<p>Authors confirm the work is original.</p>"`) leaves Estrin's review refused.

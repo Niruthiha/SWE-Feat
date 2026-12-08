@@ -1,0 +1,195 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N081 · Author responses (cross-cutting, L)
+
+## Goal
+
+Before decisions, authors may answer their reviews. During a response period set by the chair, each paper's authors write one response, kept as a draft until submitted. Reviewers read it once submitted; drafts stay private to authors and chairs.
+
+## Interface
+
+### Settings (`GET /settings`, `POST /settings`)
+
+| Setting | Values | Default |
+|---|---|---|
+| `response_active` (`settings.response_active`) | `true`, `false`: whether responses are collected at all | `false` |
+| `response` (`settings.response`) | a list of response rounds (objects below) | one round, the unnamed round |
+
+A response round object:
+
+| Component | Meaning |
+|---|---|
+| `id` (`settings.response[].id`) | the round's id (integer). The **unnamed round** always exists and has `id` 1 |
+| `open` (`settings.response[].open`) | when the round opens; default empty |
+| `done` (`settings.response[].done`) | the round's hard deadline; default empty |
+| `grace` (`settings.response[].grace`) | a grace period after `done` (for example `"100000 days"`); default 0 |
+
+Dates are sent like `"2020-01-01 00:00"` and reported like `"2020-01-01 00:00:00 -0500"`. Posting `{"response": [{"id": 1, "open": ..., "done": ...}]}` changes the round with that id. Further round components (names, conditions, word limits) belong to N082. Both settings follow N001's rules for `POST /settings`.
+
+**A round is open** when `response_active` is `true`, its `open` time has passed, and its `done` time plus `grace` has not passed. A round with `open` and no `done` stays open. An empty `open` counts as passed when `done` is set; a round with neither `open` nor `done` is closed.
+
+### The response
+
+Each paper has at most **one** response per round. It is a comment (F17) with these extra fields:
+
+| Field | Meaning |
+|---|---|
+| `response` (`comment.response`, `comments[].response`) | the round, as a string. For the unnamed round it is `"1"` |
+| `draft` (`comment.draft`, `comments[].draft`) | `true` while the response is a draft; **absent** once it is submitted |
+
+A response always has `visibility` `au` and is on the review thread (`topic` `rev`, N084), whatever the request asks.
+
+### `POST /{p}/comment?c=response`
+
+Creates or updates paper `{p}`'s response in the unnamed round. Body: **JSON**.
+
+| Request field | Meaning |
+|---|---|
+| `text` | the response text |
+| `draft` | `true` saves it as a draft. A save **without** `draft` submits it (a draft saved again without `draft` becomes a submitted response; a submitted response saved again with `draft: true` becomes a draft) |
+
+Answer (F17's fields, plus):
+
+| Field | Meaning |
+|---|---|
+| `valid` | `true` when saved; `false` on a refusal |
+| `change_list` | the first save of the response: `["new", "text", "visibility"]`; a later save that changes the text: `["text"]`; a save with the same text: `[]` (a change of `draft` alone is not listed) |
+| `comment.response`, `comment.draft` | as above |
+| `comment.author_email` | the user who **created** the response: the author's email, or the chair's when a chair created it. Later edits by anyone keep it |
+
+### `GET /{p}/comment?c=response`
+
+Returns the paper's response in the unnamed round as `comment`. The authors read it in every state, including their draft (`comment.draft: true`). If the paper has no response in the round: 404, field `c`.
+
+### `DELETE /{p}/comment?c=response`
+
+Deletes the paper's response (F17's delete), with the same permissions as writing it: the author while the round is open, a chair at any time (200, `valid: true`, `change_list: ["delete"]`); a PC member, or the author while the round is closed, gets 400.
+
+### `GET /comments`
+
+Responses are listed among the paper's comments (oldest first), with `comments[].response` and, for drafts, `comments[].draft`.
+
+### Search: `has:response` (`GET /search`)
+
+N080's `has:` keyword takes `response`: papers with a **submitted** response the searcher may read. A paper whose only response is a draft does not match.
+
+## Changes to earlier features
+
+- **Comments (F17):** authors may now write their paper's response (an `au` comment they read), under the rules above. Their ordinary comments stay refused (until N083).
+- **Comment answers (F17):** `POST /{p}/comment` answers `valid` and `change_list`. The parts are always listed in this fixed order: `"new"`, `"text"`, `"topic"` (N084), `"visibility"`, `"tags"` (N087), `"attachments"` (N086). A new comment lists `"new"`, `"text"` (when its text is not empty), `"visibility"` (always), and the other parts that are set; an edit lists only the parts whose value changed (`[]` when none did). A deletion answers `["delete"]`.
+- **Who reads review-thread comments (corrects F17):** a submitted response is read like other review-thread comments: by chairs and by reviewers who may see the paper's reviews (with N052's default, a PC member after completing her own review of the paper). A PC member who may not see the reviews sees no review-thread comments, even on a paper with no review at all. **Exception:** a comment written by a PC member who is **not assigned** to the paper and may not see its reviews is not a review-thread comment: it is read by every PC member who may see the paper, with or without a review (this is why F17's example, a PC member without a review reading an unassigned member's comment, still holds).
+- **Anonymity (N008, N077):** on a blind paper, the PC's copy of a response has no `author_email`.
+
+## Who may use it
+
+- **Settings:** chairs only (F01).
+- **Writing a response:** the paper's authors, while the round is open, whether or not reviews are visible to them and even if the paper has no review. **Chairs** may write a paper's response at any time, also when no round is open and `response_active` is `false`. A PC member who is not a chair may not (400).
+- **Reading:** the paper's authors read their response, drafts included. Chairs read every response; drafts carry `draft: true`. Reviewers read only **submitted** responses, as review-thread comments; a draft is left out of their `GET /comments`. A response that was submitted stays readable after its round closes or `response_active` is turned off.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| an author writes while the round is not open (before `open`, after `done` + `grace`, or with `response_active` `false`) | 400 | false, `valid: false` | none |
+| a PC member (not chair) writes `c=response` | 400 | false, `valid: false` | none |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted by Eddie Kohler (blind); Deborah Estrin (PC) completed her review of paper 1; `review_visibility_author` is `yes`. The chair opens responses:
+
+```
+POST /api/settings   {"response_active": true, "response": [{"id": 1, "open": "2020-01-01 00:00", "done": "2030-01-01 00:00"}]}        (as Jane Chair, chair)
+POST /api/1/comment?c=response   {"text": "We thank the reviewers."}        (as Eddie Kohler, author)
+→ 200 {"ok": true, "valid": true, "change_list": ["new", "text", "visibility"],
+       "comment": {"text": "We thank the reviewers.", "visibility": "au", "response": "1",
+       "author_email": "kohler@seas.harvard.edu", ...}, ...}        (no comment.draft)
+GET /api/comments?p=1        (as Deborah Estrin, pc)
+→ 200 {"ok": true, "comments": [{"text": "We thank the reviewers.", "response": "1", ...}]}        (no draft, no author_email)
+```
+
+A draft (same set-up, instead of the submitted response):
+
+```
+POST /api/1/comment?c=response   {"draft": true, "text": "Draft text."}        (as Eddie Kohler)
+GET /api/comments?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "comments": []}
+GET /api/comments?p=1        (as Jane Chair)
+→ 200 {"ok": true, "comments": [{"text": "Draft text.", "response": "1", "draft": true,
+       "author_email": "kohler@seas.harvard.edu", ...}]}
+GET /api/search?q=has:response        (as Jane Chair; paper 2 has a submitted response)
+→ 200 {"ok": true, "ids": [2], ...}
+```
+
+After the deadline (the chair moved `done` to `"2020-01-02 00:00"` after Kohler submitted "Initial response."):
+
+```
+POST /api/1/comment?c=response   {"text": "Too late."}        (as Eddie Kohler)
+→ 400 {"ok": false, "valid": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/comments?p=1        (as Deborah Estrin)
+→ 200 {"ok": true, "comments": [{"text": "Initial response.", "response": "1", ...}]}
+```

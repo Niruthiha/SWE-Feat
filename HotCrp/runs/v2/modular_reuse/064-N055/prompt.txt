@@ -1,0 +1,179 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N055 · Review versions and edit conflicts (local, S)
+
+## Goal
+
+Two people may edit the same review at once (a reviewer and a chair, or two browser tabs). A client can ask the system to refuse its change if the review changed since the client read it, instead of silently overwriting the other edit. Every review therefore carries a version tag, and edits can be made conditional on it.
+
+## Interface
+
+### Review objects (F13) — `version`
+
+Every review object (`review` in `POST /review` and `GET /{p}/review`, entries of `GET /reviews`) gains:
+
+| Field | Meaning |
+|---|---|
+| `version` | the review's **version tag**: a positive integer that changes every time a change to the review is saved (a save that changes no value keeps it). It is **not** a counter: its values are unpredictable and differ between reviews and between runs. A client only compares it for equality with a tag it read earlier. It is never `0` |
+
+### `POST /review` (F13) — conditional edits
+
+New query parameter:
+
+| Parameter | Meaning |
+|---|---|
+| `if_vtag_match` | a version tag. The change is made only if the review being written exists and its current `version` equals this value. **`0`** means "only if the review does not exist yet": it lets the request create a new review and refuses it for a reviewer who already has a review of the paper |
+
+- With the **current** tag the edit is saved normally.
+- With **any other** tag (for example one read before a later edit), or with `0` for an existing review, the request is an **edit conflict**: nothing is saved and the answer is **HTTP 400**, `ok: false`, `valid: false`, `conflict: true`, and `message_list` has **two** entries, both with `field` `if_vtag_match`.
+- `r=new` (create a fresh review) behaves like `if_vtag_match=0`: for a reviewer who already has a review of the paper it gives the same conflict answer, fields `if_vtag_match`.
+- `if_vtag_match` may also be a key of the JSON body. There it is honoured **only as a JSON number** (`0`, or a tag as a number), with the same conflict answer; as a string it is ignored.
+- `if_unmodified_since=0` on an existing review is also an edit conflict: 400, `valid: false`, `conflict: true`, two entries with `field` `if_unmodified_since`.
+
+**Dry run.** With `dry_run=1` the request is checked but nothing is saved. A valid dry run answers `valid: true`, `dry_run: true`, and no `review`. A conflicting one answers exactly as a conflict above (400, `valid: false`, `conflict: true`, two `if_vtag_match` messages) plus `dry_run: true`.
+
+| Response field | Meaning |
+|---|---|
+| `valid` | `false` when the change was refused |
+| `conflict` | `true` when the change was refused by `if_vtag_match` or `if_unmodified_since`. **Omitted** otherwise |
+| `dry_run` | `true` for a dry run. **Omitted** otherwise |
+
+### `DELETE /{p}/review` — conditional delete
+
+`DELETE /{p}/review` (chairs, query `r`) gains `if_vtag_match` with the same meaning. If the tag is not the review's current `version`, the review is not deleted: **HTTP 400**, `ok: false`, `valid: false`, `conflict: true`, **one** message with `field` `if_vtag_match`.
+
+### `POST /reviews` — conditional edits of several reviews
+
+`POST /reviews` writes several reviews in one request. Body: **JSON**, an array of review objects. Each object names its paper with `pid` and holds field values (`OveMer`, …) and optionally `submitted`, exactly as a `POST /review` body; without other naming keys it writes the **caller's own** review of that paper (created if missing). Items are handled one by one.
+
+**Answer:** HTTP 200. `ok` is `false` only when **no** item succeeded; if at least one item was saved, `ok` is `true` even though others failed (check `status_list[].valid`).
+
+| Response field | Meaning |
+|---|---|
+| `status_list` | one entry per item, in order: `valid`, `change_list`, `pid`, `rid` (when saved), `conflict` (`true` for an edit conflict) |
+| `reviews` | one entry per item: the review object after the change, or `null` for an item that was not saved |
+| `message_list` | the items' messages |
+
+Version checks:
+
+| Where | Meaning |
+|---|---|
+| query parameter `if_vtag_match` | applies to **every** item that has none of its own |
+| key `if_vtag_match` in an item | that item's own condition; it takes precedence over the query parameter. It is honoured **only as a JSON number** (e.g. `0`); given as a string it is ignored, as if the item had none (the query parameter, if any, then applies) |
+
+A conflicting item is not saved: its `status_list` entry has `valid: false`, `conflict: true`, `pid`, and no `rid`; its `reviews` entry is `null`. The answer is still **HTTP 200** (with `ok: false` when no item succeeded), and `message_list` holds two entries with `field` `if_vtag_match` for that item.
+
+## Changes to earlier features
+
+- **Reviews (F13):** review objects gain `version`. `POST /review` answers gain `valid`, and `conflict` / `dry_run` when they apply. `POST /reviews`, which F13 left out, is specified here as far as this feature needs it.
+- **Edit conflicts on papers (N006)** answer HTTP 200; **review** edit conflicts in `POST /review` and `DELETE /{p}/review` answer **HTTP 400**. In `POST /reviews` they answer 200; the item fails (`ok` is `false` only when no item succeeded).
+
+## Who may use it
+
+Whoever may make the change without the condition (F13; chairs for others' reviews and for `DELETE`). The condition never grants a right.
+
+## Errors
+
+A conflict changes nothing.
+
+| Situation | HTTP | `ok` | Other fields | `field` in `message_list` |
+|---|---|---|---|---|
+| `POST /review` with an out-of-date `if_vtag_match` | 400 | false | `valid: false`, `conflict: true` | `if_vtag_match`, `if_vtag_match` |
+| `POST /review` with `if_vtag_match=0` (or `r=new`) when the review exists | 400 | false | `valid: false`, `conflict: true` | `if_vtag_match`, `if_vtag_match` |
+| the same with `dry_run=1` | 400 | false | `valid: false`, `conflict: true`, `dry_run: true` | `if_vtag_match`, `if_vtag_match` |
+| `POST /review` with `if_unmodified_since=0` on an existing review | 400 | false | `valid: false`, `conflict: true` | `if_unmodified_since`, `if_unmodified_since` |
+| `DELETE /{p}/review` with an out-of-date `if_vtag_match` | 400 | false | `valid: false`, `conflict: true` | `if_vtag_match` |
+| `POST /reviews` item failing its `if_vtag_match` (its own number, or the query parameter) | 200 | false if no item succeeded | `status_list[].valid: false`, `status_list[].conflict: true` | `if_vtag_match`, `if_vtag_match` |
+
+## Examples
+
+Paper 1 is submitted; `review_open` is true. Deborah Estrin submits a review (`version` `<v1>`), then edits it once more (`OveMer` 3), so `<v1>` is out of date:
+
+```
+POST /api/review?p=1&if_vtag_match=<v1>   JSON {"OveMer": 4}      (as Deborah Estrin, pc)
+→ 400 {"ok": false, "valid": false, "conflict": true,
+       "message_list": [{"field": "if_vtag_match", ...}, {"field": "if_vtag_match", ...}]}
+POST /api/review?p=1&if_vtag_match=<v1>&dry_run=1   JSON {"OveMer": 4}
+→ 400 {"ok": false, "valid": false, "conflict": true, "dry_run": true, "message_list": [...]}
+```
+
+`if_vtag_match=0` creates a review only for a reviewer who has none:
+
+```
+POST /api/review?p=1&if_vtag_match=0   JSON {"OveMer": 4, "RevExp": 1, "submitted": true}    (as George Varghese, pc; no review yet)
+→ 200 {"ok": true, ...}
+POST /api/review?p=1&if_vtag_match=0   JSON {"OveMer": 4}         (as Deborah Estrin, who has a review)
+→ 400 {"ok": false, "valid": false, "conflict": true, "message_list": [{"field": "if_vtag_match", ...}, {"field": "if_vtag_match", ...}]}
+```
+
+An item's own condition in `POST /reviews`:
+
+```
+POST /api/reviews   JSON [{"pid": 1, "OveMer": 5, "if_vtag_match": 0}]      (as Deborah Estrin)
+→ 200 {"ok": false, "status_list": [{"valid": false, "pid": 1, "conflict": true, ...}], "reviews": [null],
+       "message_list": [{"field": "if_vtag_match", ...}, {"field": "if_vtag_match", ...}]}
+```

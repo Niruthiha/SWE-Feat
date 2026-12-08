@@ -1,0 +1,165 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N057 · Bulk reviews and review selection (local, M)
+
+## Goal
+
+Chairs and reviewers work on many reviews at once: read all reviews of a set of papers, only the high scores or one reviewer's reviews, or change several reviews in one request. Reviews can also be named by their display letter (A, B, …), as readers see them.
+
+## Interface
+
+### `GET /reviews` (F13) — selection by search
+
+Besides F13's `p` (one paper), the papers can be chosen by a search. Supply **one** of `q` and `p`. With neither: 400, field `q`. With both, `q` is used and `p` is ignored.
+
+| Query parameter | Meaning |
+|---|---|
+| `q` | a paper search (F07 syntax, e.g. `1-3`). The answer holds the visible reviews of every paper found |
+| `rq` | a **review search**: only reviews matching it are returned. It uses the review-search syntax of `re:` searches and review-field keywords (N025, N026): `rq=re:estrin` keeps the reviews written by Estrin; `rq=OveMer:>3` keeps reviews whose Overall merit is above 3. A bare word is not a reviewer match: `rq=estrin`, `rq=estrin@usc.edu` and `rq=complete` return no reviews |
+| `u` | only the reviews written by this user (an email; `me` = the caller) |
+
+`rq` and `u` cannot be combined (400, field `rq`, no `reviews`). Both only **filter**: they never reveal a review the caller could not otherwise see (F13 visibility). A PC member who may see none of the reviews gets `reviews: []` even with `rq=re:estrin`.
+
+**Order:** papers in increasing number (whatever the order in `q`). Within a paper: first the reviews that have a display ordinal (below), in ordinal order (`A`, `B`, …); then the others (drafts and unwritten `empty` reviews together), in creation order. This applies to `p` as well. This is the order N045 states (reviews complete at least once, in order of first completion, then the others in creation order), now expressed through ordinals; it corrects F13's plain creation order.
+
+### `GET /{p}/review` (F13) — display ordinals
+
+`r` may also be a **display ordinal**: a capital letter (`A`, `B`, …). Ordinals are given to a paper's reviews **in the order they became complete**: the first review completed is `A`, the second `B`, and so on. A review that has never been complete (a draft, an unwritten review) has **no ordinal**: in its review object (e.g. in `GET /reviews`) the `ordinal` key is left out, not `null`. A review returned to `draft` by N045's `unsubmitreview` keeps its ordinal (it can still be read as `r=A`) and gets the same one when submitted again. An ordinal that names no review answers **404**, `ok: false`, one message **without** `field`.
+
+The top-level `rid` of a `POST /review` answer and `status_list[].rid` are **strings**: paper number and ordinal (`"1A"`), or, without an ordinal, paper number, `r`, review number (`"1r3"`). Inside a review object `rid` stays a number.
+
+### `POST /reviews`
+
+Creates or changes several reviews, on any papers, in one request. Body: **JSON**, an array of review objects. Each object holds:
+
+| Key | Meaning |
+|---|---|
+| `pid` | the paper of this item (required) |
+| `rid` | optional: the review number of an existing review **of paper `pid`** to change. A chair may name anyone's review; the review keeps its reviewer. `"new"` requires a newly created review. Without `rid` the item writes the **caller's own** review of `pid` (created if missing) |
+| `OveMer`, `RevExp`, `PapSum`, `ComAut`, `ComPC`, `submitted` | as in a `POST /review` body (F13); keys left out keep their values |
+| `if_vtag_match` | the item's version condition (N055) |
+
+Items are processed **independently and in order**: a failed item does not stop or undo the others; the valid items are saved.
+
+**Answer:** HTTP 200 (also when items fail).
+
+| Response field | Meaning |
+|---|---|
+| `ok` | `false` only when **no** item is valid; `true` when at least one item was saved, even if others failed |
+| `status_list` | one entry per item, in order: `status_list[].valid` (boolean), `status_list[].change_list`, `status_list[].pid` (the item's paper; **absent** when the item fails before a review is found: a `rid` not on that paper, a paper that does not exist, a paper the caller may not review; present for an edit conflict), `status_list[].rid` (string, as above, when saved), `status_list[].conflict` (`true` for an edit conflict) |
+| `reviews` | one entry per item: the review object after the change (`reviews[].reviewer_email`, `reviews[].OveMer`, …), or `null` for a failed item |
+| `message_list` | the items' messages, with the `field` names below |
+
+An out-of-range score (`OveMer: 9`) is **not** an item failure: the item is `valid: true` and the score is left unset, with a message.
+
+## Changes to earlier features
+
+- **Reviews (F13):** `GET /reviews` selects papers by search and filters reviews (`q`, `rq`, `u`); `GET /{p}/review` accepts ordinals; `POST /reviews` (left out by F13) is specified here, including `rid` per item. The order of `GET /reviews` within a paper is corrected as stated under Order. The top-level `rid` of a `POST /review` answer is a string with the ordinal, not F13's number.
+
+## Who may use it
+
+- `GET /reviews`, `GET /{p}/review`: as F13; selection never widens what the caller sees.
+- `POST /reviews`: each item is allowed exactly when the same change through `POST /review` would be (F13; a chair may change any reviewer's review named by `rid`).
+
+## Errors
+
+| Situation | HTTP | `ok` | Details / `field` in `message_list` |
+|---|---|---|---|
+| `GET /reviews` with both `rq` and `u` | 400 | false | no `reviews`; `rq` |
+| `GET /{p}/review` with an ordinal that names no review (e.g. a draft's would-be letter) | 404 | false | one message, no `field` |
+| `POST /reviews` item whose `rid` is a review of another paper | 200 | see `ok` above | item `valid: false`, no `status_list[].pid`; `rid` |
+| `POST /reviews` item with a paper that does not exist (`pid` 77) | 200 | see `ok` above | item `valid: false`, no `pid`; one message (its `field` is not specified) |
+| `POST /reviews` item for a paper the caller may not review (e.g. `review_self_assign` false, no review) | 200 | see `ok` above | item `valid: false`, no `pid`; one message, no `field` |
+| `POST /reviews` item with `rid: "new"` for a reviewer who already has a review of the paper | 200 | see `ok` above | item `valid: false`, `pid` present, `conflict: true`; `if_vtag_match`, `if_vtag_match` |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1 and 2 are submitted. Estrin (OveMer 3) and Varghese (OveMer 4) completed reviews of paper 1, in that order; Estrin (OveMer 1) of paper 2.
+
+```
+GET /api/reviews?q=1-3&rq=OveMer:>3        (as Jane Chair, chair)
+→ 200 {"ok": true, "reviews": [{"pid": 1, "reviewer_email": "varghese@ccrc.wustl.edu", "OveMer": 4, ...}]}
+GET /api/reviews?q=1-3&rq=re:estrin        (as Jane Chair)
+→ 200 {"ok": true, "reviews": [{"pid": 1, "reviewer_email": "estrin@usc.edu", "OveMer": 3, ...},
+                               {"pid": 2, "reviewer_email": "estrin@usc.edu", "OveMer": 1, ...}]}
+GET /api/1/review?r=B                      (as Jane Chair)
+→ 200 {"ok": true, "review": {"reviewer_email": "varghese@ccrc.wustl.edu", "status": "complete", "OveMer": 4, ...}}
+```
+
+Estrin's and Varghese's paper 1 reviews have numbers `<r1>`, `<r2>`:
+
+```
+POST /api/reviews   JSON [{"pid": 1, "rid": "<r1>", "OveMer": 5}, {"pid": 1, "rid": "<r2>", "OveMer": 1}]   (as Jane Chair)
+→ 200 {"ok": true, "status_list": [{"valid": true, "pid": 1, ...}, {"valid": true, "pid": 1, ...}],
+       "reviews": [{"reviewer_email": "estrin@usc.edu", "OveMer": 5, ...}, {"reviewer_email": "varghese@ccrc.wustl.edu", "OveMer": 1, ...}]}
+POST /api/reviews   JSON [{"pid": 2, "rid": "<r1>", "OveMer": 5}]        (as Jane Chair)
+→ 200 {"ok": false, "status_list": [{"valid": false, ...}], "reviews": [null], "message_list": [{"field": "rid", ...}]}
+POST /api/reviews   JSON [{"pid": 1, "rid": "new", "OveMer": 2}]         (as Deborah Estrin, pc)
+→ 200 {"ok": false, "status_list": [{"valid": false, "pid": 1, "conflict": true, ...}],
+       "message_list": [{"field": "if_vtag_match", ...}, {"field": "if_vtag_match", ...}]}
+```

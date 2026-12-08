@@ -1,0 +1,201 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N011 · Submission documents (local, L)
+
+## Goal
+
+A submission needs its paper: a PDF file. Authors attach the PDF by sending it inside the paper object, can replace or remove it, and readers fetch it back. The paper object describes the attached file (type, size, content hash). Who may download the file follows the paper's reading rules, except that PC members must wait until the submission deadline has passed. The chair can make the PDF required for submission.
+
+## Interface
+
+### `POST /paper`
+
+The paper operation (body **JSON**) gains one key.
+
+| Request key | Meaning |
+|---|---|
+| `submission` | the paper's main document. An object `{"content": ..., "mimetype": ..., "filename": ...}`: `content` is the file's text, stored byte for byte; `mimetype` is its declared type (the tests send `"application/pdf"`; it may be left out); `filename` is optional. `false` removes the current document. `null` is ignored (nothing changes, `change_list: []`) |
+
+- Sending a document replaces the current one.
+- The document must be a PDF. What counts is the **content**, not the declared `mimetype`: content that starts with `%PDF-` is accepted and stored with MIME type `application/pdf`, even when declared `"text/plain"` or sent without `mimetype`; content that is not a PDF (for example `"hello world"`) is refused even when declared `"application/pdf"` (see Errors).
+- A refused document refuses the whole edit: other keys in the same request (for example `title`) are not saved either.
+- `change_list` names the field `submission` when the document changes. Sending content identical to the current document changes nothing (`change_list: []`).
+
+The saved paper object (in the answer and from `GET /{p}/paper`) has:
+
+| Response field | Meaning |
+|---|---|
+| `paper.submission` | description of the current document. **Omitted** when there is none |
+| `paper.submission.mimetype` | the MIME type, e.g. `"application/pdf"` |
+| `paper.submission.hash` | `"sha2-"` followed by the lower-case hexadecimal SHA-256 of the content |
+| `paper.submission.size` | size of the content in bytes |
+| `paper.submission.timestamp` | when it was attached (Unix seconds); not checked |
+
+### `GET /document`
+
+Returns one document. Query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `p` | paper number |
+| `dt` | which document of the paper: a field's number. `0` is the main document. The field's name, `dt=submission` (letter case ignored), also selects the main document, and leaving `dt` out does too |
+
+**A successful answer is not JSON.** This is an exception to SHARED.md's "every answer is a JSON object": on success the answer is HTTP 200 whose body is the document's content, exactly the bytes that were sent, with the document's MIME type as `Content-Type` (`application/pdf` for the main document). There is no `ok` field. The tests record this body as `_raw`. Failures are JSON objects with `ok: false` as usual.
+
+### `GET /documentlist`
+
+Lists the paper's current documents. Query parameter `p` (paper number).
+
+| Response field | Meaning |
+|---|---|
+| `document_history` | array with one entry per current document the caller may read. Empty array `[]` when the caller may not read any |
+| `document_history[].dt` | the field holding the document: `"submission"` for the main document |
+| `document_history[].hash` | as `paper.submission.hash` |
+| `document_history[].mimetype` | MIME type |
+| `document_history[].size` | size in bytes |
+| `document_history[].active` | `true` for a current document |
+
+Entries also carry `docid`, `created_at`, `attached_at` (Unix seconds) and `link` (a URL); these are not checked.
+
+### `POST /upload`
+
+Not available on this site. Every request (JSON or form body) answers **501**, `{"ok": false, "message_list": [...]}`, with one status-2 message that has no `field`. Documents are sent only inline, through `submission`.
+
+## Changes to earlier features
+
+- **SHARED.md, Answers:** a successful `GET /document` answers the raw document, not a JSON object (above).
+- **Papers (F03):** "uploading documents is outside this specification" no longer holds; the paper object gains `submission` (request) and `paper.submission` (answer).
+- **Settings (F03):** the `sf` entry with `"id": "submission"` takes `required`:
+  - `"no"`: the document is optional;
+  - `"submit"`: a paper needs a document to be submitted.
+
+  Initially (before any `sf` change) the document is required for submission. Setting `required` to `"no"` therefore counts as a change.
+- **Submitting without a required document (F03):** a paper sent with `"submitted": true` but with no document while it is required is **not refused**. It is saved as a **draft**: `ok: true`, the paper's `status` is `"draft"`, and `message_list` has a status-2 entry with field `submission`. With a document it is submitted normally.
+
+## Who may use it
+
+**Attaching or removing** (`submission`): whoever may edit the paper (F03).
+
+**Reading** (`GET /document`, `GET /documentlist`):
+
+| Caller | May read the paper's documents |
+|---|---|
+| the paper's authors and contacts, chairs | always |
+| PC member (not author or chair), submitted paper | only after the submission deadline (`submission_done`) has passed. Before it: 403 from `GET /document`, `[]` from `GET /documentlist` |
+| anyone else | never: 403 from both operations |
+
+A contact who is not an author (for example the user who created the paper for someone else) reads like an author.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `POST /paper` with a `submission` whose content is not a PDF | 200 | false (`valid: false`, `change_list: []`; nothing in the request saved) | three entries, each `submission` |
+| `GET /document` by a PC member before the submission deadline | 403 | false | none |
+| `GET /document` or `GET /documentlist` by a user with no role who is not an author or contact | 403 | false | none |
+| `GET /document` when the paper has no document in that field (never attached, or removed with `false`) | 404 | false | `doc` |
+| any `POST /upload` | 501 | false | — |
+
+## Examples
+
+In each example the chair has set `{"submission_open": true, "submission_done": "2030-01-01 00:00", "sf": [{"id": "submission", "required": "no"}]}`, and Eddie Kohler has submitted paper 1, then attached a PDF:
+
+```
+POST /api/paper?p=1        (as Eddie Kohler, no roles)
+     {"submission": {"content": "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n", "mimetype": "application/pdf"}}
+
+GET /api/1/paper           (as Eddie Kohler)
+→ 200 {"ok": true, "paper": {"submission": {"mimetype": "application/pdf",
+       "hash": "sha2-5a838678058f6de375e8635b5f2fea47a4e5f07cb1a882a44b10f39abc6f34ff", "size": 45, ...}, ...}, ...}
+
+GET /api/document?p=1&dt=0 (as Eddie Kohler)
+→ 200   Content-Type: application/pdf
+        %PDF-1.4
+        1 0 obj<<>>endobj
+        trailer<<>>
+        %%EOF
+```
+
+Before the deadline a PC member is refused; once the chair moves `submission_done` to `"2020-01-01 00:00"`, the same request answers the PDF:
+
+```
+GET /api/document?p=1&dt=0 (as Deborah Estrin, pc)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```
+
+A text file is refused, and a removed document is gone:
+
+```
+POST /api/paper?p=1        (as Eddie Kohler)
+     {"submission": {"content": "hello world", "mimetype": "text/plain"}}
+→ 200 {"ok": false, "valid": false, "change_list": [],
+       "message_list": [{"field": "submission", ...}, {"field": "submission", ...}, {"field": "submission", ...}], ...}
+
+POST /api/paper?p=1        (as Eddie Kohler)   {"submission": false}
+GET /api/document?p=1&dt=0 (as Eddie Kohler)
+→ 404 {"ok": false, "message_list": [{"field": "doc", ...}]}
+```

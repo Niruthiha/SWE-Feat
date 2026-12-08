@@ -1,0 +1,170 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N066 · Review downloads (local, M)
+
+## Goal
+
+Chairs and committee members want the reviews of a set of papers outside the system: a score spreadsheet for discussion, all review fields as CSV, an author-view CSV, or text and offline-form versions of the reviews. Each caller gets only the reviews she may see.
+
+## Interface
+
+### `GET /searchaction` (N029, N030) — review download actions
+
+Query parameters as in N030: `action`, `q` (the search; empty means `all`), optional `t`. The papers are those `GET /search` gives the caller for `q` and `t`, in increasing paper order.
+
+The downloads use **GET**: `POST /searchaction` with any of these actions answers **405**, `ok: false`, no `field`.
+
+| `action` | Answer |
+|---|---|
+| `get/scores` | CSV: one row per **complete** review the caller may see; scores only (below) |
+| `get/revcsv` | CSV: one row per complete review the caller may see; every review field (below) |
+| `get/revaucsv` | CSV: the author view of the complete reviews (below). Chairs only |
+| `get/rev` | plain text (`text/plain`): the reviews, rendered for reading |
+| `get/revt` | plain text, like `get/rev` |
+| `get/revdraft` | plain text: the reviews **including drafts**. Chairs only |
+| `get/revz` | a ZIP file of the reviews |
+| `get/revform` | plain text: the caller's own offline review forms (a blank form for a paper where she has no review) |
+| `get/allrevform` | plain text: the offline review forms of every review. Chairs only |
+
+The content of the plain-text answers is not specified; only that a permitted request answers HTTP 200 (with no `ok`).
+
+**CSV answers** are written as in N030: plain text, no `ok`, a header row, then one line per row, each ending in `\n`; values quoted only when N030 says so; empty values written as nothing. Rows follow the papers in increasing order, and within a paper the reviews' display ordinals (N057). Drafts and unwritten reviews are left out.
+
+Common leading columns:
+
+| Column | Value |
+|---|---|
+| `paper` | paper number |
+| `title` | paper title |
+| `review` | the paper number followed by the review's display ordinal (`1A`, `1B`) |
+| `reviewername` | the reviewer's given and family name (`Deborah Estrin`) |
+| `email` | the reviewer's email |
+
+- **`get/scores`:** header `paper,title,review,reviewername,email`, then one column per **score** field of the review form, named by the field's JSON key (with the default form: `OveMer,RevExp`). Each value is the score.
+- **`get/revcsv`:** header `paper,title,review,reviewername,email`, then one column per review-form field (N051), in form order, named by the field's **name** (with the default form: `Overall merit,Reviewer expertise,Paper summary,Comments for authors,Comments for PC`). Text values are written as saved (`Nice work.`); quoting follows N030: a value holding a line break, a comma and double quotes was enclosed in double quotes, inner double quotes doubled (`"Line one⏎line two, ""q"""`, ⏎ = a line break inside the value); an unset text field is empty.
+- **`get/revaucsv`:** header `paper,title,review`, then the fields visible to authors only (with the default form: `Overall merit,Reviewer expertise,Paper summary,Comments for authors`). No `reviewername` or `email` column, and no PC-only field.
+
+**Hidden identities:** when the caller may not see the reviewers of the reviews (N053, e.g. `review_identity_visibility_pc: "never"` for a PC member), the `reviewername` and `email` columns are left out of `get/scores`: header `paper,title,review,OveMer,RevExp`.
+
+**Nothing to download:** when the papers of the search have no complete review (for example a search whose only review is a draft), a chair's `get/scores` answers a JSON object `{"ok": true, ...}` with a message saying there is nothing to download.
+
+**Reviews the caller cannot see:** a PC member gets only the reviews she may see (N052). When she can see **none** of the reviews, `get/scores` answers **400**, `ok: false`, with no CSV. `message_list` has **one entry per paper of the search** (also a paper without reviews), none with a `field`: `q=all` on three papers gives three entries, `q=1` one. (`get/rev` answers 400 too, with one more entry saying there is nothing to download; `get/revcsv` then answers a CSV holding only a header.)
+
+## Changes to earlier features
+
+- **Search actions (N029, N030):** new GET download actions for reviews.
+- **Answers (SHARED.md):** successful CSV and text downloads are not JSON objects (as in N030).
+
+## Who may use it
+
+| Action | Chair | PC member | User without a PC role |
+|---|---|---|---|
+| `get/scores` | yes: every complete review | the complete reviews she may see; 400 if none | author, or user without a review: 405. An external reviewer of a paper (N059): 400 while his review is not complete; after completing it the request is answered (200), content not specified |
+| `get/revcsv`, `get/rev`, `get/revt`, `get/revform`, `get/revz` | yes | answered (200) for a reviewer who may see some reviews; content beyond the CSV rules above not specified | author: 405; others not specified |
+| `get/revaucsv`, `get/allrevform`, `get/revdraft` | yes | no: 405 | no: 405 |
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| a download action sent with `POST` | 405 | false | none |
+| an author (or other user without a PC role and without a review) asks a review download | 405 | false | none |
+| PC member asks `get/revdraft`, `get/revaucsv` or `get/allrevform` | 405 | false | none |
+| PC member who can see none of the reviews asks `get/scores` | 400 | false | none, in every entry (one per paper of the search) |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+Papers 1, 2 and 3 are submitted; reviewing is open. On paper 1, Estrin submitted `OveMer` 4, `RevExp` 2, `PapSum` "Nice work.", then Varghese `OveMer` 2, `RevExp` 3. On paper 2, Estrin saved a draft (`OveMer` 1).
+
+```
+GET /api/searchaction?action=get/scores&q=all        (as Jane Chair, chair; Deborah Estrin gets the same)
+→ 200
+paper,title,review,reviewername,email,OveMer,RevExp
+1,Alpha paper,1A,Deborah Estrin,estrin@usc.edu,4,2
+1,Alpha paper,1B,George Varghese,varghese@ccrc.wustl.edu,2,3
+
+GET /api/searchaction?action=get/revaucsv&q=all        (as Jane Chair)
+→ 200
+paper,title,review,Overall merit,Reviewer expertise,Paper summary,Comments for authors
+1,Alpha paper,1A,4,2,Nice work.,
+1,Alpha paper,1B,2,3,,
+
+GET /api/searchaction?action=get/scores&q=2        (as Jane Chair)
+→ 200 {"ok": true, ...}
+```
+
+Refusals:
+
+```
+GET /api/searchaction?action=get/scores&q=all        (as Jon Crowcroft, pc, no review)
+→ 400 {"ok": false, "message_list": [{"status": 2, ...}, {...}, {...}]}        (one entry per paper)
+GET /api/searchaction?action=get/scores&q=all        (as Eddie Kohler, no role)
+→ 405 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+POST /api/searchaction   FORM action=get/scores&q=all        (as Jane Chair)
+→ 405 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+```

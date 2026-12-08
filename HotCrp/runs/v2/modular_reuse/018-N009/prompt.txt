@@ -1,0 +1,182 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N009 · Collaborators and conflict suggestions (cross-cutting, M)
+
+## Goal
+
+Conflicts of interest also come from people the authors have worked with recently, not only from shared affiliations. When the chair turns this on, authors can list their recent collaborators on the paper. The list helps find conflicts: PC members named in it are suggested as potential conflicts, and chairs can search papers by collaborator. Like the author list, collaborators are hidden from PC members who may not see who wrote the paper.
+
+## Interface
+
+### `POST /settings` / `GET /settings`
+
+New setting:
+
+| Settings key | Values | Meaning |
+|---|---|---|
+| `sf_collaborators` | `true` / `false` | collect collaborators on papers. Initially `false` |
+
+### `POST /paper`
+
+New key of the paper object (used only while `sf_collaborators` is `true`):
+
+| Request key | Meaning |
+|---|---|
+| `collaborators` | free text, one collaborator per line, usually `Name (Affiliation)`, e.g. `"Mary Baker (Stanford University)\nBarbara Liskov (MIT)"`. Replaces the stored text. Listed as `collaborators` in `change_list` when it changes |
+
+While `sf_collaborators` is `false`, the key is ignored: the edit still succeeds (`ok: true`) with a warning whose `field` is `options`, and `collaborators` is not in `change_list`.
+
+### `GET /{p}/paper`
+
+| Response field | Meaning |
+|---|---|
+| `paper.collaborators` | the stored text, as sent (spaces at the start and end of a line may be removed; the edit then carries a warning on field `collaborators`). Shown to the paper's authors and contacts, to chairs, and to PC members who may see the paper's authors. **Omitted** for anyone else, in particular for PC members of a blind paper |
+
+"May see the paper's authors" is the same rule that decides whether `paper.authors` is shown to that caller (for PC members it depends on the anonymity setting `author_visibility`: for example under `"open"` they see authors; under the default `"blind"` they do not).
+
+### `GET /search`
+
+New keyword:
+
+| Form | Matches papers where |
+|---|---|
+| `co:TEXT` | `TEXT` matches whole words of the paper's collaborators, ignoring case (names and affiliations alike: `co:liskov`, `co:MIT`; a quoted phrase such as `co:"Barbara Liskov"` also matches; part of a word, such as `co:lisk`, does not), **and the caller may see that paper's collaborators**. Otherwise the paper never matches |
+
+So `co:liskov` finds a paper listing "Barbara Liskov (MIT)" for a chair, for the paper's own authors (for example with `t=a`), and for PC members only when they may see the paper's authors.
+
+### `GET /potentialconflicts`
+
+Gains a second reason for a suggestion, and one parameter.
+
+| Parameter | Meaning |
+|---|---|
+| `p` | the paper number (as before) |
+| `collaborators` | optional; collaborator text to use **instead of** the paper's saved collaborators, to preview suggestions before saving |
+
+**Who is suggested** (in addition to the existing affiliation rule): a user with the `pc` role whom a collaborator line names, with `type: "potentialconflict"`. Observed matches, ignoring case and extra spaces: given and family name (`Mary Baker`, `mary  baker`), family name first (`Baker, Mary`), an initial for the given name (`M. Baker`), and any of these followed by an affiliation, which need not match the member's (`Mary Baker (MIT)`). A family name alone does not match (`Baker`; `Paul Francis` suggests Paul Francis, not another PC member named Francis), nor does a longer word (`Mary Bakerson`). Other forms are not specified.
+
+Each member appears at most once; order stays by `uid`, ascending. Fields checked: `potential_conflicts[].uid`, `potential_conflicts[].email`, `potential_conflicts[].type`.
+
+## Changes to earlier features
+
+- **Conflicts (`GET /potentialconflicts`):** suggestions previously came only from author affiliations; now PC members named as collaborators are suggested too.
+- **Search (`GET /search`):** the new `co:` keyword.
+- **Papers:** the paper object gains `collaborators` (above).
+
+## Who may use it
+
+- `sf_collaborators`: chairs, through `POST /settings`.
+- `collaborators` on `POST /paper`: whoever may edit the paper.
+- `GET /potentialconflicts`: the paper's authors and chairs (unchanged).
+- `co:`: any signed-in user; matching follows the visibility rule above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field`s in `message_list` |
+|---|---|---|---|
+| `collaborators` sent while `sf_collaborators` is `false` | 200 | true (warning, key ignored) | `options` |
+| `co:` search by someone who may not see collaborators | 200 | true, the paper is not in `ids` | — |
+
+## Examples
+
+In each example submissions are open, the chair set `sf_collaborators: true`, and Eddie Kohler submitted paper 1, then sent:
+
+```
+POST /api/paper?p=1        (as Eddie Kohler, no roles)
+     {"collaborators": "Mary Baker (Stanford University)\nBarbara Liskov (MIT)"}
+```
+
+The author and a PC member read the paper:
+
+```
+GET /api/1/paper           (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "paper": {"collaborators": "Mary Baker (Stanford University)\nBarbara Liskov (MIT)", ...}, ...}
+
+GET /api/1/paper           (as Deborah Estrin, pc)
+→ 200 {"ok": true, "paper": {...}, ...}             (no "collaborators")
+```
+
+Suggestions, saved and previewed (Mary Baker and Paul Francis are PC members):
+
+```
+GET /api/potentialconflicts?p=1                           (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "potential_conflicts": [{"uid": 12, "email": "mgbaker@cs.stanford.edu",
+       "type": "potentialconflict", ...}]}
+
+GET /api/potentialconflicts?p=1&collaborators=Paul Francis   (as Eddie Kohler, no roles)
+→ 200 {"ok": true, "potential_conflicts": [{"uid": 13, "email": "pfrancis@ntt.jp",
+       "type": "potentialconflict", ...}]}
+```
+
+Collaborator search (Randy Katz's paper 2 has no collaborators):
+
+```
+GET /api/search?q=co:liskov     (as Jane Chair, chair)
+→ 200 {"ok": true, "ids": [1], ...}
+GET /api/search?q=co:liskov     (as Deborah Estrin, pc)
+→ 200 {"ok": true, "ids": [], ...}
+```

@@ -1,0 +1,198 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N065 · Review ratings (cross-cutting, M)
+
+## Goal
+
+Readers of a review can flag it as helpful or as having problems (too short, vague, disrespectful, …). Chairs use these ratings to give feedback to reviewers. Settings decide whether ratings are collected and whether a review's author sees them.
+
+## Interface
+
+### Ratings
+
+A **rating** is a set of flags, from this list: `good`, `needswork`, `short`, `vague`, `narrow`, `disrespectful`, `wrong`.
+
+A rating value in an answer is:
+- the string `"none"` for no flags;
+- a string for one flag (`"good"`);
+- an array of strings for several flags, in **alphabetical** order (`["short", "vague"]`; all seven: `["disrespectful", "good", "narrow", "needswork", "short", "vague", "wrong"]`).
+
+### `POST /{p}/reviewrating`
+
+Sets the caller's own rating of review `r` of paper `p`. `r` is a query parameter (the review number, or a display ordinal such as `A`, N057). **Form-fields** body:
+
+| Field | Meaning |
+|---|---|
+| `user_rating` | the new rating: space-separated flags (`"short vague"`); or `none` to clear the caller's rating; or the equivalent number (bit mask: `1` = `good`, `2` = `needswork`, `4` = `short`, `8` = `vague`, `16` = `narrow`, `32` = `disrespectful`, `64` = `wrong`; sums combine flags; a number with any other bit, e.g. `128`, → 400, field `user_rating`). Flags may be given in any order. A chair may send `clearall` to remove **every** rating of the review |
+
+The caller's new rating replaces her old one. **Answer:** `ok: true` with
+
+| Field | Meaning |
+|---|---|
+| `ratings` | the aggregate: the flags of every rater's rating together, one entry per rater and flag (two raters who both chose `short` give `["short", "short"]`), in alphabetical order; `"none"` when no one has rated |
+| `user_rating` | the caller's own rating after the change |
+
+### `GET /{p}/reviewrating`
+
+Query `r` as above. Answers `ok: true` with `ratings` and `user_rating`, each present only when allowed:
+- `ratings` is present when the caller may see the review's ratings (below);
+- `user_rating` is present when the caller may rate the review. A chair who has not rated gets `"none"`. The review's author never gets it.
+
+### Setting `review_rating` (`GET /settings`, `POST /settings`)
+
+`settings.review_rating` / `review_rating`: who may rate reviews.
+
+| Value | Meaning |
+|---|---|
+| `pc` (**default**) | PC members (and chairs) who can see the review; an external reviewer who completed his review could rate as well |
+| `all` | as `pc` (no difference is specified) |
+| `no` | ratings are off: `POST` → 403, no `field`; `GET` answers `ok: true` with neither field |
+
+Nobody may rate their own review (403, no `field`).
+
+### Setting `review_rating_visibility` (`GET /settings`, `POST /settings`)
+
+`settings.review_rating_visibility` / `review_rating_visibility`: whether a review's **author** sees the aggregate `ratings` of her review. Raters and chairs see the aggregate in any case.
+
+| Value | The review's author |
+|---|---|
+| `limited` (**default**) | observed: hidden with one rater, shown with two. The exact rule is not specified |
+| `yes` | sees the aggregate, even of a single rating |
+| `no` | never sees it |
+
+### Search (`GET /search`, F07) — keyword `rate:`
+
+`rate:FLAG` matches papers with a review, visible to the caller, whose aggregate rating includes FLAG (`rate:good`, `rate:short`, `rate:vague`). Also:
+
+| Search | Matches papers with a visible review that … |
+|---|---|
+| `rate:+` | is rated `good` |
+| `rate:-`, `rate:bad` | has a flag other than `good` |
+| `rate:any` | has any rating |
+| `rate:none` | has no rating: a paper matches when at least one of its reviews is unrated, even if another is rated (whether unwritten reviews count is not specified) |
+
+Reviews the caller cannot see are not considered: such a PC member finds nothing.
+
+Review objects in `GET /reviews` may also carry `ratings` and `user_rating`; they are not specified there.
+
+## Changes to earlier features
+
+- **Reviews (F13):** reviews can be rated by their readers.
+- **Search (F07):** new keyword `rate:`.
+- **Settings (F01, N001):** two new settings; unknown values are invalid (N001: HTTP 200, `ok: false`, `valid: false`, the setting's name as `field`).
+
+## Who may use it
+
+- **Rating:** chairs and PC members who can see the review, except its author.
+- **`clearall`:** chairs only. A PC member → 403, and the ratings stay.
+- **Reading ratings:** callers who can see the review; the author as `review_rating_visibility` allows.
+- **The settings:** chairs only (F01).
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown flag (`"excellent"`) or `user_rating` missing | 400 | false | `user_rating` |
+| the review's author rates it | 403 | false | none |
+| rating while `review_rating` is `no` | 403 | false | none |
+| PC member sends `clearall` | 403 | false | — |
+| `GET` or `POST` by a PC member who cannot see the review | 403 | false | `r` |
+| `GET` by an author of the paper | 404 | false | `r` |
+| no or unknown token | 401 | false | — |
+
+No rating fields appear in error answers.
+
+## Examples
+
+Papers 1 and 2 are submitted; reviewing is open; Estrin (`OveMer` 4) and Varghese (`OveMer` 2) submitted complete reviews of paper 1. `<r1>` is Estrin's review number.
+
+```
+POST /api/1/reviewrating?r=<r1>   FORM user_rating=good        (as George Varghese, pc)
+→ 200 {"ok": true, "ratings": "good", "user_rating": "good"}
+POST /api/1/reviewrating?r=<r1>   FORM user_rating=short vague        (as Jane Chair, chair)
+→ 200 {"ok": true, "ratings": ["good", "short", "vague"], "user_rating": ["short", "vague"]}
+GET /api/search?q=rate:good        (as Jane Chair)
+→ 200 {"ok": true, "ids": [1], ...}
+```
+
+Refusals:
+
+```
+POST /api/1/reviewrating?r=<r1>   FORM user_rating=good        (as Deborah Estrin, the review's author)
+→ 403 {"ok": false, "message_list": [{"status": 2, "message": "..."}]}
+GET /api/1/reviewrating?r=<r1>        (as Jon Crowcroft, pc, no review of paper 1)
+→ 403 {"ok": false, "message_list": [{"field": "r", ...}]}
+POST /api/1/reviewrating?r=<r1>   FORM user_rating=excellent        (as George Varghese)
+→ 400 {"ok": false, "message_list": [{"field": "user_rating", ...}]}
+```
+
+The author's view with `review_rating_visibility: "yes"`, after Varghese rated `good`:
+
+```
+GET /api/1/reviewrating?r=<r1>        (as Deborah Estrin)
+→ 200 {"ok": true, "ratings": "good"}        (no user_rating)
+```

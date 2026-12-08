@@ -1,0 +1,149 @@
+Implement a program that 100% solves the specification. That is all you need to do.
+Design the program to be modular: build it from separate modules so that a change to one module has minimal impact on the others. Each module should have high cohesion (everything in it serves one purpose) and low coupling (it depends on as few other modules as possible, through as little as possible). Before creating a module, check whether an existing one already has that responsibility.
+Keep using the same virtual environment you started with, update `requirements.txt` with any new dependencies you need.
+Your task is:
+# Shared specification: requests, sign-in, answers, roles
+
+This file applies to every feature. Each feature has its own specification file. Together they describe a conference review system's HTTP API: what a caller sends and what it gets back. They never say how the system is built inside.
+
+## Requests
+
+- **Address:** every operation lives under `http://127.0.0.1:<PORT>/api/`, for example `GET /api/whoami`. In the feature files, paths are written without the `/api` prefix.
+- **Paths:** a path segment written `{p}` is a paper number, for example `GET /api/3/paper`.
+- **Query parameters:** `GET` requests take their parameters in the query string.
+- **Request bodies:** each operation's specification says which body type it takes:
+  - **JSON** (`Content-Type: application/json`), or
+  - **form fields** (`Content-Type: application/x-www-form-urlencoded`).
+
+## Signing in
+
+- **Every request** carries `Authorization: Bearer <token>`.
+- **Tokens and users** come from the users fixture (see the sign-in specification, F00).
+- **Missing or unknown token:** the answer is HTTP 401, `{"ok": false, ...}`.
+
+## Answers
+
+Every answer is a JSON object with a boolean `ok`, **except a successful download**: where a specification says an operation returns raw content (a document such as a PDF, a CSV file, an offline form or plain text), the answer is that content itself, with no JSON and no `ok`. A refused download is an ordinary JSON failure.
+
+- **Success:** `{"ok": true, ...}` plus the operation's fields. A successful answer may also contain `message_list` with warnings.
+- **Failure:** `{"ok": false, "message_list": [...]}` with a suitable HTTP status. Each entry in `message_list` is an object:
+  - `status`: an integer; 2 means error, 1 warning, below 1 information;
+  - `message`: human-readable text;
+  - `field`: optional; the name of the request field the message is about.
+
+  **How many messages a failure carries.** Where a specification's error table gives the `field` as "none" (no field) and says nothing more about the messages, the failure carries **exactly one** message, without a `field`. A specification that says otherwise for a case (several messages, an empty `message_list`, or none at all) overrides this.
+
+  The status codes used:
+
+  | Status | Meaning |
+  |---|---|
+  | 400 | the request is invalid, or the action is not allowed in the current state |
+  | 401 | not signed in |
+  | 403 | the caller may not do this |
+  | 404 | the object does not exist, or the caller may not know it exists |
+
+- **Some operations report a refused change as HTTP 200 with `"ok": false`.** Each feature specification says where.
+- **How answers are checked:**
+  - the HTTP status;
+  - `ok`;
+  - the fields the specifications name;
+  - for failures, the `field` names in `message_list`.
+
+  The wording of `message` is never checked.
+- **Absent fields:** a field the specification marks as omitted must be absent from the object, not `null`.
+
+## Roles
+
+- **`chair`:** runs the conference. Chairs can read and change settings and administer every paper.
+- **`pc`:** a program committee member. Members can see submitted papers, review them and discuss them.
+- **`sysadmin`:** a site administrator. In this specification it gives no rights beyond `chair`.
+- **Author:** not a role. Any user listed as an author of a paper is an author *of that paper*.
+- **Reviewer:** not a role. A user who has a review on a paper is a reviewer *of that paper*.
+
+A user's roles are fixed by the users fixture.
+
+---
+
+# N052 · PC review visibility policy (cross-cutting, M)
+
+## Goal
+
+F13 lets a PC member see the other reviews of a paper only after completing her own. Conferences want different policies: some let the whole PC read every review at once, some keep reviews private to chairs, some wait until a member has finished all her assignments. This feature makes the rule a setting.
+
+## Interface
+
+### Setting `review_visibility_pc` (`GET /settings`, `POST /settings`)
+
+`settings.review_visibility_pc` / `review_visibility_pc` decides when a PC member (not a chair) sees **other people's** reviews of a paper. One of:
+
+| Value | A PC member sees the other reviews of paper P when … |
+|---|---|
+| `after_review` (**default**) | her own review of P is `complete` (F13's rule) |
+| `always` | always: every PC member, including one with no review of P |
+| `never` | never: only chairs see other people's reviews. A member sees only her own review of P, even when it is complete |
+| `assignment_not_incomplete` | she has **no** review of P, or her review of P is `complete`. A member with an unfinished review of P (assigned and `empty`, or `draft`) sees only her own |
+| `all_assignments_complete` | her own review of P is `complete`, **or** she has no unfinished review on **any** paper (unfinished: an assigned review still `empty`, or any `draft`, including one she started herself without an assignment). So a member with no assignments sees every paper's reviews; a member whose only assignment (paper 2) is complete sees the reviews of paper 1; a member with an unfinished assignment on paper 2 and no review of paper 1 sees none of paper 1's reviews |
+
+Under every value:
+- a PC member always sees her own review, including an assigned review that is still `empty`;
+- chairs see every review (F13);
+- users without a PC role are not affected (F13).
+
+Invalid values follow N001 (HTTP 200, `ok: false`, `valid: false`, nothing saved).
+
+### Effect on `GET /reviews` and `GET /{p}/review` (F13)
+
+- **`GET /reviews?p=P`:** reviews the caller may not see are left out of `reviews`. The answer is still 200, `ok: true`; `reviews` may be empty (`[]`). The remaining reviews keep the order a chair sees (see N057 for the order).
+- **`GET /{p}/review?r=…`:** a review the caller may see is returned as `review` (`review.reviewer_email`, `review.status`, `review.OveMer`, …); otherwise 403, as in F13.
+
+## Changes to earlier features
+
+- **Reviews (F13):** F13's fixed rule "other reviews become visible once the member's own review is complete" is now the default value `after_review` of `review_visibility_pc`. The other values replace it when chosen.
+- **Assignments (F11, N045):** an assigned review counts as the member's review of the paper; while `empty` or `draft` it is unfinished. A self-started `draft` is unfinished too.
+- **Settings (F01, N001):** new setting `review_visibility_pc`.
+
+## Who may use it
+
+- **The setting:** chairs only (F01).
+- **Reading reviews:** as above.
+
+## Errors
+
+| Situation | HTTP | `ok` | `field` in `message_list` |
+|---|---|---|---|
+| unknown value (`"sometimes"`) | 200 | false, `valid: false` | `review_visibility_pc` |
+| `GET /{p}/review` of a review the caller may not see | 403 | false | — |
+| no or unknown token | 401 | false | — |
+
+## Examples
+
+In each example, papers 1 and 2 are submitted, reviewing is open, and Deborah Estrin (`OveMer` 3) and George Varghese (`OveMer` 4) have submitted complete reviews of paper 1.
+
+`always`: Jon Crowcroft, with no review of paper 1, sees both:
+
+```
+POST /api/settings   {"review_visibility_pc": "always"}        (as Jane Chair, chair)
+GET /api/reviews?p=1        (as Jon Crowcroft, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", "status": "complete", "OveMer": 3, ...},
+        {"reviewer_email": "varghese@ccrc.wustl.edu", "status": "complete", "OveMer": 4, ...}]}
+```
+
+`assignment_not_incomplete`: the chair assigns Christophe Diot a primary review of paper 1. Diot sees only his own unwritten review; J. J. Garcia-Luna-Aceves, unassigned, sees both:
+
+```
+POST /api/settings   {"review_visibility_pc": "assignment_not_incomplete"}        (as Jane Chair)
+POST /api/assign   [{"pid": 1, "action": "primary", "email": "christophe.diot@sophia.inria.fr"}]   (as Jane Chair)
+GET /api/reviews?p=1        (as Christophe Diot, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "christophe.diot@sophia.inria.fr", "status": "empty", "OveMer": null, ...}]}
+GET /api/reviews?p=1        (as J. J. Garcia-Luna-Aceves, pc)
+→ 200 {"ok": true, "reviews": [{"reviewer_email": "estrin@usc.edu", ...}, {"reviewer_email": "varghese@ccrc.wustl.edu", ...}]}
+```
+
+`all_assignments_complete`: Jon Crowcroft has an unfinished assignment on paper 2:
+
+```
+POST /api/settings   {"review_visibility_pc": "all_assignments_complete"}        (as Jane Chair)
+POST /api/assign   [{"pid": 2, "action": "primary", "email": "jon@cs.ucl.ac.uk"}]   (as Jane Chair)
+GET /api/reviews?p=1        (as Jon Crowcroft)
+→ 200 {"ok": true, "reviews": []}
+```
