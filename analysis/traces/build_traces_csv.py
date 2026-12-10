@@ -90,6 +90,15 @@ for r in runs:
         k = int(rr['round'])
         tf = rd / 'rounds' / f'r{k:02d}' / 'transcript.jsonl'
         res, pending, seq, n_asst, n_res, seq_first = {}, {}, 0, 0, 0, None
+        # A round can hold several `result` events (the agent said it was done, then a background task
+        # woke it up). Turns, durations and tokens in each event cover only its own segment, so they are
+        # summed; total_cost_usd is already a running total, so the last event's value is kept.
+        SUM_RES = ('num_turns', 'duration_ms', 'duration_api_ms')
+        SUM_USE = ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+        tot = dict.fromkeys(SUM_RES + SUM_USE + ('thinking_tokens',))
+        def add(key, v):
+            if isinstance(v, (int, float)):
+                tot[key] = (tot[key] or 0) + v
         if tf.exists():
             for line in open(tf, encoding='utf-8', errors='replace'):
                 try:
@@ -100,6 +109,12 @@ for r in runs:
                 if typ == 'result':
                     res = e
                     n_res += 1
+                    for key in SUM_RES:
+                        add(key, e.get(key))
+                    eu = e.get('usage') or {}
+                    for key in SUM_USE:
+                        add(key, eu.get(key))
+                    add('thinking_tokens', (eu.get('output_tokens_details') or {}).get('thinking_tokens'))
                     if seq_first is None:
                         seq_first = seq
                     continue
@@ -131,20 +146,21 @@ for r in runs:
                             txt = result_text(b.get('content'))
                             row.update(is_error=int(bool(b.get('is_error'))), result_chars=len(txt),
                                        result_head=one_line(txt, HEAD_MAX))
-        u = res.get('usage') or {}
+        def tv(key):
+            return '' if tot[key] is None else tot[key]
         round_rows.append(dict(
             bench=bench, run=run, round=k, kind=rr.get('kind', ''), accept=rr.get('accept', ''),
             f2p=rr.get('f2p', ''), p2p=rr.get('p2p', ''), accept_committed=rr.get('accept_committed', ''),
             cum_usd=rr.get('cum_usd', ''), wall_ms=rr.get('wall_ms', ''),
             transcript=str(tf.relative_to(ROOT)).replace(os.sep, '/') if tf.exists() else '',
             tool_calls=seq, tool_calls_before_first_result=seq if seq_first is None else seq_first,
-            result_events=n_res, assistant_messages=n_asst, num_turns=res.get('num_turns', ''),
-            cost_usd=res.get('total_cost_usd', ''), duration_ms=res.get('duration_ms', ''),
-            duration_api_ms=res.get('duration_api_ms', ''),
-            input_tokens=u.get('input_tokens', ''), output_tokens=u.get('output_tokens', ''),
-            cache_read_tokens=u.get('cache_read_input_tokens', ''),
-            cache_write_tokens=u.get('cache_creation_input_tokens', ''),
-            thinking_tokens=(u.get('output_tokens_details') or {}).get('thinking_tokens', ''),
+            result_events=n_res, assistant_messages=n_asst, num_turns=tv('num_turns'),
+            cost_usd=res.get('total_cost_usd', ''), duration_ms=tv('duration_ms'),
+            duration_api_ms=tv('duration_api_ms'),
+            input_tokens=tv('input_tokens'), output_tokens=tv('output_tokens'),
+            cache_read_tokens=tv('cache_read_input_tokens'),
+            cache_write_tokens=tv('cache_creation_input_tokens'),
+            thinking_tokens=tv('thinking_tokens'),
             stop_reason=res.get('stop_reason', ''), result_subtype=res.get('subtype', '')))
         run_calls += seq
     run_rows.append(dict(
