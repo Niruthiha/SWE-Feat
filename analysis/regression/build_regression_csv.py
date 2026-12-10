@@ -102,6 +102,9 @@ with open('analysis/traces/rounds.csv', encoding='utf-8', newline='') as f:
             r0[r['run']] = r
 with open('analysis/xbench/repos/perfile_with_cues.csv', encoding='utf-8', newline='') as f:
     pf = list(csv.DictReader(f))
+# Built by build_r0_process.py (time to first edit, compactions, peak context).
+proc = load('analysis/regression/r0_process.csv')
+assert set(proc) == set(rep)
 
 assert len(rep) == len(xb) == len(r0) == 132, (len(rep), len(xb), len(r0))
 assert set(rep) == set(xb) == set(r0)
@@ -214,6 +217,15 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'cost_r0': p['cost_r0'],
         'cost_total': x['cost_usd'],
         'wall_r0': p['wall_r0'],
+        # process of the first attempt
+        'calls_pre_edit': p['calls_pre_edit'],
+        'share_pre_edit': p['share_pre_edit'],
+        'time_to_first_edit_s': proc[k]['time_to_first_edit_s'],
+        'share_time_pre_edit': proc[k]['share_time_pre_edit'],
+        'rereads': p['rereads'],
+        'reread_share': p['reread_share'],
+        'compactions': proc[k]['compactions'],
+        'peak_context_tokens': proc[k]['peak_context_tokens'],
         'r0_num_turns': t['num_turns'],
         'r0_input_tokens': t['input_tokens'],
         'r0_output_tokens': t['output_tokens'],
@@ -263,7 +275,7 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
               'tool_calls_with_subagents', 'a0_units', 'a0_files', 'g_units', 'g_files',
               'files_read', 'n_search']:
         row['log10_' + c] = fmt(log10_floor1(num(row[c])))
-    for c in ['cost_r0', 'cost_total', 'wall_r0']:
+    for c in ['cost_r0', 'cost_total', 'wall_r0', 'time_to_first_edit_s']:
         row['log10_' + c] = fmt(log10_pos(num(row[c])))
     rows.append(row)
 

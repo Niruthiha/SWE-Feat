@@ -35,6 +35,11 @@ Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analys
 | | `cost_r0`, `wall_r0` | Round-0 cost (US dollars) and wall time (seconds), over the whole round |
 | | `cost_total` | Cost over all rounds. Equals `cost_r0` in the 115 single-round runs. The csstree run is counted to round 20, the study's cap (it ran to 26 before the user stopped it: $15.70 here, $16.58 in `traces/runs.csv`) |
 | | `r0_num_turns`, `r0_*_tokens` | Round-0 turns and tokens, summed over all result events |
+| Process of the first attempt | `calls_pre_edit`, `share_pre_edit` | Tool calls before the agent's first edit, and their share of all round-0 calls |
+| | `time_to_first_edit_s`, `share_time_pre_edit` | Seconds from the prompt to the first edit, and that time as a share of the round's wall time. Blank in 2 runs without a saved session (`protonmail-8be4f6cb`, csstree) |
+| | `rereads`, `reread_share` | Read calls that open a file already read in the round, as a count and as a share of read calls. **A read of different lines of the same file counts as a repeat**, and about 85% of reads show a line range. So this measures returning to a file, not rereading the same text |
+| | `compactions` | Context compactions in round 0. **0 in every run** |
+| | `peak_context_tokens` | The largest context a single main-thread request carried in round 0 |
 | Shape of the agent's change | `a0_units`, `a0_files`, `a0_dirs` | Places, files and folders the round-0 change touches (production code only) |
 | | `a0_dist_mean` | Mean folder distance between pairs of changed files (0 for one file) |
 | | `a0_imp_mean` | Mean import hops between pairs of changed files that have an import path. Blank if no pair has one |
@@ -72,6 +77,15 @@ To keep the no-path files in one model, enter both `no_import_path` and the hop 
 - **Repository fixed effects** work in FeatureBench and SWE-bench Pro only: DeepSWE has 46 repositories for 50 runs.
 - **One run per task**, so run-to-run noise cannot be separated from differences between tasks.
 
+## How the process measures were made
+
+`build_r0_process.py` writes `r0_process.csv`, which the main builder joins in.
+- **What counts as the first edit:** the published definition, taken unchanged from `analysis/xbench/xb_extract.py` (`categorize()`). An edit is an Edit/Write call, or a shell command that writes a code file (`sed -i`, `>` redirection, `git apply` and so on). The script checks that it reproduces the published `calls_pre_edit` in all 132 runs.
+- **Time to first edit:** the timestamp of that call in the saved session, minus the earliest event of that session file (the prompt).
+- **Compactions:** counted as `compact_boundary` events, the same marker the HotCrp analysis counts. As a positive check, the same detector finds the compaction in `HotCrp/runs/default/015-N006`. With 0 in all 132 runs, compaction can't explain anything here, so leave it out of models.
+- **Peak context:** the largest input + cache-read + cache-write token count of any main-thread request in round 0. Medians are 85k (FeatureBench), 33k (SWE-bench Pro) and 86k (DeepSWE); the maximum is 344k.
+- **Repeated reads** come from `analysis/xbench/places_distance/build_locdist.py`, unchanged.
+
 ## Missing values
 
 Each gap below is either **not measured** (the data is missing) or **not defined** (there is nothing to measure). Only the first kind is missing data.
@@ -83,6 +97,7 @@ Each gap below is either **not measured** (the data is missing) or **not defined
 | Import hops, needed files (`no_import_path`) | 42 of 752 files, in 15 runs: 26 Rust files, 7 files that are not code (stylesheets, templates, `go.sum`), and 9 code files outside the graph that was built | |
 | Needed-file counts (`needed_files_n`, `missed_n`, `never_n`) | 1 run: `protonmail-708ed4a2` has no recorded first edit, so misses could not be measured | 16 runs have 0 needed files: in 15 the reference changes one file and the agent edited it first; in dasel the other 3 needed files are new. Their counts are 0 and `missed_share` is blank |
 | Import graph density (`g_density`) | 5 runs: the Rust tasks | |
+| Time to first edit (`time_to_first_edit_s`, `share_time_pre_edit`) | 2 runs with no saved session: `protonmail-8be4f6cb` and csstree | |
 
 So the import-hop models cover 126 runs (agent's change) and 710 needed files. The counts before the new files were removed (53 files without hops, 17 runs without counts) included the new files and the runs with nothing to miss.
 
