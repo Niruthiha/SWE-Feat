@@ -33,14 +33,17 @@ Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analys
 | | `tool_calls_all_segments` | Every round-0 call, including subagents and calls after the first "done" |
 | | `n_search`, `n_read`, `files_read` | Search calls, read calls and distinct files read in round 0 |
 | | `cost_r0`, `wall_r0` | Round-0 cost (US dollars) and wall time (seconds), over the whole round |
+| | `cost_total` | Cost over all rounds. Equals `cost_r0` in the 115 single-round runs. The csstree run is counted to round 20, the study's cap (it ran to 26 before the user stopped it: $15.70 here, $16.58 in `traces/runs.csv`) |
 | | `r0_num_turns`, `r0_*_tokens` | Round-0 turns and tokens, summed over all result events |
 | Shape of the agent's change | `a0_units`, `a0_files`, `a0_dirs` | Places, files and folders the round-0 change touches (production code only) |
 | | `a0_dist_mean` | Mean folder distance between pairs of changed files (0 for one file) |
 | | `a0_imp_mean` | Mean import hops between pairs of changed files that have an import path. Blank if no pair has one |
 | | `a0_no_path_share` | Share of pairs of changed files with no import path within 6 hops (0 for a one-file change) |
-| | `localized` | 1 if `a0_dirs == 1`, the published definition of a localized change |
+| | `a0_dos_dir` | **Degree of scattering (DOS)**: 1 − HHI of changed lines over folders. 0 when all changed lines sit in one folder; it nears 1 when they are spread evenly over many folders. HHI is the sum of each folder's squared share of the changed lines |
+| | `a0_focus` | Share of changed lines in the single file with the most changes (1 = all in one file) |
+| | `localized` | 1 if `a0_dirs == 1`, the published definition of a localized change (the same runs as `a0_dos_dir == 0`) |
 | Missed files | `needed_files_n`, `missed_n`, `never_n`, `missed_share` | Needed files; how many were missed; how many were never opened; the share missed (blank when there are no needed files) |
-| Shape of the reference change | `g_units`, `g_files`, `g_dirs`, `g_dist_mean`, `g_imp_mean`, `g_no_path_share` | The same measures for the benchmark's solution |
+| Shape of the reference change | `g_units`, `g_files`, `g_dirs`, `g_dos_dir`, `g_focus`, `g_dist_mean`, `g_imp_mean`, `g_no_path_share` | The same measures for the benchmark's solution |
 | Agent's final change | `final_files`, `final_dirs`, `final_lines` | The change after all retries. Equals `a0_*` whenever `r0_pass == 1` |
 | Controls | `a0_lines`, `g_lines` | Lines changed (the main size control) |
 | | `prompt_chars`, `prompt_words` | Length of the prompt the agent received |
@@ -106,6 +109,7 @@ DeepSWE and SWE-bench Pro don't move. In FeatureBench, dropping the formats run,
 
 - **Turns and tokens.** In 10 runs, round 0 has several `result` events. Each event reports turns, durations and tokens for its own segment only, and `analysis/traces/rounds.csv` had kept just the last one. For example, pandas describe showed 2 turns for 109 tool calls. `build_traces_csv.py` now sums them over all events. Cost was unaffected, because each event reports a running total.
 - **Import hops for SWE-bench Pro.** The first version of this table took `a0_imp_mean` and `g_imp_mean` from columns that leave SWE-bench Pro blank. The values computed later in `analysis/xbench/repos/` (`*_recomputed`) fill them in, and match the originals exactly in all 66 runs where both exist.
+- **DOS for the first attempt.** Degree of scattering had been published only for the final change (`a_dos_dir` in `xb_runs_merged.csv`). `a0_dos_dir` and `a0_focus` are computed from each run's `rounds/r00/diff.patch` with the published function in `xb_extract.py`, run unchanged. On the final patches, that function reproduces the published DOS, focus, files, folders and lines in all 132 runs. On the round-0 patches, it reproduces `a0_files`, `a0_dirs` and `a0_lines`. Round-0 and final DOS differ in 15 runs, all of them retried ones.
 - **New files left out of the miss data.** `files_needed.csv` had 96 files the change had to create. They are gone (752 files remain). The per-run counts never included them.
 - **7 hops is "no path", not a distance.** Per file, it is now `no_import_path`, with the hop count blank. Per run, the means were averaging 7 in for unconnected pairs. They are now recomputed over connected pairs only, as (mean − 7 × share) / (1 − share), and the share is its own column. This changes 5 runs for the agent's change and 3 for the reference change.
 - **Zero vs missing needed files.** Runs with nothing to miss now have counts of 0 instead of blanks.
@@ -116,6 +120,7 @@ DeepSWE and SWE-bench Pro don't move. In FeatureBench, dropping the formats run,
 | Columns | From |
 |---|---|
 | Shape, distance, import hops, controls, most outcomes | `analysis/xbench/repos/runs_repos_merged.csv` |
-| `final_pass`, `rounds`, `subagent_calls`, `final_*` | `analysis/xbench/xb_runs_merged.csv` |
+| `final_pass`, `rounds`, `cost_total`, `subagent_calls`, `final_*`, `g_dos_dir`, `g_focus` | `analysis/xbench/xb_runs_merged.csv` |
+| `a0_dos_dir`, `a0_focus` | computed from `<run>/rounds/r00/diff.patch` with `shape()` in `analysis/xbench/xb_extract.py` |
 | Round-0 tokens, turns, `tool_calls_all_segments` | `analysis/traces/rounds.csv` (round 0) |
 | Missed files, `files_needed.csv` | `analysis/xbench/repos/perfile_with_cues.csv` |

@@ -1,7 +1,8 @@
 """Build the regression tables for the 132 cross-benchmark runs.
 
-Joins existing CSVs (no new measurement, only selection, renaming, per-run sums
-and log transforms) and writes:
+Joins existing CSVs (selection, renaming, per-run sums and log transforms) and
+computes one new measure, the degree of scattering of the round-0 change, with the
+published function from analysis/xbench/xb_extract.py. Writes:
   analysis/regression/runs_132.csv      one row per run (132)
   analysis/regression/files_needed.csv  one row per needed file (H3: which files get missed)
 
@@ -76,6 +77,22 @@ def connected_mean(mean, share):
     return (None if s >= 1 else (m - 7 * s) / (1 - s)), s
 
 
+# ---- degree of scattering (DOS) of the agent's round-0 change
+# DOS was published only for the final change (xb_runs_merged a_dos_dir). The round-0 value is computed
+# here from rounds/r00/diff.patch with the definitions of analysis/xbench/xb_extract.py, executed
+# verbatim (its production-code filter and shape()), so the two can't drift apart.
+_src = open('analysis/xbench/xb_extract.py', encoding='utf-8').read()
+_ns = {}
+exec(_src[:_src.index('EXT_LANG = ')], _ns)
+shape = _ns['shape']
+run_dir = {r['run']: r['run_dir'] for r in csv.DictReader(open('analysis/traces/runs.csv', encoding='utf-8'))}
+
+
+def patch_shape(path):
+    with open(path, encoding='utf-8', errors='replace') as f:
+        return shape(f.read())[1]
+
+
 rep = load('analysis/xbench/repos/runs_repos_merged.csv')
 xb = load('analysis/xbench/xb_runs_merged.csv')
 r0 = {}
@@ -106,6 +123,29 @@ for k in rep:
             assert same(num(rep[k][a]), num(rep[k][b])), (k, a)
     # Published tool_calls (main agent, up to the first "done") can't exceed all calls in round 0.
     assert num(rep[k]['tool_calls']) + num(xb[k]['subagent_calls']) <= num(r0[k]['tool_calls']), k
+
+dos = {}
+for k in rep:
+    d = run_dir[k]
+    if rep[k]['bench'] == 'deepswe':
+        # As xb_extract.py: DeepSWE's final change is the last round's patch; the run the user
+        # stopped (csstree) is capped at round 19.
+        with open(os.path.join(d, 'rounds.tsv'), encoding='utf-8') as f:
+            rt = [ln.split('\t')[0] for ln in f.read().splitlines()[1:]]
+        if os.path.exists(os.path.join(d, 'STOPPED_BY_USER.txt')):
+            rt = [x for x in rt if int(x) <= 19]
+        fin = patch_shape(os.path.join(d, 'rounds', f'r{int(rt[-1]):02d}', 'diff.patch'))
+    else:
+        fin = patch_shape(os.path.join(d, 'diff.patch'))
+    r0s = patch_shape(os.path.join(d, 'rounds', 'r00', 'diff.patch'))
+    # The same function on the final patch must reproduce the published final-change values,
+    assert (fin['dos_dir'], fin['focus'], fin['files'], fin['dirs'], fin['lines']) == (
+        num(xb[k]['a_dos_dir']), num(xb[k]['a_focus']), num(xb[k]['a_files']),
+        num(xb[k]['a_dirs']), num(xb[k]['a_lines'])), (k, 'final', fin)
+    # and on the round-0 patch the round-0 files, folders and lines already in the table.
+    assert (r0s['files'], r0s['dirs'], r0s['lines']) == (
+        num(rep[k]['a0_files']), num(rep[k]['a0_dirs']), num(rep[k]['a0_lines'])), (k, 'r0', r0s)
+    dos[k] = r0s
 
 # ---- per-file table (H3) and per-run miss counts
 files = []
@@ -172,6 +212,7 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'n_read': p['n_read'],
         'files_read': p['files_read'],
         'cost_r0': p['cost_r0'],
+        'cost_total': x['cost_usd'],
         'wall_r0': p['wall_r0'],
         'r0_num_turns': t['num_turns'],
         'r0_input_tokens': t['input_tokens'],
@@ -185,6 +226,8 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'a0_dist_mean': p['a0_dist_mean'],
         'a0_imp_mean': fmt(a_imp),
         'a0_no_path_share': fmt(a_nop),
+        'a0_dos_dir': dos[k]['dos_dir'],
+        'a0_focus': dos[k]['focus'],
         'localized': '' if a0_dirs is None else int(a0_dirs == 1),
         # exposure: shape of the reference (benchmark) change. Not clean in SWE-bench Pro: its
         # reference commits are tangled with unrelated work, so g_usable = 0 there.
@@ -192,6 +235,8 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'g_units': p['g_units'],
         'g_files': p['g_files'],
         'g_dirs': p['g_dirs'],
+        'g_dos_dir': x['g_dos_dir'],
+        'g_focus': x['g_focus'],
         'g_dist_mean': p['g_dist_mean'],
         'g_imp_mean': fmt(g_imp),
         'g_no_path_share': fmt(g_nop),
@@ -218,7 +263,7 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
               'tool_calls_with_subagents', 'a0_units', 'a0_files', 'g_units', 'g_files',
               'files_read', 'n_search']:
         row['log10_' + c] = fmt(log10_floor1(num(row[c])))
-    for c in ['cost_r0', 'wall_r0']:
+    for c in ['cost_r0', 'cost_total', 'wall_r0']:
         row['log10_' + c] = fmt(log10_pos(num(row[c])))
     rows.append(row)
 
