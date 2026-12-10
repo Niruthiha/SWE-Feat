@@ -61,6 +61,21 @@ def first(*vals):
     return ''
 
 
+def connected_mean(mean, share):
+    # The source mean averages pairwise hops with 7 standing for "no path within 6 hops", and
+    # `share` is the share of pairs with no path. Removing the coded pairs:
+    # mean_connected = (mean - 7 * share) / (1 - share). Blank when no pair is connected.
+    m, s = num(mean), num(share)
+    if m is None:
+        return None, None
+    if s is None:
+        # The recomputed columns leave the share blank when the change has one code file
+        # (no pairs); the mean is then 0 by construction.
+        assert m == 0, 'hop mean without its no-path share'
+        s = 0.0
+    return (None if s >= 1 else (m - 7 * s) / (1 - s)), s
+
+
 rep = load('analysis/xbench/repos/runs_repos_merged.csv')
 xb = load('analysis/xbench/xb_runs_merged.csv')
 r0 = {}
@@ -95,25 +110,33 @@ for k in rep:
 # ---- per-file table (H3) and per-run miss counts
 files = []
 miss = defaultdict(Counter)
+n_new = 0
 for p in pf:
-    hops = first(p['imp_hops'], p['imp_hops_recomputed'])
-    h = num(hops)
+    # Files the agent had to create are left out: a file that doesn't exist yet can't be
+    # found by searching, and its import distance means nothing.
+    if p['new_file'] != '0':
+        n_new += 1
+        continue
+    # Hops are searched up to 6; 7 is the code for "no import path within 6 hops", not a
+    # distance. It becomes a yes/no variable and the hop count is left blank.
+    h = num(first(p['imp_hops'], p['imp_hops_recomputed']))
+    assert h is None or h in (1, 2, 3, 4, 5, 6, 7), (p['run'], p['file'], h)
+    no_path = None if h is None else int(h == 7)
     files.append({
         'bench': p['bench'], 'run': p['run'], 'task': p['task'], 'repo': p['repo'], 'lang': p['lang'],
         'file': p['file'],
         'missed': p['missed'], 'never': p['never'], 'status': p['status'], 'in_r0': p['in_r0'],
-        'new_file': p['new_file'],
-        'imp_hops': hops,
-        'imp_hops_c7': '' if h is None else fmt(min(h, 7.0)),
+        'no_import_path': fmt(no_path),
+        'imp_hops': '' if h is None or no_path else fmt(h),
         'dir_dist': p['dir_dist'], 'same_dir': p['same_dir'], 'same_mod': p['same_mod'],
         'lines': p['lines'], 'log10_lines': fmt(log10_floor1(num(p['lines']))),
         'sym_cue': p['sym_cue'], 'seed_in_gold': p['seed_in_gold'],
     })
-    if p['new_file'] == '0':
-        c = miss[p['run']]
-        c['n'] += 1
-        c['missed'] += int(p['missed'])
-        c['never'] += int(p['never'])
+    c = miss[p['run']]
+    c['n'] += 1
+    c['missed'] += int(p['missed'])
+    c['never'] += int(p['never'])
+assert n_new == 96, n_new
 
 # ---- per-run table
 rows = []
@@ -122,6 +145,15 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
     a0_dirs = num(p['a0_dirs'])
     sub = num(x['subagent_calls'])
     m = miss.get(k)
+    if m is None and p['seed'].strip():
+        # The agent's first edited file is known, but the reference change has no other existing
+        # file: nothing could be missed, so the counts are 0 (the share stays blank, 0 of 0).
+        # Runs with no recorded first edit stay blank: misses could not be measured there.
+        m = Counter(n=0, missed=0, never=0)
+    a_imp, a_nop = connected_mean(first(p['a0_imp_mean'], p['a0_imp_mean_recomputed']),
+                                  first(p['a0_imp_disc'], p['a0_imp_disc_recomputed']))
+    g_imp, g_nop = connected_mean(first(p['g_imp_mean'], p['ref_imp_mean_recomputed']),
+                                  first(p['g_imp_disc'], p['ref_pairs_unconnected_share']))
     row = {
         # identifiers
         'bench': p['bench'], 'run': k, 'task': p['task'], 'repo': p['repo'], 'lang': p['lang'],
@@ -151,7 +183,8 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'a0_files': p['a0_files'],
         'a0_dirs': p['a0_dirs'],
         'a0_dist_mean': p['a0_dist_mean'],
-        'a0_imp_mean': first(p['a0_imp_mean'], p['a0_imp_mean_recomputed']),
+        'a0_imp_mean': fmt(a_imp),
+        'a0_no_path_share': fmt(a_nop),
         'localized': '' if a0_dirs is None else int(a0_dirs == 1),
         # exposure: shape of the reference (benchmark) change. Not clean in SWE-bench Pro: its
         # reference commits are tangled with unrelated work, so g_usable = 0 there.
@@ -160,12 +193,13 @@ for k in sorted(rep, key=lambda k: (rep[k]['bench'], k)):
         'g_files': p['g_files'],
         'g_dirs': p['g_dirs'],
         'g_dist_mean': p['g_dist_mean'],
-        'g_imp_mean': first(p['g_imp_mean'], p['ref_imp_mean_recomputed']),
+        'g_imp_mean': fmt(g_imp),
+        'g_no_path_share': fmt(g_nop),
         # missed needed files (existing reference files other than the first-edited one)
         'needed_files_n': '' if m is None else m['n'],
         'missed_n': '' if m is None else m['missed'],
         'never_n': '' if m is None else m['never'],
-        'missed_share': '' if m is None else round(m['missed'] / m['n'], 6),
+        'missed_share': '' if m is None or m['n'] == 0 else round(m['missed'] / m['n'], 6),
         # shape of the agent's FINAL change (after retries; equals a0_* when r0_pass == 1)
         'final_files': x['a_files'],
         'final_dirs': x['a_dirs'],

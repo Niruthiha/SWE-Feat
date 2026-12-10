@@ -5,7 +5,7 @@ Two files, built from CSVs already in the repo. Nothing in them is newly measure
 | File | Rows | Use it for |
 |---|---|---|
 | `runs_132.csv` | one per run (132: FeatureBench 21, SWE-bench Pro 61, DeepSWE 50) | effort and pass/fail models |
-| `files_needed.csv` | one per file the reference change needs (848) | H3: which needed files the agent misses |
+| `files_needed.csv` | one per existing file the reference change needs (752) | H3: which needed files the agent misses |
 
 Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analysis/regression/build_regression_csv.py` (standard library only). Before writing, the second script checks that columns shared between sources agree.
 
@@ -15,7 +15,8 @@ Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analys
 - A **place** is one function or class that a change touches.
 - The **agent's change** is what the agent itself edited in round 0. This is the main exposure: when the agent's change spreads further, does it cost more?
 - The **reference change** is the benchmark's own solution.
-- A **needed file** is a file the reference change edits, other than the first file the agent edited. It is **missed** if the agent did not open it before its first edit.
+- A **needed file** is a file that already exists and that the reference change edits, other than the first file the agent edited. It is **missed** if the agent did not open it before its first edit. Files the change has to create (96 of them) are left out: a file that doesn't exist yet can't be found by searching, and its import distance means nothing.
+- **Import hops** count import links between two files, searched up to 6. When no path is found within 6, the source scripts write 7. That 7 is a code for "no import path", not a distance, so here it is a separate yes/no variable.
 
 ## `runs_132.csv` columns
 
@@ -35,10 +36,11 @@ Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analys
 | | `r0_num_turns`, `r0_*_tokens` | Round-0 turns and tokens, summed over all result events |
 | Shape of the agent's change | `a0_units`, `a0_files`, `a0_dirs` | Places, files and folders the round-0 change touches (production code only) |
 | | `a0_dist_mean` | Mean folder distance between pairs of changed files (0 for one file) |
-| | `a0_imp_mean` | Mean import hops between pairs of changed files |
+| | `a0_imp_mean` | Mean import hops between pairs of changed files that have an import path. Blank if no pair has one |
+| | `a0_no_path_share` | Share of pairs of changed files with no import path within 6 hops (0 for a one-file change) |
 | | `localized` | 1 if `a0_dirs == 1`, the published definition of a localized change |
-| Missed files | `needed_files_n`, `missed_n`, `never_n`, `missed_share` | Needed files that already existed; how many were missed; how many were never opened; the share missed |
-| Shape of the reference change | `g_units`, `g_files`, `g_dirs`, `g_dist_mean`, `g_imp_mean` | The same measures for the benchmark's solution |
+| Missed files | `needed_files_n`, `missed_n`, `never_n`, `missed_share` | Needed files; how many were missed; how many were never opened; the share missed (blank when there are no needed files) |
+| Shape of the reference change | `g_units`, `g_files`, `g_dirs`, `g_dist_mean`, `g_imp_mean`, `g_no_path_share` | The same measures for the benchmark's solution |
 | Agent's final change | `final_files`, `final_dirs`, `final_lines` | The change after all retries. Equals `a0_*` whenever `r0_pass == 1` |
 | Controls | `a0_lines`, `g_lines` | Lines changed (the main size control) |
 | | `prompt_chars`, `prompt_words` | Length of the prompt the agent received |
@@ -48,9 +50,11 @@ Rebuild with `python3 analysis/traces/build_traces_csv.py`, then `python3 analys
 
 ## `files_needed.csv` columns
 
-`missed`, `never`, `status` (`pre_edit`, `late` or `never`), `in_r0` (the file is in the round-0 change), `new_file`, `imp_hops` (import hops from the agent's first edited file), `imp_hops_c7` (capped at 7, as published), `dir_dist`, `same_dir`, `same_mod`, `lines`, `log10_lines`, `sym_cue` (the prompt names a symbol defined in the file), `seed_in_gold`.
+`missed`, `never`, `status` (`pre_edit`, `late` or `never`), `in_r0` (the file is in the round-0 change), `no_import_path` (1 if there is no import path within 6 hops from the agent's first edited file), `imp_hops` (import hops from that file, 1–6; blank when there is no path), `dir_dist`, `same_dir`, `same_mod`, `lines`, `log10_lines`, `sym_cue` (the prompt names a symbol defined in the file), `seed_in_gold`.
 
-The published model is a conditional logit of `missed` on `imp_hops_c7` and `log10_lines`, grouped by run, on files with `new_file == 0`. Only runs that have both missed and found files count. This gives FeatureBench 208 files in 13 runs, SWE-bench Pro 104 in 15 and DeepSWE 159 in 17, the same as the published `analysis/xbench/repos/a4_miss_models.csv` (odds ratio per hop 3.44, 3.28 and 0.63).
+To keep the no-path files in one model, enter both `no_import_path` and the hop count, with the hop count set to 0 where `no_import_path == 1`. The hop coefficient is then the effect of distance among files that have a path. Or fit the hop model only on files with `no_import_path == 0`.
+
+**This differs from the published model.** The published model (`analysis/xbench/repos/a4_miss_models.csv`) is a conditional logit of `missed` on hops capped at 7 and log lines, grouped by run. It treated 7 as a distance. Its samples (FeatureBench 208 files in 13 runs, SWE-bench Pro 104 in 15, DeepSWE 159 in 17, counting only runs with both missed and found files) are the same as this table's, but its odds ratios (3.44, 3.28 and 0.63 per hop) need refitting with the no-path coding. That matters most in DeepSWE, which has 35 of the 36 no-path files. They are missed as often as files with a path (20% each), so scoring them as the farthest distance pulls the slope down.
 
 ## Before you fit a model
 
@@ -61,10 +65,23 @@ The published model is a conditional logit of `missed` on `imp_hops_c7` and `log
 - **Few failures.** Only 17 first attempts failed: 13 in DeepSWE, 4 in FeatureBench and none in SWE-bench Pro. A logistic model of `r0_pass` cannot be fitted in SWE-bench Pro, and in the other two it has very little power.
 - **Effort is right-skewed.** Use the `log10_` columns or ranks. The published analyses use partial Spearman correlations on ranks.
 - **Places, files and lines are correlated.** Check collinearity before putting them in one model (`analysis/xbench/places_distance/stats_collinearity.csv`).
-- **Import hops** are missing only for the 5 Rust tasks in DeepSWE and 1 SWE-bench Pro run (`a0_imp_mean`), so import-hop models cover 126 runs.
-- **Missed files** are blank for 17 runs where the reference change has no existing file besides the one the agent edited first, so there was nothing to miss.
+- **Missing values:** see the next section.
 - **Repository fixed effects** work in FeatureBench and SWE-bench Pro only: DeepSWE has 46 repositories for 50 runs.
 - **One run per task**, so run-to-run noise cannot be separated from differences between tasks.
+
+## Missing values
+
+Each gap below is either **not measured** (the data is missing) or **not defined** (there is nothing to measure). Only the first kind is missing data.
+
+| What | Not measured | Not defined |
+|---|---|---|
+| Import hops, agent's change (`a0_imp_mean`, `a0_no_path_share`) | 6 runs: the 5 Rust tasks in DeepSWE (no import graph was built for Rust) and 1 SWE-bench Pro run (`flipt-io-abaa5953`) | 1 more run has a blank `a0_imp_mean`: `ansible-29aea9ff` changes 2 files with no import path between them (`a0_no_path_share` = 1) |
+| Import hops, reference change (`g_imp_mean`, `g_no_path_share`) | 5 runs: the Rust tasks | 1 run, the same `ansible-29aea9ff` |
+| Import hops, needed files (`no_import_path`) | 42 of 752 files, in 15 runs: 26 Rust files, 7 files that are not code (stylesheets, templates, `go.sum`), and 9 code files outside the graph that was built | |
+| Needed-file counts (`needed_files_n`, `missed_n`, `never_n`) | 1 run: `protonmail-708ed4a2` has no recorded first edit, so misses could not be measured | 16 runs have 0 needed files: in 15 the reference changes one file and the agent edited it first; in dasel the other 3 needed files are new. Their counts are 0 and `missed_share` is blank |
+| Import graph density (`g_density`) | 5 runs: the Rust tasks | |
+
+So the import-hop models cover 126 runs (agent's change) and 710 needed files. The counts before the new files were removed (53 files without hops, 17 runs without counts) included the new files and the runs with nothing to miss.
 
 ## The reference measures are not clean in SWE-bench Pro
 
@@ -89,6 +106,9 @@ DeepSWE and SWE-bench Pro don't move. In FeatureBench, dropping the formats run,
 
 - **Turns and tokens.** In 10 runs, round 0 has several `result` events. Each event reports turns, durations and tokens for its own segment only, and `analysis/traces/rounds.csv` had kept just the last one. For example, pandas describe showed 2 turns for 109 tool calls. `build_traces_csv.py` now sums them over all events. Cost was unaffected, because each event reports a running total.
 - **Import hops for SWE-bench Pro.** The first version of this table took `a0_imp_mean` and `g_imp_mean` from columns that leave SWE-bench Pro blank. The values computed later in `analysis/xbench/repos/` (`*_recomputed`) fill them in, and match the originals exactly in all 66 runs where both exist.
+- **New files left out of the miss data.** `files_needed.csv` had 96 files the change had to create. They are gone (752 files remain). The per-run counts never included them.
+- **7 hops is "no path", not a distance.** Per file, it is now `no_import_path`, with the hop count blank. Per run, the means were averaging 7 in for unconnected pairs. They are now recomputed over connected pairs only, as (mean − 7 × share) / (1 − share), and the share is its own column. This changes 5 runs for the agent's change and 3 for the reference change.
+- **Zero vs missing needed files.** Runs with nothing to miss now have counts of 0 instead of blanks.
 - **First attempt vs final change.** The `a_*` columns of `analysis/traces/runs.csv` and `xb_runs_merged.csv` describe the final change, not round 0. They differ from `a0_*` in the 17 retried runs.
 
 ## Sources
