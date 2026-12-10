@@ -53,7 +53,7 @@ Build them with `python3 analysis/traces/build_traces_csv.py` (standard library 
 | `bench`, `run`, `task` | Benchmark, run id (the folder name) and short task name. `run` is the key for joining. |
 | `instance_id`, `repo`, `base_commit`, `lang` | Which task, which repository, at which commit, in which language. |
 | `g_units`, `g_files`, `g_dirs`, `g_lines` | Size and spread of the **reference change** (the benchmark's solution): places, files, folders and lines. This is the task's shape, fixed before the agent runs. |
-| `a_units`, `a_files`, `a_dirs`, `a_lines` | The same for the **agent's own round-0 change**. |
+| `a_units`, `a_files`, `a_dirs`, `a_lines` | The same for the **agent's final change** (after any retries). This equals the round-0 change only when the first attempt passed. For the round-0 change use `a0_*` in `analysis/xbench/repos/runs_repos_merged.csv`, or the combined table `analysis/regression/runs_132.csv`. Note: `g_units` and `a_units` are blank here for FeatureBench and SWE-bench Pro; the places counts for all 132 runs are in those two files. |
 | `prompt_chars` | Length of the round-0 prompt. A known confound: longer prompts say more. |
 | `n_rounds`, `r0_accept`, `final_accept`, `total_usd` | Rounds used, verdict of the first attempt, verdict at the end, total cost. |
 | `tool_calls_all_rounds`, `run_dir` | Tool calls over all rounds; path to the run folder. |
