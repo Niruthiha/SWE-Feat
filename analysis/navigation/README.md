@@ -26,8 +26,8 @@ It has two parts:
 | `run_navigation.csv` | One row per run (132): navigation measures. |
 | `stats/` | Output of `stats_navigation.py`: call types, token shares, how-found tables, location models, effort and pass/fail comparisons; `stats_out.txt` is the full printed log. |
 | `codebook.md` | The Part A codebook (final version), with counts per benchmark and by pass/fail, and the kappa table. |
-| `partA/` | Part A: sample, prompts, the 20 blind notes (`notes/`), the drafted codebook (`codebook_draft_raw.md`), coder-facing codebooks, per-run codes (`coding_*.csv`), the second coder's codes, kappa tables, raw session outputs (`raw_*`), session cost log. |
-| `handcheck/` | The hand-check of the event log and the how-found labels on 10 random runs: rules given to the checker, inputs, raw outputs and the error list. |
+| `partA/` | Part A: sample, prompts, the 20 blind notes (`notes/`), the drafted codebook (`codebook_draft_raw.md`), coder-facing codebooks, per-run codes (`coding_*.csv`), the identical-prompt second coder's codes (`coding_v1_second.csv`) and the variant coder's (`coding_v1_second_code3.csv`), kappa tables (`kappa_v1.csv`, `kappa_v1_code3.csv`), code counts (`code_counts_v1.csv`), raw session outputs (`raw_v1/code1`, `code2`, `code3`), cost of every session (`session_costs.csv`); `make_codebook_md.py` writes `codebook.md`. |
+| `handcheck/` | The hand-check of the event log and the how-found labels on 10 random runs: rules given to the checker (`rules_for_checker.md`), the sample, raw outputs of round 1 (first tables) and round 2 (corrected tables), every reported item (`round1_findings.csv`, `round2_findings.csv`), and the error report `ERRORS.md`. |
 | `SUMMARY.md`, `DECISIONS.md` | Findings; decisions. |
 | `render_transcript.py` | Renders one round-0 transcript as line-numbered text for the blind sessions (results cut at 3,000 characters). |
 | `build_navigation.py` | Builds the three tables (standard library only). |
@@ -82,6 +82,7 @@ Types: `search_symbol` (grep for an identifier or a definition), `search_text` (
 | `never_opened_but_shown_by` | For never-opened files: the type of the first output that showed the file anyway (blank if none did). |
 | `found_event_seq`, `found_event_type` | `main_seq` and primary type of the call that first showed the file. |
 | `first_open_seq`, `calls_to_open` | `main_seq` of the call that opened the file (the same number: the calls made up to and including it). |
+| `first_named_expanded_seq` | Check column: first call naming the file once shell variables and loops are expanded by this folder's parser. Differs from `first_open_seq` for 18 files (DECISIONS.md item 34); not used in the results. |
 | `result_tokens_to_open` | Estimated tokens returned by all calls before the file was opened. |
 | `calls_sighting_to_open` | Calls between the first sighting and the opening. |
 | `same_dir_open_before` | 1 if a file in the same folder had been opened before this file. |
