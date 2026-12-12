@@ -4,10 +4,10 @@ Check every row of the event table and every row of the needed-files table again
 
 ## Rules: event table (one row per tool call)
 
-`type` is the call's primary type; `flags` lists every type the call contains. A shell command is split into its simple commands (at `;`, `&&`, `||`, `|`, newlines; commands inside `$(...)` count too). A command after a `|` that only filters the previous output (`| head`, `| grep x`, `| tail`, `| sed -n`) is not a separate activity, but it makes a preceding `cat` a partial read.
+`type` is the call's primary type; `flags` lists every type the call contains. A shell command is split into its simple commands (at `;`, `&&`, `||`, `|`, newlines; commands inside `$(...)` count too). Simple shell variables are expanded (`for f in a b; do ... $f`, `F=path`). Shell housekeeping (cd, echo, export) is not an activity. Types come from the command text: a command that never ran because an earlier `&&` step failed still counts (known limitation). A command after a `|` that only filters the previous output (`| head`, `| grep x`, `| tail`, `| sed -n`) is not a separate activity, but it makes a preceding `cat` a partial read.
 
 Types:
-- `search_symbol`: grep/rg/git grep/Grep tool whose pattern is only identifiers (optionally after a definition keyword such as def/class/func/function/fn/struct/type/const), alternatives joined by `\|` or `|` all identifier-like, or a bare definition-keyword outline search (e.g. `grep -n "def \|class "`).
+- `search_symbol`: grep/rg/git grep/Grep tool whose pattern is only identifiers (optionally after a definition keyword such as def/class/func/function/fn/struct/type/const; dotted names like `a.b` and `a::b` count; anchors `^`, `\b`, `\s*` and a trailing `(`, `{` or `[` are ignored; Go `type X struct` counts), alternatives joined by `\|` or `|` all identifier-like, or a bare definition-keyword outline search (e.g. `grep -n "def \|class "`). Plain words such as `members` count as identifiers (known limitation).
 - `search_text`: any other grep pattern (phrases with spaces, punctuation, numbers, string literals, regex beyond the above).
 - `find_files`: find with -name/-path/-regex, Glob tool, fd, git ls-files with a pattern, `grep -rl ""` (lists all files).
 - `list_dir`: ls/tree/du, find without a name test, LS tool, `wc` over a glob.
@@ -15,21 +15,22 @@ Types:
 - `read_part`: head/tail/sed -n/awk NR, cat piped to a filter, Read tool with offset or limit.
 - `read_doc`: a read whose target is documentation (README, CHANGELOG, docs/ folder, .md/.rst/.txt/.adoc).
 - `read_test`: a read whose target is a test file (tests/ folders, test_*.py, *_test.go, *.test.ts, conftest.py, ...).
-- `git_history`: git log/show/blame. `review_changes`: git diff/status, diff.
-- `run_tests`: pytest, go test, cargo test, jest, vitest, npm test, etc. `run_code`: python/node/go build/cargo build/tsc/mypy/eslint and other runs of code; writing a scratch file outside the repo (/tmp) also counts here.
-- `edit`: Edit/MultiEdit tool, Write tool on an existing file, sed -i, perl -i, patch, git apply, redirection or tee into a repo file, a script that writes a repo file with open(...,'w')/write_text. `create_file`: Write tool or redirection that creates a file the agent's change adds as new (new in its diff) and that it had not touched before.
+- `git_history`: git blame, git show, or git log with a path or with -p/--stat/--follow/--name-only/-S/-G/-L/--grep. A bare `git log --oneline -N`, git branch, git rev-parse is `other` (orientation). `review_changes`: git diff/status, diff.
+- `run_tests`: pytest, go test, cargo test, jest, vitest, npm test, etc. `run_code`: python/node/go build/cargo build/tsc/mypy/eslint, running the project's built binary, and other runs of code; writing a scratch file outside the repo (/tmp, or relative paths after `cd /tmp/...`) also counts here. Toolchain look-ups (go env, go list -m, pip show) are `other`. Reading a background command's output file (*.output, *.log) is `other`, not a read.
+- `edit`: Edit/MultiEdit tool, Write tool on an existing file, sed -i (on a repo file, or fed by `xargs`), perl -i, patch, git apply, redirection or tee into a repo file, a script that writes a repo file with open(...,'w')/write_text (also through a variable, `p='x.py'; open(p,'w')`), or running a scratch script written earlier in the session that writes the repo files it is given. `create_file`: Write tool or redirection that creates a file the agent's change adds as new (new in its diff) and that it had not touched before.
 - `subagent`: Task/Agent tool. `plan`: TodoWrite. `other`: anything else (cd, echo, pip install, mkdir, ...).
 Primary-type precedence when a call contains several: edit > create_file > run_tests > run_code > subagent > search_symbol > search_text > find_files > read_whole > read_part > read_test > read_doc > git_history > list_dir > review_changes > plan > other.
 
 `before_first_edit` = 1 if the call comes before the first edit under the study's published definition (Edit/Write tool, or a shell command matching sed -i, perl -i, patch -p, git apply, `> file.py`-style redirection to a code file, tee to a code file, open(...,'w')). Do not re-derive this; only flag it if clearly inconsistent with that definition.
 
-`targets` = files/paths the call reads, lists, searches in or writes. `result_tokens_est` = result characters / 4 (not to be checked).
+`targets` = files/paths the call reads, lists, searches in or writes (sed/awk programs and redirections are not targets). `result_tokens_est` = result characters / 4 (not to be checked).
 
 ## Rules: needed-files table (one row per file that the reference solution changes and that already existed, except the first file the agent edited)
 
 "Opened" = the first main-thread call whose input names the file (Read/Edit/Write path, or the path in a shell command, relative paths resolved against the current `cd`). `first_open_call` is that call. `found_label` = how the agent first came across the file before opening it: the first earlier call whose RESULT shows the file's path (or, for listings, its name in a listing of its folder or an ancestor folder for recursive listings), or whose result is the text of a file that imports the file's module. Label by the type of that call:
 `symbol_search`, `text_search`, `filename_search` (find/Glob), `directory_listing`, `test_or_error_output` (a test/code run, or an error), `import_from_read_file` (a read file's import statement names the module), `named_in_read_file` (a read file's text shows the path, not as an import), `git_output`, `subagent_report`.
-If a call contains several types, search beats find beats list beats run beats read.
+If a call contains several types, search beats find beats list beats run beats read; but a search counts as the source only if it could print file paths (recursive, -l, several files, a folder or glob); a grep inside one named file cannot.
 Before any call: `named_in_prompt` if the task prompt contains the path (or its last two path parts).
 If no earlier call showed the file: `same_folder_as_open_file` if a file in the same folder had been opened before, else `named_without_prior_sighting` (the agent wrote the path without any output having shown it).
 `never_opened`: the agent never named the file in round 0 (before its first "done").
+"Opened" follows the study's published definition and does NOT expand shell variables: a file named only through `$f` in a loop is not counted as opened by that call. Do not report that as an error (it is a known limitation, measured separately).

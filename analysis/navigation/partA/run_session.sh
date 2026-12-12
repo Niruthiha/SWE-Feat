@@ -11,7 +11,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)   # this folder, as a Git Bash path (/c/...)
 D="$1"; IN="$2"; SCHEMA="${3:-}"
 mkdir -p "$D"; cd "$D" || exit 1
-SYS="You are a careful reader of logs of software work sessions. Answer only from the text you are given."
+SYS="${SYS_OVERRIDE:-You are a careful reader of logs of software work sessions. Answer only from the text you are given.}"
 for attempt in 1 2 3; do
   if [ -n "$SCHEMA" ]; then
     claude -p --model claude-opus-5-5 --tools "" --safe-mode --setting-sources "" --strict-mcp-config \

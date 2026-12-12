@@ -56,7 +56,7 @@ GROUP = {'search_symbol': 'searching', 'search_text': 'searching', 'find_files':
 # ---------------------------------------------------------------- search pattern: symbol name or text?
 KW = r'(?:pub\s+)?(?:async\s+)?(?:export\s+(?:default\s+)?)?(?:def|class|function|func|fn|struct|interface|type|const|let|var|impl|enum|trait|mod|module|macro_rules!|static|record|protocol)'
 IDENT = r'[A-Za-z_$][\w$]*(?:(?:\.|::|->)[A-Za-z_$][\w$]*)*'
-SYM_ALT = re.compile(rf'^(?:{KW}\s+)?(?:\*\s*)?{IDENT}$|^{KW}$')
+SYM_ALT = re.compile(rf'^(?:{KW}\s+)?(?:\*\s*)?{IDENT}(?:\s+(?:struct|interface))?$|^{KW}$')
 
 
 def _clean_alt(a):
@@ -67,7 +67,7 @@ def _clean_alt(a):
     a = re.sub(r'^\^\s*|\$$', '', a)
     a = re.sub(r'^(\\s[*+]|\s)+', '', a)
     a = a.replace('\\s+', ' ').replace('\\s*', ' ').replace('[[:space:]]+', ' ').replace('[[:space:]]*', ' ')
-    a = re.sub(r'(\\\(|\(|\\\(\)|\.\*|\\w\*|\\w\+|:)\s*$', '', a)   # trailing "(" ".*" etc
+    a = re.sub(r'(\\\(|\(|\\\(\)|\.\*|\\w\*|\\w\+|:|\\?\{|\[)\s*$', '', a)   # trailing "(" ".*" "{" etc
     a = re.sub(r'^\.\*', '', a)
     a = a.replace('\\.', '.').replace('\\$', '$')
     a = re.sub(r'\s+', ' ', a).strip()
@@ -226,50 +226,136 @@ def read_types(paths, partial):
     return t
 
 
+SCRATCH_RE = re.compile(r'^(/tmp|/dev|/var|/root|~|/proc|\$TMPDIR|/usr|/go/pkg|/opt)(/|$)')
+WRITE_RE = re.compile(r"open\([^)]*['\"][wa]b?\+?['\"]|\.write_text\(|\.write_bytes\(|writeFileSync|fs\.writeFile|shutil\.(copy|move)")
+VAR_OPEN_W = re.compile(r"open\(\s*[A-Za-z_][\w\[\]'\".]*\s*,\s*['\"][wa]|\b[A-Za-z_]\w*\.write_text\(|Path\(\s*[A-Za-z_]\w*\s*\)\.write_text\(|writeFileSync\(\s*[A-Za-z_]")
+LIT_OPEN_W = re.compile(r"open\(\s*f?['\"]([^'\"]+)['\"]\s*,\s*['\"][wa]")
+REPO_LIT = re.compile(r"['\"]([\w.-]+(?:/[\w.-]+)*\.(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|md|rst|txt|json|toml|cfg|ya?ml|html|css|scss|pot|jinja|1))['\"]")
+TOOLCHAIN_QUERY = re.compile(r'^(go\s+(env|list|version|mod\s+(download|graph|why))|cargo\s+(metadata|tree|--version)|npm\s+(ls|view|config)|pip3?\s+(show|list|download|--version)|python3?\s+(--version|-V)|node\s+(--version|-v))\b')
+
+
 def outside_repo(p):
-    return bool(re.match(r'^(/tmp/|/dev/|/var/|/root/|~|/proc/|\$TMPDIR|/usr/)', p))
+    return bool(SCRATCH_RE.match(p or ''))
 
 
-def classify_bash(cmd, new_files, seen_files):
-    """Return (set of types, targets, patterns, notes) for one Bash command."""
+def clean_targets(ts):
+    """Keep only tokens that look like paths (drop sed/awk programs, redirections, unexpanded variables)."""
+    out = []
+    for t in ts:
+        t = (t or '').strip().strip('"\'')
+        if not t or ' ' in t or t.startswith(('s/', '/^', '^', '{', '-', '>', '<', '&', '|', '!')) or re.match(r'^\d*>', t) \
+                or '$' in t or t in ('/dev/null', 'X', '.', 'ls-files', '{}', ';', '\\;') or re.search(r'[{}\\;]', t) or re.match(r'^\d+(,\d+)?p?$', t) \
+                or re.match(r'^/.*/[pd]?$', t) and not re.search(r'\.\w+/?$', t) and t.count('/') <= 2:
+            continue
+        if re.match(r'^[\w.~/@*+,%=:-]+$', t):
+            out.append(t)
+    return out
+
+
+def expand_vars(cmd):
+    """Expand simple shell variables: for-loop lists (for f in a b c; do ... $f) and plain assignments (F=path)."""
+    env = {}
+    for m in re.finditer(r'\bfor\s+(\w+)\s+in\s+([^;\n]+?)\s*;?\s*(?:\n\s*)?do\b', cmd):
+        if '$(' in m.group(2) or '`' in m.group(2):
+            continue     # loop over a command's output: values unknown
+        words = [w for w in re.split(r'\s+', m.group(2).strip()) if w]
+        if words:
+            env[m.group(1)] = words
+    for m in re.finditer(r'(?:^|[;&|\s])([A-Za-z_]\w*)=([^\s;&|()$`]+)', cmd):
+        env.setdefault(m.group(1), [m.group(2).strip('"\'')])
+    if not env:
+        return cmd
+
+    def rep(m):
+        tok = m.group(0)
+        for v, words in env.items():
+            if re.search(r'\$\{?' + v + r'\}?(?!\w)', tok):
+                return ' '.join(re.sub(r'\$\{?' + v + r'\}?(?!\w)', w, tok) for w in words)
+        return tok
+    return re.sub(r'[^\s;&|()<>]*\$\{?\w+\}?[^\s;&|()<>]*', rep, cmd)
+
+
+def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
+    """Return (set of types, targets, patterns, symbol-strict flags) for one Bash command.
+    ctx (per run) remembers scratch scripts that write files or read files, and shell functions, so that later
+    `python /tmp/fill.py repo/file.py` counts as an edit and `bash /tmp/show.sh file 1 40` as a read."""
+    ctx = ctx if ctx is not None else {'writers': {}, 'readers': set()}
     types, targets, patterns, sym_strict = set(), [], [], []
     body_cmd, bodies = strip_heredocs(cmd)
-    # command substitutions $(...) and `...` are commands too: classify them and add their types
-    for sub in re.findall(r'\$\(([^()]*)\)', body_cmd) + re.findall(r'`([^`]*)`', body_cmd):
-        if sub.strip():
-            t2, tg2, p2, s2 = classify_bash(sub, new_files, seen_files)
-            types |= t2 - {'other'}; targets += tg2; patterns += p2; sym_strict += s2
+    body_all = '\n'.join(bodies)
+    body_cmd = expand_vars(body_cmd)
+    # shell functions defined in this command: name() { ... }
+    funcs = {}
+    for m in re.finditer(r'(\w+)\s*\(\)\s*\{([^}]*)\}', body_cmd):
+        b = m.group(2)
+        funcs[m.group(1)] = 'read' if re.search(r'\bsed\s+-n|\bcat\b|\bhead\b|\bawk\b', b) else \
+            ('write' if re.search(r'sed\s+-i|open\(', b) else 'run')
+    body_cmd = re.sub(r'(\w+)\s*\(\)\s*\{[^}]*\}', ' ', body_cmd)
+    # command substitutions $(...) and `...` are commands too
+    if depth < 2:
+        for sub in re.findall(r'\$\(([^()]*)\)', body_cmd) + re.findall(r'`([^`]*)`', body_cmd):
+            if sub.strip():
+                t2, tg2, p2, s2 = classify_bash(sub, new_files, seen_files, ctx, depth + 1)
+                types |= t2 - {'other', 'run_code'}; targets += tg2; patterns += p2; sym_strict += s2
     body_cmd = re.sub(r'\$\(([^()]*)\)', ' X ', body_cmd)
     segs = split_segments(body_cmd)
+    # give each segment that opens a heredoc its own body (bodies come in order)
+    seg_body, bi = {}, 0
+    for k0, (sg, _) in enumerate(segs):
+        if HEREDOC.search(sg) and bi < len(bodies):
+            seg_body[k0] = bodies[bi]; bi += 1
+    in_scratch = False      # after `cd /tmp/...` relative paths are scratch paths
     for k, (seg, piped) in enumerate(segs):
         argv = argv_of(seg)
         if not argv:
             continue
         c0 = os.path.basename(argv[0])
+        if argv[0] == 'cd':
+            d = argv[1] if len(argv) > 1 else ''
+            in_scratch = outside_repo(d) or (in_scratch and not d.startswith('/'))
+            continue
         nxt_filters = []
         j = k + 1
         while j < len(segs) and segs[j][1]:
             a2 = argv_of(segs[j][0]); nxt_filters.append(os.path.basename(a2[0]) if a2 else ''); j += 1
         partial_by_pipe = any(f in ('head', 'tail', 'sed', 'awk', 'grep', 'rg', 'cut', 'less', 'more') for f in nxt_filters)
         reds = redirect_targets(seg)
-        # writes through redirection (cat > f <<EOF, echo > f, tee f)
         wtargets = reds + (path_like(argv[1:]) if c0 == 'tee' else [])
-        for w in wtargets:
-            if outside_repo(w):
+        for w in clean_targets(wtargets):
+            if outside_repo(w) or (in_scratch and not w.startswith('/')):
                 types.add('run_code')           # scratch file outside the repo: part of running a scratch script
+                if WRITE_RE.search(body_all) or re.search(r'sed\s+-i', body_all):
+                    ctx['writers'][os.path.basename(w)] = [l.replace('/app/', '').replace('/testbed/', '') for l in REPO_LIT.findall(body_all)
+                                                           if not outside_repo(l) or l.startswith(('/app/', '/testbed/'))]
+                elif re.search(r'\bsed\s+-n|\bcat\b|\bhead\b', body_all):
+                    ctx['readers'].add(os.path.basename(w))
             elif re.search(r'\.\w+$', w):
                 types.add('create_file' if (w in new_files or os.path.basename(w) in new_files) and w not in seen_files else 'edit')
                 targets.append(w)
+        if c0 in funcs:
+            args = clean_targets(argv[1:])
+            if funcs[c0] == 'read' and args:
+                types |= read_types(args, True); targets += args
+            elif funcs[c0] == 'write' and args:
+                types.add('edit'); targets += args
+            else:
+                types.add('run_code')
+            continue
         if c0 == 'git' and len(argv) > 1:
             sub = argv[1]
             if sub == 'grep':
                 pat, tg, _ = grep_pattern_and_targets(argv[1:])
                 cls, st = classify_pattern(pat)
-                types.add('search_' + (cls or 'text')); patterns.append(pat or ''); sym_strict.append(st); targets += tg
+                types |= {'search_' + (cls or 'text'), '_multisearch'}; patterns.append(pat or ''); sym_strict.append(st); targets += tg
             elif sub == 'ls-files':
                 types.add('find_files' if path_like(argv[2:]) or '*' in seg or nxt_filters[:1] == ['grep'] else 'list_dir')
-            elif sub in ('log', 'show', 'blame', 'shortlog', 'reflog'):
-                types.add('git_history'); targets += path_like(argv[2:])
+                targets += clean_targets([a for a in argv[2:] if not a.startswith('-')])
+            elif sub in ('blame', 'show') or (sub == 'log' and (path_like(argv[2:]) or '--' in argv or any(
+                    a in ('-p', '--patch', '--stat', '--follow', '--name-only', '--name-status') or a.startswith(('-S', '-G', '-L', '--grep'))
+                    for a in argv[2:]))):
+                types.add('git_history'); targets += path_like(argv[2:])   # reading the history of code
+            elif sub in ('log', 'shortlog', 'reflog', 'branch', 'rev-parse'):
+                types.add('other')    # orientation: which branch / last commit (e.g. git log --oneline -3)
             elif sub in ('diff', 'status'):
                 types.add('review_changes')
             elif sub in ('apply', 'am'):
@@ -280,20 +366,22 @@ def classify_bash(cmd, new_files, seen_files):
                 types.add('other')
             continue
         if c0 in ('grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'zgrep'):
-            if piped and not any(x in seg for x in (' -r', ' -R', '--recursive')) and c0 != 'rg' and not path_like(argv[1:])[1:]:
-                pat, tg, _ = grep_pattern_and_targets(argv)
-                if tg:   # grep with its own file targets after a pipe (e.g. via xargs) is still a search
-                    pass
-                else:
-                    continue    # a filter on the previous command's output, not a search of the code
             pat, tg, _ = grep_pattern_and_targets(argv)
+            if piped and not tg and not any(x in seg for x in (' -r', ' -R', '--recursive')) and c0 not in ('rg', 'ag', 'ack'):
+                continue    # a filter on the previous command's output, not a search of the code
+            tg = clean_targets(tg)
             if pat == '' or pat in ('.', '^'):
                 types.add('find_files'); targets += tg; continue   # grep -rl "" lists every file
+            opts = ''.join(a[1:] for a in argv[1:] if a.startswith('-') and not a.startswith('--'))
+            multi = c0 in ('rg', 'ag', 'ack') or bool(re.search(r'[rRlLH]', opts)) or '--recursive' in seg or len(tg) != 1 \
+                or '*' in (tg[0] if tg else '') or not re.search(r'\.\w+$', tg[0] if tg else '')
             cls, st = classify_pattern(pat)
             types.add('search_' + (cls or 'text')); patterns.append(pat or ''); sym_strict.append(st); targets += tg
+            if multi:
+                types.add('_multisearch')
             continue
-        if c0 in ('find', 'fd', 'fdfind'):
-            if c0 != 'find' or any(x in argv for x in ('-name', '-iname', '-path', '-ipath', '-regex', '-iregex', '-wholename')):
+        if argv[0] in ('find', 'fd', 'fdfind'):
+            if argv[0] != 'find' or any(x in argv for x in ('-name', '-iname', '-path', '-ipath', '-regex', '-iregex', '-wholename')):
                 types.add('find_files')
             else:
                 types.add('list_dir')
@@ -302,11 +390,11 @@ def classify_bash(cmd, new_files, seen_files):
                 if ex and os.path.basename(ex[0]) in ('grep', 'egrep', 'rg'):
                     pat, tg, _ = grep_pattern_and_targets(ex)
                     cls, st = classify_pattern(pat)
-                    types.add('search_' + (cls or 'text')); patterns.append(pat or ''); sym_strict.append(st)
-            targets += [a for a in argv[1:2] if not a.startswith('-')]
+                    types |= {'search_' + (cls or 'text'), '_multisearch'}; patterns.append(pat or ''); sym_strict.append(st)
+            targets += clean_targets([a for a in argv[1:2] if not a.startswith('-')])
             continue
         if c0 in ('ls', 'tree', 'du', 'exa', 'eza', 'dir'):
-            types.add('list_dir'); targets += [a for a in argv[1:] if not a.startswith('-')]
+            types.add('list_dir'); targets += clean_targets([a for a in argv[1:] if not a.startswith('-')])
             continue
         if c0 in ('cat', 'bat', 'less', 'more', 'nl', 'head', 'tail', 'view', 'batcat'):
             if piped:
@@ -316,81 +404,135 @@ def classify_bash(cmd, new_files, seen_files):
             ps = [a for a in argv[1:] if not a.startswith('-') and not re.match(r'^\d+$', a)]
             if c0 in ('head', 'tail'):
                 ps = [a for i2, a in enumerate(argv[1:], 1) if not a.startswith('-') and not (argv[i2 - 1] in ('-n', '-c'))]
+            ps = clean_targets(ps)
             if not ps:
                 continue
+            if all(re.search(r'\.(output|log|out)$|/tasks/', p) for p in ps):
+                types.add('other'); continue     # reading a background command's output file, not code
             ps = [p for p in ps if not outside_repo(p)] or ps
             part = c0 in ('head', 'tail') or partial_by_pipe
             types |= read_types(ps, part); targets += ps
             continue
         if c0 == 'sed':
-            if any(a.startswith('-i') or a.startswith('--in-place') for a in argv[1:]):
-                types.add('edit'); targets += path_like(argv[2:])
-            elif '-n' in argv or any(re.match(r"^-\w*n", a) for a in argv[1:]):
-                ps = path_like([a for a in argv[1:] if not re.match(r"^[\d,$]+p?$", a) and not a.startswith('-') and not re.match(r'^/?[^/]*/[pd]?$|^\d', a)])
-                ps = [p for p in ps if not re.match(r"^['\"]?\d", p)]
-                if piped and not ps:
+            rest, scripts, files, i = argv[1:], [], [], 0
+            inplace = any(a.startswith('-i') or a.startswith('--in-place') for a in rest)
+            quiet = any(re.match(r'^-\w*n', a) for a in rest if not a.startswith('--'))
+            while i < len(rest):
+                a = rest[i]
+                if a in ('-e', '--expression'):
+                    scripts.append(rest[i + 1] if i + 1 < len(rest) else ''); i += 2; continue
+                if a.startswith('-'):
+                    i += 1; continue
+                if not scripts:
+                    scripts.append(a)
+                else:
+                    files.append(a)
+                i += 1
+            files = clean_targets(files)
+            if inplace:
+                if not files and piped:
+                    types.add('edit'); continue      # ... | xargs sed -i: edits the files the pipe supplies
+                if files and all(outside_repo(f) or (in_scratch and not f.startswith('/')) for f in files):
+                    types.add('run_code')
+                elif files:
+                    types.add('edit'); targets += files
+                continue
+            if quiet:
+                if piped and not files:
                     continue
-                types |= read_types(ps, True); targets += ps
+                if files and all(re.search(r'\.(output|log|out)$|/tasks/', p) for p in files):
+                    types.add('other'); continue
+                types |= read_types(files, True); targets += files
             elif not piped:
                 types.add('other')
             continue
         if c0 in ('awk', 'gawk'):
             if piped:
                 continue
-            ps = path_like(argv[2:])
-            if ps:
-                types |= read_types(ps, True); targets += ps
+            rest, prog, files, i = argv[1:], None, [], 0
+            while i < len(rest):
+                a = rest[i]
+                if a in ('-v', '-F', '-f'):
+                    i += 2; continue
+                if a.startswith('-'):
+                    i += 1; continue
+                if prog is None:
+                    prog = a
+                else:
+                    files.append(a)
+                i += 1
+            files = clean_targets(files)
+            if files:
+                types |= read_types(files, True); targets += files
             else:
                 types.add('other')
             continue
         if c0 in ('perl',) and any(re.match(r'^-\w*i', a) for a in argv[1:]):
-            types.add('edit'); targets += path_like(argv[2:]); continue
+            types.add('edit'); targets += clean_targets(path_like(argv[2:])); continue
         if c0 == 'patch':
             types.add('edit'); continue
+        if TOOLCHAIN_QUERY.match(' '.join([c0] + argv[1:3])):
+            types.add('other'); continue        # go env, go list -m, pip show ...: looking up a setting, not running code
         if TEST_BASH.search(seg):
-            types.add('run_tests'); continue
+            types.add('run_tests')
+            continue
+        # a scratch script written earlier in the run that writes or reads the files it is given
+        script = next((os.path.basename(a) for a in argv[:2] if os.path.basename(a) in set(ctx['writers']) | ctx['readers']), None)
+        if script:
+            args = [a for a in clean_targets(argv[1:]) if os.path.basename(a) != script and not outside_repo(a) and re.search(r'\.\w+$', a)]
+            if script in ctx['writers'] and (args or ctx['writers'][script]):
+                types.add('edit'); targets += args or ctx['writers'][script]; continue
+            if script in ctx['readers'] and args:
+                types |= read_types(args, True); targets += args; continue
         if c0 in ('python', 'python3', 'python2', 'node', 'deno', 'bun', 'ruby', 'php', 'go', 'cargo', 'tsc', 'npx', 'npm',
-                  'pnpm', 'yarn', 'mypy', 'ruff', 'flake8', 'pylint', 'eslint', 'gofmt', 'make', 'bash', 'sh', 'uv', 'pip', 'pip3',
-                  'rustc', 'javac', 'java', 'mvn', 'gradle', 'jq', 'prettier', 'black', 'isort', 'composer', 'vendor/bin/phpunit') or PROBE_BASH.search(seg):
+                  'pnpm', 'yarn', 'mypy', 'ruff', 'flake8', 'pylint', 'pyflakes', 'eslint', 'gofmt', 'make', 'bash', 'sh', 'uv', 'pip', 'pip3',
+                  'rustc', 'javac', 'java', 'mvn', 'gradle', 'jq', 'prettier', 'black', 'isort', 'composer', 'vendor/bin/phpunit') \
+                or PROBE_BASH.search(seg) or ('/' in argv[0] and not outside_repo(argv[0])) or argv[0].startswith('./'):
             if c0 in ('pip', 'pip3', 'npm', 'pnpm', 'yarn', 'uv') and len(argv) > 1 and argv[1] in ('install', 'add', 'i', 'ci', 'sync', 'show', 'list', 'view'):
                 types.add('other'); continue
-            body = '\n'.join(bodies)
-            if re.search(r"open\([^)]*['\"][wa]['\"]|\.write_text\(|writeFileSync|fs\.writeFile", seg + body) and not \
-                    all(outside_repo(m) for m in re.findall(r"open\(\s*['\"]([^'\"]+)", seg + body)):
-                types.add('edit')
-            else:
-                types.add('run_code')
+            code = seg + '\n' + seg_body.get(k, '')
+            if WRITE_RE.search(code):
+                lit_w = LIT_OPEN_W.findall(code)
+                repo_lits = [l for l in REPO_LIT.findall(code) if not outside_repo(l)]
+                if [l for l in lit_w if not outside_repo(l)] or (VAR_OPEN_W.search(code) and repo_lits):
+                    types.add('edit')
+                    targets += [l for l in dict.fromkeys(repo_lits + [l for l in lit_w if not outside_repo(l)])]
+                    continue
+            types.add('run_code')
             continue
         if c0 == 'wc' and not piped and any('*' in a or a.endswith('/') for a in argv[1:]):
-            types.add('list_dir'); targets += [a for a in argv[1:] if not a.startswith('-')]   # wc over a glob lists files
+            types.add('list_dir'); targets += clean_targets([a for a in argv[1:] if not a.startswith('-')])   # wc over a glob lists files
             continue
-        if c0 in ('wc', 'file', 'stat', 'readlink', 'realpath', 'which', 'type', 'echo', 'printf', 'pwd', 'cd', 'true', 'false',
+        if c0 in ('wc', 'file', 'stat', 'readlink', 'realpath', 'which', 'type', 'echo', 'printf', 'pwd', 'true', 'false',
                   'mkdir', 'touch', 'cp', 'mv', 'rm', 'chmod', 'export', 'source', '.', 'set', 'sort', 'uniq', 'basename',
                   'dirname', 'diff', 'cmp', 'sleep', 'kill', 'ps', 'env', 'date', 'id', 'whoami', 'uname', 'test', '[', 'xxd', 'od',
                   'md5sum', 'sha256sum', 'tr', 'cut', 'column', 'jobs', 'wait', 'exit', 'trap', 'unset', 'local', 'return', 'declare', 'shopt'):
-            if c0 in ('cp', 'mv') and not piped and len(argv) > 2 and not outside_repo(argv[-1]) and re.search(r'\.\w+$', argv[-1]):
+            if c0 in ('cp', 'mv') and not piped and len(argv) > 2 and not outside_repo(argv[-1]) and not in_scratch and re.search(r'\.\w+$', argv[-1]):
                 types.add('edit')
             elif c0 == 'diff' and not piped:
                 types.add('review_changes')
-            elif not piped:
-                types.add('other')
+            elif not piped and c0 not in ('pwd', 'true', 'false', 'export', 'set', 'source', '.', 'unset', 'local',
+                                          'declare', 'shopt', 'echo', 'printf', 'sleep', 'exit', 'return', 'trap', 'wait', 'jobs'):
+                types.add('other')    # shell housekeeping (cd, echo, export ...) is not an activity
             continue
         if not piped:
             types.add('other')
-    if not types:
+    if not types - {'_multisearch'}:
         types.add('other')
     return types, targets, patterns, sym_strict
 
 
-def classify_call(name, inp, new_files, seen_files):
+def classify_call(name, inp, new_files, seen_files, ctx=None):
     """Types, targets, patterns for one tool call."""
-    targets, patterns, ss = [], [], []
+    ctx = ctx if ctx is not None else {'writers': {}, 'readers': set()}
     if name == 'Read':
         p = inp.get('file_path', '')
+        if re.search(r'\.(output|log|out)$|/tasks/', p):
+            return {'other'}, [p], [], []
         return read_types([p], bool(inp.get('offset') or inp.get('limit'))), [p], [], []
     if name == 'Grep':
         cls, st = classify_pattern(inp.get('pattern'))
-        return {'search_' + (cls or 'text')}, [inp.get('path', '')] if inp.get('path') else [], [inp.get('pattern', '')], [st]
+        return {'search_' + (cls or 'text'), '_multisearch'}, [inp.get('path', '')] if inp.get('path') else [], [inp.get('pattern', '')], [st]
     if name == 'Glob':
         return {'find_files'}, [inp.get('path', '')] if inp.get('path') else [], [inp.get('pattern', '')], []
     if name == 'LS':
@@ -400,6 +542,12 @@ def classify_call(name, inp, new_files, seen_files):
     if name == 'Write':
         p = inp.get('file_path', '')
         if outside_repo(p):
+            c = inp.get('content', '') or ''
+            if WRITE_RE.search(c) or re.search(r'sed\s+-i', c):
+                ctx['writers'][os.path.basename(p)] = [l.replace('/app/', '').replace('/testbed/', '') for l in REPO_LIT.findall(c)
+                                                       if not outside_repo(l) or l.startswith(('/app/', '/testbed/'))]
+            elif re.search(r'\bsed\s+-n|\bcat\b|\bhead\b', c):
+                ctx['readers'].add(os.path.basename(p))
             return {'run_code'}, [p], [], []
         new = (p in new_files or any(p.endswith('/' + n) for n in new_files)) and p not in seen_files
         return {'create_file' if new else 'edit'}, [p], [], []
@@ -408,7 +556,7 @@ def classify_call(name, inp, new_files, seen_files):
     if name in ('TodoWrite', 'TaskCreate', 'TaskUpdate'):
         return {'plan'}, [], [], []
     if name == 'Bash':
-        return classify_bash(inp.get('command', '') or '', new_files, seen_files)
+        return classify_bash(inp.get('command', '') or '', new_files, seen_files, ctx)
     return {'other'}, [], [], []
 
 
@@ -608,8 +756,12 @@ def main():
 
         # classify every call
         seen_files = set()
+        ctx = {'writers': {}, 'readers': set()}
         for c in calls:
-            types, targets, pats, ss = classify_call(c['name'], c['inp'], new_files, seen_files)
+            types, targets, pats, ss = classify_call(c['name'], c['inp'], new_files, seen_files, ctx)
+            c['multisearch'] = '_multisearch' in types
+            types = types - {'_multisearch'}
+            targets = clean_targets(targets) if c['name'] == 'Bash' else targets
             if c['name'] == 'Bash' and not types - {'other'} and 'edit' in categorize('Bash', c['inp'])[0]:
                 types = {'edit'}
             c['types'], c['targets'], c['patterns'], c['sym_strict'] = types, targets, pats, ss
@@ -689,9 +841,9 @@ def main():
                     if not (hit_path or hit_imp):
                         continue
                     ev_seq, ev_type = c['mseq'], c['ptype']
-                    if 'search_symbol' in ty and hit_path:
+                    if 'search_symbol' in ty and hit_path and c['multisearch']:
                         label = 'symbol_search'
-                    elif 'search_text' in ty and hit_path:
+                    elif 'search_text' in ty and hit_path and c['multisearch']:
                         label = 'text_search'
                     elif 'find_files' in ty and hit_path:
                         label = 'filename_search'
@@ -722,6 +874,10 @@ def main():
                     label = 'same_folder_as_open_file'
                 else:
                     label = 'named_without_prior_sighting'
+            # first call naming the file under this script's own parser (expands $f loops, F=path, shell functions,
+            # scratch-script arguments): a check on the published touch, which does not expand variables
+            alt = next((c['mseq'] for c in main if any(match_gold(t.replace('/app/', '').replace('/testbed/', ''), [g])
+                                                       for t in c['targets'] if t)), None)
             sighted_label = ''
             if t is None and label != 'named_in_prompt':
                 sighted_label, label = (label if label != 'never_opened' else ''), 'never_opened'
@@ -729,6 +885,7 @@ def main():
                                 never_opened_but_shown_by=sighted_label,
                                 found_event_seq=ev_seq, found_event_type=ev_type,
                                 first_open_seq='' if t is None else t + 1,
+                                first_named_expanded_seq='' if alt is None else alt,
                                 calls_to_open='' if t is None else t + 1,
                                 result_tokens_to_open='' if t is None else round(sum(len(c['out']) for c in main[:t]) / CHARS_PER_TOKEN),
                                 calls_sighting_to_open='' if (t is None or not ev_seq) else t + 1 - ev_seq,
@@ -823,8 +980,8 @@ def main():
                    pre_calls_with_any_search=sum(1 for c in pre if c['types'] & {'search_symbol', 'search_text', 'find_files'}),
                    n_search_pre=tpre['search_symbol'] + tpre['search_text'] + tpre['find_files'],
                    n_read_pre=tpre['read_whole'] + tpre['read_part'] + tpre['read_doc'] + tpre['read_test'],
-                   share_symbol_of_search=round(tcount['search_symbol'] / (tcount['search_symbol'] + tcount['search_text']), 3) if tcount['search_symbol'] + tcount['search_text'] else '',
-                   share_part_of_code_reads=round(tcount['read_part'] / (tcount['read_part'] + tcount['read_whole']), 3) if tcount['read_part'] + tcount['read_whole'] else '',
+                   share_symbol_of_search=round(fall['search_symbol'] / (fall['search_symbol'] + fall['search_text']), 3) if fall['search_symbol'] + fall['search_text'] else '',
+                   share_part_of_code_reads=round(fall['read_part'] / (fall['read_part'] + fall['read_whole']), 3) if fall['read_part'] + fall['read_whole'] else '',
                    files_read_pre=len(dist_pre),
                    precision_gold=round(prec_gold, 3) if prec_gold is not None else '',
                    precision_own=round(prec_own, 3) if prec_own is not None else '',
