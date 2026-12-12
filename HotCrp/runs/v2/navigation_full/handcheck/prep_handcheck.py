@@ -31,10 +31,10 @@ for k in pick:
     for r in ev:
         fl = ','.join(c[2:] for c in r if c.startswith('f_') and r[c] == '1')
         lines.append(f"#{r['order']} | {r['agent']} | {r['after_first_done']} | {r['type']} | {fl} | {r['before_first_edit']} | {r['targets'][:200]} | {r['pattern'][:120]}")
-    lines += ['', '## Needed-files table', 'file | first_edited | first_open_call | found_label | call that first showed it | found_label_last | call that last showed it']
+    lines += ['', '## Needed-files table', 'file | first_edited | first_open_call | first_read_call | found_label | call that first showed it | found_label_last | call that last showed it']
     for r in [x for x in N if x['step'] == k]:
         c = lambda s: '#' + m2o.get(s, '?') if s else '-'
-        lines.append(f"{r['file']} | {r['is_first_edited']} | {c(r['first_open_seq'])} | {r['found_label']} | {c(r['found_event_seq'])} | {r['found_label_last']} | {c(r['last_sighting_seq'])}")
+        lines.append(f"{r['file']} | {r['is_first_edited']} | {c(r['first_open_seq'])} | {c(r.get('first_read_seq', ''))} | {r['found_label']} | {c(r['found_event_seq'])} | {r['found_label_last']} | {c(r['last_sighting_seq'])}")
     if not [x for x in N if x['step'] == k]:
         lines.append('(no needed files in this step)')
     body = rules + '\n\n' + '\n'.join(lines) + '\n\n## Session\n' + open(rp, encoding='utf-8').read()

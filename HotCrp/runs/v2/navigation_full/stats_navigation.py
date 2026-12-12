@@ -88,7 +88,8 @@ for ph in ['extension', 'build']:
             'pre_calls_with_any_read', 'files_read_pre', 'files_read_all', 'share_symbol_of_search', 'share_part_of_code_reads',
             'precision_own', 'needed_n', 'coverage_pre_edit', 'calls_to_first_needed_file', 'tokens_to_first_needed_file', 'rereads',
             'reread_share', 'doc_reads_pre', 'test_reads_pre', 'pre_calls_with_run_code', 'sym_searches', 'sym_search_then_open',
-            'def_chains', 'compactions', 'rereads_after_compaction', 'reread_files_after_compaction', 'thinking_tokens_reported']
+            'def_chains', 'compactions', 'rereads_after_compaction', 'reread_files_after_compaction', 'thinking_tokens_reported',
+            'doc_read_attempts', 'self_log_reads']
     desc = []
     for mm in meas:
         r = {'measure': mm}
@@ -99,7 +100,7 @@ for ph in ['extension', 'build']:
     DS = pd.DataFrame(desc)
     DS.to_csv(os.path.join(O, f'{ph}_step_measures_by_design.csv'), index=False)
     say('\n== 2. per-step measures, median [quartiles]\n', DS[['measure'] + des].to_string(index=False))
-    for mm in ['doc_reads_pre', 'test_reads_pre', 'def_chains', 'pre_calls_with_git_history', 'n_subagent', 'compactions']:
+    for mm in ['doc_reads_pre', 'doc_read_attempts', 'self_log_reads', 'test_reads_pre', 'def_chains', 'pre_calls_with_git_history', 'n_subagent', 'compactions']:
         say(f'steps with >=1 {mm}:', {d: f"{int((s[s.design == d][mm] > 0).sum())}/{(s.design == d).sum()}" for d in des})
     say('first edit creates a new file (steps):', {d: f"{int(s[s.design == d].first_edited_is_new.sum())}/{(s.design == d).sum()}" for d in des})
     # ---------------------------------------------------------- 3. tokens
@@ -123,6 +124,8 @@ for ph in ['extension', 'build']:
         L.to_csv(os.path.join(O, f'{ph}_{col}_by_design.csv'))
         say(f'\n{col} (counts)\n', L.to_string())
     say('never opened but shown by:', nn.never_opened_but_shown_by.value_counts().to_dict())
+    say('READ (not just named) before the first edit:', nn.groupby('design').read_before_first_edit.agg(['sum', 'size']).to_dict('index'))
+    say('calls between first naming and first read (median):', (nn.first_read_seq - nn.first_open_seq).groupby(nn.design).median().to_dict())
     say('opened after a compaction:', nn.opened_after_compaction.value_counts().to_dict())
     say('location of needed files (mean): \n', nn.groupby('design')[['same_dir', 'dir_dist', 'imp_hops', 'no_import_path', 'sym_cue', 'sym_cue_strict', 'file_lines', 'lines_changed']].mean().round(2).to_string())
     say('no import path within 6 hops:', nn.groupby('design').no_import_path.sum().to_dict(), ' import info missing:', int(nn.no_import_path.isna().sum()))

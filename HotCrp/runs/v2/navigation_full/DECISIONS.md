@@ -34,3 +34,38 @@ Every choice made while building this folder, with the reason. The user delegate
 22. **Tokens** as in the benchmark study: tool results and inputs = characters / 4; thinking = reported by the `result` event.
 23. **Location models.** Per needed file (not the seed): outcomes missed; found by search / by listing or as a neighbour / through an import, for the first and for the last label (among opened files). Predictors: folder steps, import hops (0 when no path) plus a no-path indicator, `sym_cue`, log10 file lines. Step random intercept (the steps are the clusters; one run per design, so there is no separate run level); design as a fixed factor when designs are pooled. Variational-Bayes mixed logit and GEE by step side by side, as in the benchmark study; a result is read as supported only where both agree in direction and GEE p < .05. Fitted for each phase pooled and per design (designs with ≥ 20 needed files); fewer than 5 events: not fitted. **In the extension phase every needed file has an import path within 6 hops of the seed**, so the no-path category is empty there; in the build phase 0 of 1,106 files lack a path. The no-path predictor therefore drops out everywhere.
 24. **Effort.** Spearman correlations of cost and tool calls with navigation measures, within phase; OLS of log10 cost on design plus navigation measures (HC3). One run per design: a design difference describes one run, not the design.
+25. **Hand-check fixes kept the benchmark conventions.** Round 1 (`handcheck/round1_findings.csv`) found real classification errors. These were fixed in `navlib.py` and `build_navigation.py`: the shell folder is carried across calls; shell functions (also from sourced scripts) are typed by their bodies; extension-less server logs and pid files count as `other`; loop syntax and comments are housekeeping; folder headings are respected in multi-folder `ls` output; Read-tool line prefixes are stripped before import parsing. Points the checkers raised that are conventions of the benchmark were kept for comparability and are documented in `handcheck/ERRORS.md`: one primary type per call, curl checks as `run_code`, scratch files not in `targets`, and "opened" meaning named. **Review:** the precedence convention makes `type` undercount reads; use the `f_` flags.
+26. **Two new columns for things the benchmark rules did not foresee.**
+    - `self_log_read`: the agent read its own session transcript or memory folder under `/agent-home/.claude/`. This happened in 38 steps. It counts as `other`, not as a code or doc read.
+    - `doc_read_attempt`: a doc read whose target is a glob or a missing file. The most common case is `cat *.md` when the repository has no .md file. It counts as `other`.
+
+    The second change lowers "doc reads before the first edit" in the extension phase from 3/4/3/1 steps to 1/1/0/0 steps per design.
+27. **First read vs first named.** `first_read_seq` was added: the first call where the file is the argument of a read command. Round 2 found that the first version counted any read call that named the file, and this was fixed. In every design the median gap between first named and first read is 0 calls, so the benchmark's "opened" measure gives the same picture here.
+28. **No third hand-check round.** Round 2 found 1 real event-row error in 216 rows and 5 needed-file-row errors in 22 rows (3 of them the same `first_read_seq` bug). All were fixed, and the fixes were checked by rereading the flagged rows. A third round ($3.70) would have measured the error rate after these fixes, but it was not run, so that rate is unmeasured. **Review.**
+29. **Kappa: no code was dropped.**
+    - Method: Cohen's kappa on 16 steps (8 extension, 8 build), each compared with the first coder, for two re-coders: one given the identical prompt and one given a reworded prompt with the codes in shuffled order.
+    - Result: every kappa that could be computed was ≥ 0.71. Agreement was 479/480 judgements with the identical-prompt coder and 476/480 with the reworded-prompt coder.
+    - Limitation: all coders are the same model reading the same rendering. Agreement is therefore likely an upper bound. The identical-prompt coder quoted word-for-word the same evidence in about half of the shared positives, so the reworded-prompt coder is the more meaningful check.
+    - Near-universal codes: 7 codes were present in at least 90% of coded steps in both phases. They were kept as descriptions of the common pattern, but they are not used to compare designs. The list is in codebook.md.
+30. **Build-phase Part A coding was done.** 40 build steps (10 per design, 11 failing steps over-sampled) were coded with the same codebook. The total sub-session spend stayed far below the cap (decision 31).
+31. **Sub-session spend: about $64.2 in total** (`partA/session_costs.csv`). All 172 sessions used claude-opus-5-5. No usage limit was hit.
+
+    | Item | Sessions | Cost |
+    |---|---|---|
+    | Notes | 20 | $6.82 |
+    | Failed or repeated note attempts (runner bug, decision 14) | – | $1.30 |
+    | Codebook draft | 1 | $0.77 |
+    | First coder | 80 | $34.60 |
+    | Identical-prompt re-coder | 16 | $6.58 |
+    | Reworded-prompt re-coder | 16 | $6.68 |
+    | Hand-check round 1 | 10 | $3.72 |
+    | Hand-check round 2 | 10 | $3.67 |
+    | Isolation tests | – | ≈$0.04 |
+
+    Costs are taken from each session's `total_cost_usd`.
+32. **Compaction-summary code checked against the data.** `outdated_compaction_summary` means the summary the agent continued from described finished work as still to do. Coders marked it only in steps that had a compaction: 25 of the 32 compacted coded steps, in both phases. I checked three instances against the transcripts and all three were confirmed:
+    - default__74: "No file edits have been made yet." The step's call #11 had written server.py.
+    - modular_reuse_plain__108: the summary listed creating features/following.py as pending, but call #16 had created it.
+    - parnas_plain__108: "No files were modified yet." Call #14 had already edited app/reviews.py.
+33. **Mixed-model intervals.** The variational-Bayes mixed logit gives much narrower intervals than the GEE (clustered by step) fitted to the same data, as is typical of mean-field VB. The text cites the GEE p-values as the conservative reading, and it treats per-design models (10 steps, a handful of events) as descriptive only.
+34. **SUMMARY.md written from these tables (creation blocked by the tool environment; full text delivered in the final report instead).** It is plain language and compares with `analysis/navigation/stats/stats_out.txt` and with `HotCrp/runs/v2/navigation_qual/`. `navigation_qual` was read only after all Part A sessions had finished.

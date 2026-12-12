@@ -98,7 +98,7 @@ def _clean_alt(a):
     a = re.sub(r'^\^\s*|\$$', '', a)
     a = re.sub(r'^(\\s[*+]|\s)+', '', a)
     a = a.replace('\\s+', ' ').replace('\\s*', ' ').replace('[[:space:]]+', ' ').replace('[[:space:]]*', ' ')
-    a = re.sub(r'(\\\(|\(|\\\(\)|\.\*|\\w\*|\\w\+|:|\\?\{|\[)\s*$', '', a)   # trailing "(" ".*" "{" etc
+    a = re.sub(r'(\\\(|\(|\\\(\)|\.\*|\\w\*|\\w\+|:|\\?\{|\\?\[)\s*$', '', a)   # trailing "(" ".*" "{" etc
     a = re.sub(r'^\.\*', '', a)
     a = a.replace('\\.', '.').replace('\\$', '$')
     a = re.sub(r'\s+', ' ', a).strip()
@@ -265,6 +265,60 @@ REPO_LIT = re.compile(r"['\"](/?[\w.-]+(?:/[\w.-]+)*\.(?:py|go|ts|tsx|js|jsx|mjs
 TOOLCHAIN_QUERY = re.compile(r'^(go\s+(env|list|version|mod\s+(download|graph|why))|cargo\s+(metadata|tree|--version)|npm\s+(ls|view|config)|pip3?\s+(show|list|download|--version)|python3?\s+(--version|-V)|node\s+(--version|-v))\b')
 
 
+LOG_RE = re.compile(r'\.(output|log|out|err)$|/tasks/|(^|/)(log|out|output|err|nohup\.out|pid|server\.pid)$|\.pid$')   # HotCRP: server logs and pid files
+
+
+def is_logfile(p, ctx=None):
+    """A background command's or server's output file, or a pid file (round-1 hand-check fix: also extension-less names
+    such as /tmp/t/log, and any file that an earlier background command in the step redirected its output to)."""
+    return bool(LOG_RE.search(p or '')) or (ctx is not None and os.path.basename(p or '') in ctx.get('bg_out', set()) and outside_repo(p or '/tmp/x'))
+
+
+def parse_funcs(text):
+    """Shell functions defined in text: {name: kind}, kind read / write / run / other. Brace-matched bodies."""
+    out = {}
+    for m in re.finditer(r'(?:^|[;\s&|{(])(?:function\s+)?([A-Za-z_]\w*)\s*\(\)\s*\{', text):
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {'{': 1, '}': -1}.get(text[i], 0); i += 1
+        b = text[m.end():i - 1]
+        out[m.group(1)] = b
+    return out
+
+
+def func_kinds(bodies):
+    """Kind of each function (read / write / run / other); a function that calls a 'run' function is 'run'."""
+    def kind(b):
+        return 'read' if re.search(r'\bsed\s+-n|\bcat\b|\bhead\b|\bawk\b', b) and not re.search(r'\bcurl\b|python', b) else \
+            ('write' if re.search(r'sed\s+-i|open\(', b) else ('run' if re.search(r'\bcurl\b|python|\bnode\b|sqlite3|start\.sh', b) else 'other'))
+    k = {n: kind(b) for n, b in bodies.items()}
+    for _ in range(3):
+        for n, b in bodies.items():
+            if k[n] == 'other' and any(k.get(m) == 'run' for m in re.findall(r'[A-Za-z_]\w*', b) if m != n):
+                k[n] = 'run'
+    return k
+
+
+def strip_funcs(text):
+    out, pos = [], 0
+    for m in re.finditer(r'(?:^|(?<=[;\s&|{(]))(?:function\s+)?([A-Za-z_]\w*)\s*\(\)\s*\{', text):
+        if m.start() < pos:
+            continue
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {'{': 1, '}': -1}.get(text[i], 0); i += 1
+        out.append(text[pos:m.start()]); out.append(' '); pos = i
+    out.append(text[pos:])
+    return ''.join(out)
+
+
+def resolve_dir(cur, d):
+    d = (d or '').strip('"\'')
+    if not d or d == '~':
+        return cur
+    return d if d.startswith('/') else os.path.normpath(os.path.join(cur, d))
+
+
 def outside_repo(p):
     return bool(SCRATCH_RE.match(p or ''))
 
@@ -306,7 +360,7 @@ def expand_vars(cmd):
     return re.sub(r'[^\s;&|()<>]*\$\{?\w+\}?[^\s;&|()<>]*', rep, cmd)
 
 
-def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
+def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0, cwd='/work'):
     """Return (set of types, targets, patterns, symbol-strict flags) for one Bash command.
     ctx (per run) remembers scratch scripts that write files or read files, and shell functions, so that later
     `python /tmp/fill.py repo/file.py` counts as an edit and `bash /tmp/show.sh file 1 40` as a read."""
@@ -314,19 +368,22 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
     types, targets, patterns, sym_strict = set(), [], [], []
     body_cmd, bodies = strip_heredocs(cmd)
     body_all = '\n'.join(bodies)
-    body_cmd = expand_vars(body_cmd)
-    # shell functions defined in this command: name() { ... }
-    funcs = {}
-    for m in re.finditer(r'(\w+)\s*\(\)\s*\{([^}]*)\}', body_cmd):
-        b = m.group(2)
-        funcs[m.group(1)] = 'read' if re.search(r'\bsed\s+-n|\bcat\b|\bhead\b|\bawk\b', b) else \
-            ('write' if re.search(r'sed\s+-i|open\(', b) else 'run')
-    body_cmd = re.sub(r'(\w+)\s*\(\)\s*\{[^}]*\}', ' ', body_cmd)
+    body_cmd = re.sub(r'(?m)^\s*#.*$', '', body_cmd)     # full-line shell comments (round-2 fix)
+    # shell functions defined in this command (or in a script written earlier in the step and sourced): name() { ... }
+    # HotCRP round-1 fix: brace-matched bodies; functions remembered for the rest of the step (ctx['funcs'])
+    ctx.setdefault('func_bodies', {}).update(parse_funcs(body_cmd))
+    for b0 in bodies:
+        ctx['func_bodies'].update(parse_funcs(b0))
+    funcs = ctx['funcs'] = func_kinds(ctx['func_bodies'])
+    body_cmd = strip_funcs(body_cmd)
+    body_cmd = expand_vars(body_cmd)     # after the functions are cut out (round-1 fix: ${T:-x} in a body broke them)
+    for m in re.finditer(r'>\s*([^\s;&|<>]+)[^\n;]*&\s*($|\n|;)', body_cmd):   # background command's output file
+        ctx.setdefault('bg_out', set()).add(os.path.basename(m.group(1)))
     # command substitutions $(...) and `...` are commands too
     if depth < 2:
         for sub in re.findall(r'\$\(([^()]*)\)', body_cmd) + re.findall(r'`([^`]*)`', body_cmd):
             if sub.strip():
-                t2, tg2, p2, s2 = classify_bash(sub, new_files, seen_files, ctx, depth + 1)
+                t2, tg2, p2, s2 = classify_bash(sub, new_files, seen_files, ctx, depth + 1, cwd)
                 types |= t2 - {'other', 'run_code'}; targets += tg2; patterns += p2; sym_strict += s2
     body_cmd = re.sub(r'\$\(([^()]*)\)', ' X ', body_cmd)
     segs = split_segments(body_cmd)
@@ -335,15 +392,19 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
     for k0, (sg, _) in enumerate(segs):
         if HEREDOC.search(sg) and bi < len(bodies):
             seg_body[k0] = bodies[bi]; bi += 1
-    in_scratch = False      # after `cd /tmp/...` relative paths are scratch paths
+    cur = cwd or '/work'
+    in_scratch = not (cur == '/work' or cur.startswith('/work/'))   # HotCRP: the shell's folder persists between calls
     for k, (seg, piped) in enumerate(segs):
+        if re.match(r'^(for|select)\s+\w+\s+in\b', seg.strip()) or seg.strip() in ('do', 'done', 'then', 'fi', 'else', 'esac'):
+            continue          # loop header: housekeeping (round-1 fix)
         argv = argv_of(seg)
         if not argv:
             continue
         c0 = os.path.basename(argv[0])
         if argv[0] == 'cd':
             d = argv[1] if len(argv) > 1 else ''
-            in_scratch = outside_repo(d) or (in_scratch and not d.startswith('/'))
+            cur = resolve_dir(cur, d)
+            in_scratch = not (cur == '/work' or cur.startswith('/work/'))
             continue
         nxt_filters = []
         j = k + 1
@@ -361,7 +422,9 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
                 elif re.search(r'\bsed\s+-n|\bcat\b|\bhead\b', body_all):
                     ctx['readers'].add(os.path.basename(w))
             elif re.search(r'\.\w+$', w):
-                types.add('create_file' if (w in new_files or os.path.basename(w) in new_files) and w not in seen_files else 'edit')
+                wa = resolve_dir(cur, w)
+                wr = wa[len('/work/'):] if wa.startswith('/work/') else w
+                types.add('create_file' if (w in new_files or wr in new_files) and w not in seen_files and wr not in seen_files else 'edit')
                 targets.append(w)
         if c0 in funcs:
             args = clean_targets(argv[1:])
@@ -370,7 +433,7 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
             elif funcs[c0] == 'write' and args:
                 types.add('edit'); targets += args
             else:
-                types.add('run_code')
+                types.add('run_code' if funcs[c0] in ('run', 'read', 'write') else 'other')
             continue
         if c0 == 'git' and len(argv) > 1:
             sub = argv[1]
@@ -445,7 +508,7 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
             ps = clean_targets(ps)
             if not ps:
                 continue
-            if all(re.search(r'\.(output|log|out)$|/tasks/', p) for p in ps):
+            if all(is_logfile(p, ctx) for p in ps):
                 types.add('other'); continue     # reading a background command's output file, not code
             ps = [p for p in ps if not outside_repo(p)] or ps
             part = c0 in ('head', 'tail') or partial_by_pipe
@@ -478,7 +541,7 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
             if quiet:
                 if piped and not files:
                     continue
-                if files and all(re.search(r'\.(output|log|out)$|/tasks/', p) for p in files):
+                if files and all(is_logfile(p, ctx) for p in files):
                     types.add('other'); continue
                 types |= read_types(files, True); targets += files
             elif not piped:
@@ -532,6 +595,8 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
             if WRITE_RE.search(code):
                 lit_w = LIT_OPEN_W.findall(code)
                 repo_lits = [l for l in REPO_LIT.findall(code) if not outside_repo(l)]
+                lit_w = [l for l in lit_w if not (in_scratch and not l.startswith('/'))]          # HotCRP round-1 fix
+                repo_lits = [l for l in repo_lits if not (in_scratch and not l.startswith('/'))]
                 if [l for l in lit_w if not outside_repo(l)] or (VAR_OPEN_W.search(code) and repo_lits):
                     types.add('edit')
                     targets += [l for l in dict.fromkeys(repo_lits + [l for l in lit_w if not outside_repo(l)])]
@@ -560,12 +625,12 @@ def classify_bash(cmd, new_files, seen_files, ctx=None, depth=0):
     return types, targets, patterns, sym_strict
 
 
-def classify_call(name, inp, new_files, seen_files, ctx=None):
+def classify_call(name, inp, new_files, seen_files, ctx=None, cwd='/work'):
     """Types, targets, patterns for one tool call."""
     ctx = ctx if ctx is not None else {'writers': {}, 'readers': set()}
     if name == 'Read':
         p = inp.get('file_path', '')
-        if re.search(r'\.(output|log|out)$|/tasks/', p):
+        if is_logfile(p, ctx):
             return {'other'}, [p], [], []
         return read_types([p], bool(inp.get('offset') or inp.get('limit'))), [p], [], []
     if name == 'Grep':
@@ -583,6 +648,7 @@ def classify_call(name, inp, new_files, seen_files, ctx=None):
         p = inp.get('file_path', '')
         if outside_repo(p):
             c = inp.get('content', '') or ''
+            ctx.setdefault('func_bodies', {}).update(parse_funcs(c))
             if WRITE_RE.search(c) or re.search(r'sed\s+-i', c):
                 ctx['writers'][os.path.basename(p)] = [l.replace('/app/', '').replace('/testbed/', '') for l in REPO_LIT.findall(c)
                                                        if not outside_repo(l) or l.startswith(('/app/', '/testbed/'))]
@@ -596,7 +662,7 @@ def classify_call(name, inp, new_files, seen_files, ctx=None):
     if name in ('TodoWrite', 'TaskCreate', 'TaskUpdate'):
         return {'plan'}, [], [], []
     if name == 'Bash':
-        return classify_bash(inp.get('command', '') or '', new_files, seen_files, ctx)
+        return classify_bash(inp.get('command', '') or '', new_files, seen_files, ctx, 0, cwd)
     return {'other'}, [], [], []
 
 
@@ -626,6 +692,7 @@ def imports_file(reader_path, text, g, lang):
     """True if `text` (the content of a file at reader_path) has an import statement that names the module of g."""
     if not text:
         return False
+    text = re.sub(r'^\s*\d+(?:\u2192|\t|:|-)', '', text, flags=re.M)   # HotCRP round-1 fix: Read tool / grep -n / cat -n prefixes
     rdir = os.path.dirname(reader_path.replace('\\', '/'))
     gd, gb = os.path.dirname(g), os.path.basename(g)
     stem = re.sub(r'\.(py|go|ts|tsx|js|jsx|mjs|cjs|rs)$', '', gb)
@@ -708,12 +775,42 @@ def path_in_text(g, out, cwd_rel=''):
     return False
 
 
+def _norm_dir(d):
+    d = d.rstrip('/')
+    d = re.sub(r'^(\./|/work/|/app/|/testbed/|/repo/|/workspace/|/src/app/)', '', d + '/').rstrip('/') if d not in ('.', '', '/work') else ''
+    return d.lstrip('/')
+
+
 def listing_shows(g, out, listed_dirs, recursive):
     """A listing result shows g if its basename is an entry and a listed directory is g's folder
-    (or an ancestor of it, for recursive listings: ls -R, tree, find)."""
+    (or an ancestor of it, for recursive listings: ls -R, tree, find).
+    HotCRP round-1 fixes: when `ls` lists several folders it prints a "folder:" heading before each one's entries; an
+    entry then counts only under the heading of g's own folder. A folder glob (ls app/*/) matches g's folder by fnmatch."""
     gb, gd = os.path.basename(g), os.path.dirname(g)
-    if not re.search(r'(^|[\s/│├└─`|])' + re.escape(gb) + r'(\s|$|\*|@)', out, re.M):
+    ent = re.compile(r'(^|[\s/│├└─`|])' + re.escape(gb) + r'(\s|$|\*|@)', re.M)
+    if not ent.search(out):
         return False
+    heads = list(re.finditer(r'^([\w./*-]+):\s*$', out, re.M))
+    if heads:
+        for i, h in enumerate(heads):
+            hd = _norm_dir(h.group(1))
+            sect = out[h.end(): heads[i + 1].start() if i + 1 < len(heads) else len(out)]
+            if ent.search(sect) and (hd == gd or (hd and gd.endswith('/' + hd)) or (hd == '' and gd == '')):
+                return True
+        out = out[:heads[0].start()]
+        if not ent.search(out):
+            return False
+    for d in listed_dirs or ['.']:
+        d = _norm_dir(d)
+        if '*' in d:
+            if fnmatch.fnmatch(gd, d) or (recursive and fnmatch.fnmatch(gd, d + '/*')):
+                return True
+            continue
+        if d == gd or (d and gd.endswith('/' + d)) or (d and d.endswith('/' + gd)):
+            return True
+        if recursive and (d == '' or gd.startswith(d + '/') or ('/' + d + '/') in ('/' + gd + '/')):
+            return True
+    return False
     for d in listed_dirs or ['.']:
         d = d.rstrip('/')
         d = re.sub(r'^(\./|/work/|/app/|/testbed/|/repo/|/workspace/|/src/app/)', '', d + '/').rstrip('/') if d not in ('.', '') else ''
@@ -728,3 +825,32 @@ def listing_shows(g, out, listed_dirs, recursive):
     return False
 
 
+
+
+READ_CMDS = {'cat', 'head', 'tail', 'sed', 'awk', 'nl', 'less', 'more', 'bat', 'view'}
+
+
+def reads_file(name, inp, g, cwd_rel=''):
+    """Does this call READ file g (a read command whose argument is g), not just name it? (round-2 fix for first_read_seq)"""
+    if name in ('Read', 'View', 'str_replace_based_edit_tool') or (name == 'Edit' and False):
+        p = (inp.get('file_path') or inp.get('path') or '')
+        return p.endswith('/' + g) or p == g or (bool(cwd_rel) and p == g[len(cwd_rel) + 1:])
+    if name != 'Bash':
+        return False
+    body, _ = strip_heredocs(inp.get('command', '') or '')
+    gb = os.path.basename(g)
+    tail2 = '/'.join(g.split('/')[-2:])
+    for seg, _p in split_segments(body):
+        argv = argv_of(seg)
+        if not argv or os.path.basename(argv[0]) not in READ_CMDS:
+            continue
+        if argv[0] == 'sed' and not any(a.startswith('-n') for a in argv[1:]) and '-i' in argv:
+            continue
+        for a in argv[1:]:
+            a = a.strip('\'"')
+            if a.startswith('-'):
+                continue
+            if a == g or a.endswith('/' + g) or a.endswith('/' + tail2) or a == tail2 or \
+                    (a == gb and (cwd_rel == os.path.dirname(g))) or (cwd_rel and a == g[len(cwd_rel) + 1:]):
+                return True
+    return False

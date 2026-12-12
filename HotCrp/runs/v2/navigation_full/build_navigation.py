@@ -67,6 +67,22 @@ def snapshot(step_dir):
     return out
 
 
+_NAMES = {}
+
+
+def snapshot_names(step_dir):
+    """All file paths in a snapshot (not only code files)."""
+    if not step_dir:
+        return set()
+    if step_dir not in _NAMES:
+        with tarfile.open(os.path.join(step_dir, 'code_snapshot.tar')) as t:
+            _NAMES[step_dir] = {(m.name[2:] if m.name.startswith('./') else m.name) for m in t.getmembers() if m.isfile()}
+    return _NAMES[step_dir]
+
+
+SELF_LOG = re.compile(r'^(/agent-home|~)/\.claude/|^/agent-home/')
+
+
 # ---------------------------------------------------------------- import graph (from analysis/xbench/places_distance/build_locdist.py)
 def py_specs(text):
     out = []
@@ -221,6 +237,7 @@ def main():
         needed = sorted(f for f in before if f in after and before[f] != after[f])
         new_files = {f for f in after if f not in before}
         deleted = {f for f in before if f not in after}
+        before_names = snapshot_names(S['prev_dir'])
         new_names = new_files | {ROOT + '/' + f for f in new_files}
         res, res_err = {}, {}
         for e in ev_all:
@@ -262,7 +279,7 @@ def main():
         # classify; track the shell's folder across calls (Claude Code keeps it between Bash calls)
         seen_files, ctx, cwd = set(), {'writers': {}, 'readers': set()}, ROOT
         for c in calls:
-            types, targets, pats, ss = N.classify_call(c['name'], c['inp'], new_names, seen_files, ctx)
+            types, targets, pats, ss = N.classify_call(c['name'], c['inp'], new_names, seen_files, ctx, cwd)
             c['multisearch'] = '_multisearch' in types
             types = types - {'_multisearch'}
             targets = N.clean_targets(targets) if c['name'] == 'Bash' else targets
@@ -275,6 +292,25 @@ def main():
             c['cwd_start'], c['shell_cwd'] = cwd, here
             if not c['sub']:
                 cwd = here
+            # round-1 hand-check fixes: reads of the agent's own session files and memory folder (/agent-home/.claude/...)
+            # are not code or documentation reads; nor is `cat *.md` in the repository, which never has a .md file at the
+            # start of a step (the harness deletes notes)
+            self_t = [t for t in targets if t and SELF_LOG.match(t)]
+            c['self_log'] = int(bool(types & READS) and bool(self_t))
+            c['doc_attempt'] = 0
+            if c['self_log']:
+                other_t = [t for t in targets if t and not SELF_LOG.match(t)]
+                if not any(N.DOC_RE.search(t) for t in other_t):
+                    types = types - {'read_doc'}
+                if not other_t:
+                    types = types - READS
+                types = types | {'other'}
+            if 'read_doc' in types:
+                docs = [t for t in targets if t and N.DOC_RE.search(t) and not SELF_LOG.match(t)]
+                exist = [t for t in docs if not ('*' in t or '?' in t) and (rel(t, here) in before_names or N.outside_repo(t))]
+                if docs and not exist:
+                    types = (types - {'read_doc'}) | {'other'}
+                    c['doc_attempt'] = 1
             c['types'], c['targets'], c['patterns'], c['sym_strict'] = types, targets, pats, ss
             c['ptype'] = N.primary(types)
             c['rtargets'] = [r for r in (rel(t, c['shell_cwd']) for t in targets) if r]
@@ -326,7 +362,7 @@ def main():
             rc = '' if rc in (None, '.') else rc
             hit_path = N.path_in_text(g, out, rc) if out else False
             if not hit_path and ty & {'list_dir', 'find_files'}:
-                rec = c['name'] == 'Glob' or bool(re.search(r'\bls\s+-\w*R|\btree\b|\bfind\b|\bdu\b|\bgrep\s+-\w*[rR]', c['inp'].get('command', '') or ''))
+                rec = c['name'] == 'Glob' or bool(re.search(r'\bls\s+-\w*R|\btree\b|\bfind\b|\bdu\b', c['inp'].get('command', '') or ''))   # grep -r prints full paths (round-2 fix)
                 dirs = [rel(x, c['shell_cwd']) or x for x in c['targets']] if c['targets'] else [rc or '.']
                 hit_path = N.listing_shows(g, out, dirs, rec)
             if not (hit_path or hit_imp):
@@ -380,6 +416,8 @@ def main():
             if t is None and label != 'named_in_prompt':
                 shown_by, label, last_label = (label if label != 'never_opened' else ''), 'never_opened', ''
             alt = next((c['mseq'] for c in main_ if g in c['rtargets']), None)
+            fr = next((c['mseq'] for c in main_ if c['types'] & READS and
+                       N.reads_file(c['name'], c['inp'], g, (rel(c['shell_cwd'], ROOT) or '').strip('.'))), None)
             is_seed = int(g == seed)
             n_label[label] += int(not is_seed)
             hops = '' if not (dseed is not None and g.endswith('.py')) else dseed.get(g, 7)
@@ -389,6 +427,7 @@ def main():
                 found_label_last=last_label or '', never_opened_but_shown_by=shown_by,
                 found_event_seq=ev_seq, found_event_type=ev_type, last_sighting_seq=last_seq,
                 first_open_seq='' if t is None else t + 1, first_named_expanded_seq='' if alt is None else alt,
+                first_read_seq='' if fr is None else fr, read_before_first_edit=int(fr is not None and fr - 1 < fe),
                 calls_to_open='' if t is None else t + 1,
                 result_tokens_to_open='' if t is None else round(sum(len(c['out']) for c in main_[:t]) / CPT),
                 calls_sighting_to_open='' if (t is None or not ev_seq) else t + 1 - ev_seq,
@@ -419,7 +458,7 @@ def main():
                        command=(c['inp'].get('command', '') or '')[:300].replace('\n', '\\n') if c['name'] == 'Bash' else '',
                        result_chars=len(c['out']), result_tokens_est=round(len(c['out']) / CPT),
                        input_chars=len(N.json.dumps(c['inp'], ensure_ascii=False)), is_error=c['err'],
-                       needed_files_named=';'.join(hits))
+                       needed_files_named=';'.join(hits), self_log_read=c['self_log'], doc_read_attempt=c['doc_attempt'])
             for ty in N.TYPES:
                 row['f_' + ty] = int(ty in c['types'])
             ev_rows.append(row)
@@ -499,6 +538,8 @@ def main():
                    calls=len(main_), calls_pre_edit=fe, made_edit=int(fe < len(main_)),
                    first_edit_type=main_[fe]['ptype'] if fe < len(main_) else '', first_edited_file=seed or '',
                    first_edited_is_new=int(bool(seed) and seed in new_files),
+                   first_existing_file_edited=next((r for c in main_[fe:] if writes_repo(c) for r in c['rtargets'] if r in needed), ''),
+                   self_log_reads=sum(c['self_log'] for c in main_), doc_read_attempts=sum(c['doc_attempt'] for c in main_),
                    files_changed=len(needed), files_new=len(new_files), files_deleted=len(deleted),
                    **{'n_' + t: tcount[t] for t in N.TYPES},
                    **{'pre_' + t: tpre[t] for t in N.TYPES},
