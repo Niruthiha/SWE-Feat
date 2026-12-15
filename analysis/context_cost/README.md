@@ -105,6 +105,10 @@ Here compaction started at about 67,000 tokens and left a context of about 6,000
 - **In the one-file design every read after a compaction is a re-read**, as expected when nearly all the code is in one file.
 - The turn of every single compaction is in `compactions.csv`.
 
+## 3. Against the published price list
+
+The published Opus 5.5 rates reproduce every bill to within $0.0001. `PRICING_FINDINGS.md` lists what-if costs and findings: no caching would cost 4–7 times as much, and 5-minute cache writes would cut 8–19%. A token of tool output costs $15–18 per million over its life, against $20 for a generated token, and thinking costs $29–34.
+
 ## Method
 
 - **Context size is measured, not estimated.** The transcript records the context of every request, and the saved session records the output and thinking tokens of every turn. The growth from one turn to the next, minus what the agent wrote, is what the tools returned. If a turn had several calls, tokens are divided by their number of characters.
@@ -122,6 +126,7 @@ Here compaction started at about 67,000 tokens and left a context of about 6,000
 | `run_activity.csv` | One row per run and activity. `added`: tokens produced (`generated` by the agent, `returned` by tools). `carried`: carried context. `cache_read`, `written`: the part billed as cache read or cache write. `carried_mix`: carried, with mixed calls split equally. `est_carried`: carried at 4 characters per token. `usd_read`, `usd_write`, `usd_generate`: dollars. |
 | `run_context.csv` | One row per run: turns, compactions and their turns, peak context, re-reads, billed tokens, and the checks against the bill. |
 | `compactions.csv` | One row per compaction: after which turn and call, context before and after, reads and re-reads until the next one. |
+| `pricing_whatif.csv`, `token_lifetime_price.csv` | Per group: the bill under other prices (no cache, 5-minute writes, 0.1× reads, Opus 5, fast mode). Per activity: dollars per million tokens added, over the whole run. Written by `pricing_whatif.py`. |
 | `activity_shares.csv`, `reconciliation.csv`, `compactions_by_group.csv`, `tables.txt` | The tables behind this page. |
 
 Rebuild (WSL, repo root; pandas needed for the second script):
@@ -129,4 +134,5 @@ Rebuild (WSL, repo root; pandas needed for the second script):
 ```
 python3 analysis/context_cost/build_context_cost.py
 ~/navenv/bin/python analysis/context_cost/tables.py
+~/navenv/bin/python analysis/context_cost/pricing_whatif.py
 ```
