@@ -52,7 +52,7 @@ def final_usage(handles):
 def analyse(path, fin, evs, key):
     """evs: event-log rows of the run in transcript order. Returns per-category numbers and context facts."""
     threads, order, res = {}, 0, []
-    call_cat, call_mix = {}, {}
+    call_cat, call_mix, call_ev = {}, {}, {}
     nmain = 0
     for e in lines(open(path, encoding='utf8')):
         t = e.get('type')
@@ -82,6 +82,7 @@ def analyse(path, fin, evs, key):
                     nmain += not e.get('parent_tool_use_id')
                     r['calls'].append((b['id'], len(json.dumps(b['input'], ensure_ascii=False))))
                     call_cat[b['id']] = ACT[ev['type']]
+                    call_ev[b['id']] = ev
                     fl = sorted({ACT[k[2:]] for k in ev if k.startswith('f_') and ev[k] == '1'} - {'other_calls'})
                     call_mix[b['id']] = fl or [ACT[ev['type']]]
                 else:
@@ -118,6 +119,26 @@ def analyse(path, fin, evs, key):
         for r in reqs_all:
             r['think'] = think_total * r['raw'] / s
             r['out'] = r['vis'] + r['think']
+    # one row per request: its thinking and visible output, what it did, and what the results before it were
+    for tname, th in threads.items():
+        prev, n = None, 0
+        for r in th:
+            if r.get('compact'):
+                prev = 'compaction'
+                continue
+            n += 1
+            evs_r = [call_ev[c] for c, _ in r['calls']]
+            pe = [call_ev[c] for c, _ in prev['results'] if c in call_ev] if isinstance(prev, dict) else []
+            TURNS.append(dict(key, thread='main' if tname == 'main' else 'sub', turn=n, ctx=r['ctx'], think=round(r['think']),
+                              visible=round(max(0, r['out'] - r['think'])), exact=int(exact),
+                              does=';'.join(e['type'] for e in evs_r) or 'text_only',
+                              before_first_edit=evs_r[0]['before_first_edit'] if evs_r else '',
+                              after_first_done=evs_r[0]['after_first_done'] if evs_r else '',
+                              edit_targets=';'.join(e['targets'] for e in evs_r if e['type'] in ('edit', 'create_file')),
+                              after=('start' if prev is None else 'compaction' if prev == 'compaction' else ';'.join(e['type'] for e in pe) or 'text_only'),
+                              after_error=int(any(e['is_error'] == '1' for e in pe)),
+                              after_result_chars=sum(n2 for _, n2 in prev['results']) if isinstance(prev, dict) else 0))
+            prev = r
     P = {c: Counter() for c in CATS}
     chk = Counter()
     for th in threads.values():
@@ -291,6 +312,7 @@ def load(src):
 
 
 VIS = RET = None
+TURNS = []
 fins = [load(j[2]) for j in jobs]
 results, ratio = [None] * len(jobs), Counter()
 has = [bool(f) for f in fins]
@@ -327,6 +349,12 @@ for name, rows in (('run_context', [r[1] for r in results]), ('compactions', all
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
+
+TURNS.sort(key=lambda t: (t['study'], t['group'], t['phase'], t['run'], t['thread'], t['turn']))
+with open(OUT + '/turns.csv', 'w', newline='', encoding='utf-8') as fh:
+    w = csv.DictWriter(fh, fieldnames=list(TURNS[0]))
+    w.writeheader()
+    w.writerows(TURNS)
 
 # checks
 sc = {r['step']: r for r in csv.DictReader(open('HotCrp/runs/v2/navigation_full/step_navigation.csv', encoding='utf-8'))}

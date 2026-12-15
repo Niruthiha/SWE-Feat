@@ -109,6 +109,10 @@ Here compaction started at about 67,000 tokens and left a context of about 6,000
 
 The published Opus 5.5 rates reproduce every bill to within $0.0001. `PRICING_FINDINGS.md` lists what-if costs and findings: no caching would cost 4–7 times as much, and 5-minute cache writes would cut 8–19%. A token of tool output costs $15–18 per million over its life, against $20 for a generated token, and thinking costs $29–34.
 
+## 4. What the thinking and edit dollars are spent on
+
+See `EFFORT_FINDINGS.md`. Most thinking comes right after searching or reading code and before another search, not after test runs. Only 7–10% of edit output is fixing after a run. At the same change size, a change spread over more files and folders costs more, mostly in finding code. Import hops matter least. On the same HotCRP steps, the modular designs cost 19–33% more than the single-file design, and thinking rises 39–42%.
+
 ## Method
 
 - **Context size is measured, not estimated.** The transcript records the context of every request, and the saved session records the output and thinking tokens of every turn. The growth from one turn to the next, minus what the agent wrote, is what the tools returned. If a turn had several calls, tokens are divided by their number of characters.
@@ -127,6 +131,8 @@ The published Opus 5.5 rates reproduce every bill to within $0.0001. `PRICING_FI
 | `run_context.csv` | One row per run: turns, compactions and their turns, peak context, re-reads, billed tokens, and the checks against the bill. |
 | `compactions.csv` | One row per compaction: after which turn and call, context before and after, reads and re-reads until the next one. |
 | `pricing_whatif.csv`, `token_lifetime_price.csv` | Per group: the bill under other prices (no cache, 5-minute writes, 0.1× reads, Opus 5, fast mode). Per activity: dollars per million tokens added, over the whole run. Written by `pricing_whatif.py`. |
+| `turns.csv` | One row per model request: thinking and visible output tokens, what the request did and what it had just received, and whether it was before the first edit. |
+| `effort_*.csv`, `effort_tables.txt` | Written by `effort_drivers.py`: thinking by situation, per-run edit and rework counts, location correlations and models, and the paired HotCRP design comparisons. |
 | `activity_shares.csv`, `reconciliation.csv`, `compactions_by_group.csv`, `tables.txt` | The tables behind this page. |
 
 Rebuild (WSL, repo root; pandas needed for the second script):
@@ -135,4 +141,5 @@ Rebuild (WSL, repo root; pandas needed for the second script):
 python3 analysis/context_cost/build_context_cost.py
 ~/navenv/bin/python analysis/context_cost/tables.py
 ~/navenv/bin/python analysis/context_cost/pricing_whatif.py
+~/navenv/bin/python analysis/context_cost/effort_drivers.py
 ```
