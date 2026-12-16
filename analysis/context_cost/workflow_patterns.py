@@ -163,3 +163,37 @@ with open(D + 'workflow_tables.txt', 'a', encoding='utf-8') as f:
     for bg in GROUPS:
         print(f'\n## {bg} (merged): share of next turns', file=f)
         print(mm[mm.bgrp == bg].pivot(index='from', columns='to', values='share').fillna(0).round(2).to_string(), file=f)
+
+# ---- HotCRP build: the workflow by design (same 101 steps in each design) ----
+from scipy import stats
+hb = t[(t.study == 'hotcrp') & (t.phase == 'build')]
+rows = []
+for (gr, run), g in hb.groupby(['group', 'run'], sort=False):
+    s = [MERGE[c] for c in g.does_c if c in MERGE]
+    rows += [(gr, a, b) for a, b in zip(s, s[1:])]
+dm = pd.DataFrame(rows, columns=['design', 'from', 'to']).groupby(['design', 'from', 'to']).size().rename('n').reset_index()
+dm['share'] = (dm.n / dm.groupby(['design', 'from']).n.transform('sum')).round(3)
+dm.to_csv(D + 'workflow_hotcrp_design_transitions.csv', index=False)
+H = R[(R.study == 'hotcrp') & (R.phase == 'build')].copy()
+H['k'] = H.run.str.extract(r'__(\d+)')[0].astype(int)
+H['explore_turns'] = H.find_read_turns_after_first_edit
+cnt = hb.assign(c=hb.does_c.map(MERGE)).groupby(['group', 'run']).c.value_counts().unstack(fill_value=0)
+H = H.join(cnt[['explore', 'edit', 'run']].add_prefix('n_'), on=['group', 'run'])
+feats = ['turns', 'turns_before_first_edit', 'n_explore', 'n_edit', 'n_run', 'edit_bursts', 'edit_run_edit_cycles',
+         'find_read_turns_after_first_edit', 'compactions']
+out = []
+base = H[H.group == 'default'].set_index('k')
+for z in ['modular', 'parnas', 'modular_reuse']:
+    o = H[H.group == z].set_index('k')
+    for f in feats:
+        a, b = base[f].align(o[f], join='inner')
+        p = stats.wilcoxon(a, b).pvalue if (a != b).any() else 1.0
+        out.append(dict(design=z, measure=f, default_median=a.median(), design_median=b.median(),
+                        default_mean=round(a.mean(), 2), design_mean=round(b.mean(), 2), p_wilcoxon=round(p, 4)))
+DP = pd.DataFrame(out)
+DP.to_csv(D + 'workflow_hotcrp_design_paired.csv', index=False)
+with open(D + 'workflow_tables.txt', 'a', encoding='utf-8') as f:
+    print('\n## HotCRP build by design: merged transitions (share of next turns)', file=f)
+    print(dm.pivot_table(index=['from', 'to'], columns='design', values='share').fillna(0).round(2).to_string(), file=f)
+    print('\n## HotCRP build: paired per-step workflow measures vs default (Wilcoxon)', file=f)
+    print(DP.to_string(), file=f)

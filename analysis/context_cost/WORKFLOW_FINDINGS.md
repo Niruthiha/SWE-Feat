@@ -51,3 +51,29 @@ Built by `workflow_patterns.py` from `turns.csv` (main thread only; 132 benchmar
 - `workflow_runs.csv` (one row per run);
 - `workflow_summary.csv`;
 - `workflow_tables.txt`.
+
+## Does it differ between the four HotCRP designs? (build, the same 101 steps in each)
+
+Every design follows the same overall workflow. The differences are in what happens around editing. Numbers are means per step over main-thread turns, compared with default on the same steps (Wilcoxon; * means p < 0.05). They come from `workflow_hotcrp_design_paired.csv` and `workflow_hotcrp_design_transitions.csv`.
+
+- **Orienting takes about the same time.** There are 6.3 turns before the first edit in default, information hiding and modular + reuse, and 7.2* in modular. Most of the extra turns in the modular designs come after editing starts.
+- **The explore loop itself is unchanged.** After exploring, the next turn explores again 68–70% of the time in every design.
+- **Exploring after the first edit goes up:**
+  - default 4.8 turns per step;
+  - modular 6.9*;
+  - information hiding 7.7*;
+  - modular + reuse 6.0*.
+- **The shape of editing changes:**
+  - **Default:** after an edit, the next turn is half the time a return to exploring (50%) and only 26% another edit. This is consistent with edit, look, edit inside one big file.
+  - **Modular designs:** an edit is followed by another edit 52–61% of the time. This is consistent with writing several files in a row.
+  - **Edit turns per step:** 2.6 in default against 4.0–4.3 in the modular designs (all *).
+- **Running:**
+  - modular 6.1* and information hiding 6.4* runs per step, against 4.9 in default;
+  - modular + reuse 5.5 (not significant).
+- **Modular + reuse iterates least:**
+  - edit → run → edit cycles: 0.17 per step against 0.37 in default (*);
+  - steps with no cycle: 84%, against 66% in default;
+  - steps that end on a run: 79%, against 56–66% in the others.
+- **Compaction:** it happens in 28% of default steps, against 36% (modular + reuse) and 48% (modular and information hiding).
+
+This is one rebuild per design, and the modular codebases are larger, so these are differences between these four rebuilds.
